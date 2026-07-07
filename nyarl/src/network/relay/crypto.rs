@@ -9,8 +9,7 @@ use crate::crypto::sealed_box;
 use crate::network::transport;
 use crate::error::PqcError;
 use blake2::{Digest as _, Blake2s256};
-use dryoc::dryocbox::NewByteArray;
-use dryoc::dryocsecretbox::{DryocSecretBox, Key, Nonce};
+
 use x25519_dalek;
 use sled::Db;
 use crate::crypto::kdf;
@@ -128,31 +127,18 @@ pub(super) fn machine_bind_key() -> [u8; 32] {
 
 pub(super) fn derive_relay_key() -> [u8; 32] {
     let machine_key = machine_bind_key();
-    let k = Key::from(machine_key);
 
     let seed: [u8; 32] = 'seed: {
         let data = match std::fs::read(KEY_FILE) {
             Ok(d) if d.len() >= 24 + 32 => d,
-            _ => break 'seed generate_and_store_seed(&k),
+            _ => break 'seed generate_and_store_seed(&machine_key),
         };
-        let nonce_slice = match data.get(..24) {
-            Some(s) => s,
-            None => break 'seed generate_and_store_seed(&k),
-        };
-        let mut nonce_bytes = [0u8; 24];
-        nonce_bytes.copy_from_slice(nonce_slice);
-        let ct_slice = match data.get(24..) {
-            Some(s) => s,
-            None => break 'seed generate_and_store_seed(&k),
-        };
-        match DryocSecretBox::from_bytes(ct_slice).ok()
-            .and_then(|boxed| boxed.decrypt_to_vec(&Nonce::from(nonce_bytes), &k).ok())
-        {
-            Some(dec) if dec.len() >= 32 => {
+        match sealed_box::open(&machine_key, &data) {
+            Ok(dec) if dec.len() >= 32 => {
                 if dec.len() >= 64 {
                     let seed_slice = match dec.get(..32) {
                         Some(s) => s,
-                        None => break 'seed generate_and_store_seed(&k),
+                        None => break 'seed generate_and_store_seed(&machine_key),
                     };
                     let mut s = [0u8; 32];
                     s.copy_from_slice(seed_slice);
@@ -172,20 +158,20 @@ pub(super) fn derive_relay_key() -> [u8; 32] {
                         s
                     } else {
                         eprintln!("[Relay] seed integrity check failed — key file corrupted, regenerating");
-                        break 'seed generate_and_store_seed(&k)
+                        break 'seed generate_and_store_seed(&machine_key)
                     }
                 } else {
                     let seed_slice = match dec.get(..32) {
                         Some(s) => s,
-                        None => break 'seed generate_and_store_seed(&k),
+                        None => break 'seed generate_and_store_seed(&machine_key),
                     };
                     let mut s = [0u8; 32];
                     s.copy_from_slice(seed_slice);
-                    store_seed_with_integrity(&k, &s);
+                    store_seed_with_integrity(&machine_key, &s);
                     s
                 }
             }
-            _ => break 'seed generate_and_store_seed(&k),
+            _ => break 'seed generate_and_store_seed(&machine_key),
         }
     };
 
@@ -197,7 +183,7 @@ pub(super) fn derive_relay_key() -> [u8; 32] {
     key
 }
 
-fn generate_and_store_seed(enc_key: &Key) -> [u8; 32] {
+fn generate_and_store_seed(enc_key: &[u8; 32]) -> [u8; 32] {
     let mut s = [0u8; 32];
     rand::RngCore::fill_bytes(&mut rand::rng(), &mut s);
     store_seed_with_integrity(enc_key, &s);
@@ -205,7 +191,7 @@ fn generate_and_store_seed(enc_key: &Key) -> [u8; 32] {
 }
 
 /// 存储种子 + `BLAKE2b` 完整性校验值
-fn store_seed_with_integrity(enc_key: &Key, seed: &[u8; 32]) {
+fn store_seed_with_integrity(enc_key: &[u8; 32], seed: &[u8; 32]) {
     let checksum = {
         let mut hasher = Blake2s256::new();
         hasher.update(seed);
@@ -217,19 +203,7 @@ fn store_seed_with_integrity(enc_key: &Key, seed: &[u8; 32]) {
     let mut blob = Vec::with_capacity(64);
     blob.extend_from_slice(seed);
     blob.extend_from_slice(&checksum);
-    let nonce = Nonce::generate();
-    let boxed = DryocSecretBox::encrypt_to_vecbox(&blob, &nonce, enc_key);
-    let ct = boxed.to_vec();
-    let cap = match 24_usize.checked_add(ct.len()) {
-        Some(c) => c,
-        None => {
-            eprintln!("[Relay] CRITICAL: capacity overflow in store_seed_with_integrity");
-            return;
-        }
-    };
-    let mut out = Vec::with_capacity(cap);
-    out.extend_from_slice(nonce.as_ref());
-    out.extend_from_slice(&ct);
+    let out = sealed_box::seal(enc_key, &blob);
     if let Err(e) = std::fs::write(KEY_FILE, &out) {
         eprintln!("[Relay] CRITICAL: 无法写入密钥文件 {KEY_FILE}: {e}");
     }
