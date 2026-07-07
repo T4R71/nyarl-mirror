@@ -35,7 +35,9 @@ impl App {
                     let s_guard = s_ref.lock();
                     let s = s_guard.as_ref().ok_or("Storage lost")?;
                     AppStorage::ks_read(&s.db, &s.auth_ks, |snap, ks| {
-                        Ok(snap.get(ks, b"auth:default").is_none())
+                        snap.get(ks, b"auth:default")
+                            .map(|opt| opt.is_none())
+                            .map_err(|e| crate::error::PqcError::Storage(format!("get: {e}")))
                     }).map_err(|e| format!("read auth:default: {e:?}"))?
                 };
 
@@ -98,8 +100,9 @@ impl App {
     pub fn finalize_setup(&mut self, passphrase: &str) -> Result<(), String> {
         let storage = self.storage.as_ref().ok_or("Storage lost")?;
         let raw = AppStorage::ks_read(&storage.db, &storage.auth_ks, |snap, ks| {
-            Ok(snap.get(ks, b"identity:raw_entropy")
-                .map(|v| v.to_vec()))
+            snap.get(ks, b"identity:raw_entropy")
+                .map(|opt| opt.map(|v| v.as_ref().to_vec()))
+                .map_err(|e| crate::error::PqcError::Storage(format!("get: {e}")))
         }).map_err(|e| format!("read raw: {e:?}"))?
             .ok_or("no raw entropy")?;
         if raw.len() != 32 { return Err("bad raw entropy".into()); }

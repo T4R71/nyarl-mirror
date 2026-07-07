@@ -16,7 +16,9 @@ impl App {
     pub fn new_minimal(port: u16, storage: AppStorage, data_dir: PathBuf, cmd_tx: mpsc::UnboundedSender<NetCmd>, runtime: tokio::runtime::Handle) -> Self {
         let cfg = AppConfig::load();
         let is_first = AppStorage::ks_read(&storage.db, &storage.auth_ks, |snap, ks| {
-            Ok(snap.get(ks, b"auth:default").is_none())
+            snap.get(ks, b"auth:default")
+                .map(|opt| opt.is_none())
+                .map_err(|e| crate::error::PqcError::Storage(format!("get: {e}")))
         }).unwrap_or(true);
         let onboarding = is_first;
         Self {
@@ -97,7 +99,9 @@ impl App {
 
         let is_first = match self.storage.as_ref() {
             Some(s) => AppStorage::ks_read(&s.db, &s.auth_ks, |snap, ks| {
-                Ok(snap.get(ks, b"auth:default").is_none())
+                snap.get(ks, b"auth:default")
+                    .map(|opt| opt.is_none())
+                    .map_err(|e| crate::error::PqcError::Storage(format!("get: {e}")))
             }).unwrap_or(true),
             None => { self.auth.passphrase_error = "Storage not initialized".into(); return; }
         };

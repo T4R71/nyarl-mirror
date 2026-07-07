@@ -34,7 +34,9 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
             if let Some(ref storage) = app.storage {
                 let peer_pk_key = format!("peer_pk:{peer_id_hex}");
                 let stored_pk = AppStorage::ks_read(&storage.db, &storage.auth_ks, |snap, ks| {
-                    Ok(snap.get(ks, peer_pk_key.as_bytes()).map(|v| v.to_vec()))
+                    snap.get(ks, peer_pk_key.as_bytes())
+                        .map(|opt| opt.map(|v| v.as_ref().to_vec()))
+                        .map_err(|e| crate::error::PqcError::Storage(format!("get: {e}")))
                 }).ok().flatten();
                 match stored_pk {
                     Some(ref spk) if spk.as_slice() != &peer_pk[..] => {
