@@ -19,7 +19,7 @@ pub struct FileMeta {
     pub uploader: String,
     pub wrapped_key: String,  // base64 编码的 sealed_box(file_key)
     #[serde(default)]
-    pub root_hash: Option<String>,  // hex(BLAKE2b-256)，可选（向后兼容）
+    pub root_hash: Option<String>,  // hex(BLAKE2b-512→32)，可选（向后兼容）
 }
 
 /// 统一文件存储 trait（同步，因为本地磁盘 I/O 不需要 async）

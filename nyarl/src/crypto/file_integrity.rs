@@ -8,18 +8,16 @@
 //! 启动恢复：
 //!   `scan_orphans` → 发现 .pending 文件 → 检查实际 chunk 数 → 不一致则删除
 
-use blake2::{Blake2s256, Digest as _};
+use blake2::{Blake2b512, Digest as _};
 use std::path::Path;
 use serde::{Serialize, Deserialize};
 use crate::error::PqcError;
 
-/// 计算文件明文的 BLAKE2s-256 根哈希
+/// 计算文件明文的 BLAKE2b-512 根哈希（截断至 32 字节）
 pub fn compute_root_hash(plaintext: &[u8]) -> [u8; 32] {
-    let mut hasher = Blake2s256::new();
-    hasher.update(plaintext);
-    let result = hasher.finalize();
+    let digest = Blake2b512::digest(plaintext);
     let mut hash = [0u8; 32];
-    hash.copy_from_slice(&result);
+    hash.copy_from_slice(digest.get(..32).expect("BLAKE2b512 always >= 32 bytes"));
     hash
 }
 
@@ -297,9 +295,9 @@ mod tests {
         let data = b"hello world";
         let hash = compute_root_hash(data);
         assert_eq!(hash.len(), 32);
-        // BLAKE2s-256("hello world") 已知值
-        let expected = blake2::Blake2s256::digest(data);
-        assert_eq!(hash, expected[..]);
+        // BLAKE2b-512("hello world") 截断至 32 字节
+        let expected = blake2::Blake2b512::digest(data);
+        assert_eq!(hash, expected.get(..32).expect("BLAKE2b512 >= 32 bytes"));
     }
 
     #[test]

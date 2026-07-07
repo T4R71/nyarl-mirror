@@ -86,16 +86,28 @@ impl FileTransfer for LocalFileTransfer {
     async fn upload_init(
         &self,
         file_id: &[u8; 16],
-        _name: &str,
+        name: &str,
         size: u64,
         total_chunks: u32,
-        _wrapped_key: &[u8],
+        wrapped_key: &[u8],
     ) -> Result<(), String> {
-        // 本地模式：只是预留目录，实际在 upload_chunk 时创建
-        _ = size;
-        _ = total_chunks;
-        _ = file_id;
-        Ok(())
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let meta = FileMeta {
+            file_id_hex: hex::encode(file_id),
+            name: name.to_owned(),
+            size,
+            total_chunks,
+            chunk_size: 4_194_304,
+            ts: now,
+            uploader: String::new(),
+            wrapped_key: hex::encode(wrapped_key),
+            root_hash: None,
+        };
+        self.storage.save_meta(&meta)
+            .map_err(|e| format!("{e:?}"))
     }
 
     async fn upload_chunk(
@@ -112,6 +124,7 @@ impl FileTransfer for LocalFileTransfer {
         &self,
         file_id: &[u8; 16],
     ) -> Result<(), String> {
+        // 元数据在 upload_init 时已保存，此处仅确认
         _ = file_id;
         Ok(())
     }
@@ -264,7 +277,7 @@ impl FileTransfer for RelayFileTransfer {
             let tk = crate::network::relay::relay_ecd_h(&mut stream).await?;
             *guard = Some((stream, tk));
         }
-        let (ref mut stream, tk) = guard.as_mut().unwrap();
+        let (ref mut stream, tk) = guard.as_mut().ok_or("connection lost")?;
 
         // 发送 0x16 (file list)
         let mut header = vec![0x16u8];
@@ -298,7 +311,7 @@ impl FileTransfer for RelayFileTransfer {
             let tk = crate::network::relay::relay_ecd_h(&mut stream).await?;
             *guard = Some((stream, tk));
         }
-        let (ref mut stream, tk) = guard.as_mut().unwrap();
+        let (ref mut stream, tk) = guard.as_mut().ok_or("connection lost")?;
 
         // 发送 0x17 (file download)
         let mut header = vec![0x17u8];
@@ -328,7 +341,7 @@ impl FileTransfer for RelayFileTransfer {
             let tk = crate::network::relay::relay_ecd_h(&mut stream).await?;
             *guard = Some((stream, tk));
         }
-        let (ref mut stream, tk) = guard.as_mut().unwrap();
+        let (ref mut stream, tk) = guard.as_mut().ok_or("connection lost")?;
 
         // 发送 0x1B (file resume)
         let mut header = vec![0x1Bu8];
