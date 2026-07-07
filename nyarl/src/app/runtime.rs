@@ -36,19 +36,18 @@ impl App {
                 };
 
                 if is_first {
-                    // 首次：生成种子和助记词（不在这里 TPM seal，留给 setup_identity_and_network 做）
+                    // 首次：生成熵和助记词（暂不 TPM seal，等 passphrase 后再派生并 seal）
                     let seed = crate::crypto::identity::random_bytes(32);
                     let seed_arr: [u8; 32] = seed.as_slice().try_into().map_err(|_e| "seed convert")?;
                     let mnemonic = crate::auth::recovery::mnemonic_from_seed(&seed_arr)
                         .map_err(|e| format!("mnemonic: {e:?}"))?;
 
-                    // 保存种子（TPM seal 或 device_lock fallback）
+                    // 暂时保存原始熵（等用户完成 passphrase 后再 TPM seal）
                     {
                         let s_guard = s_ref.lock();
                         let s = s_guard.as_ref().ok_or("Storage lost")?;
-                        s.save_identity_seed(&seed_arr).map_err(|e| format!("save seed: {e:?}"))?;
-                        // 标记已初始化
-                        s.db.insert(b"auth:default", b"1").map_err(|e| format!("auth:default: {e:?}"))?;
+                        s.db.insert(b"identity:raw_entropy", seed_arr.as_slice())
+                            .map_err(|e| format!("save raw entropy: {e:?}"))?;
                         s.db.flush().map_err(|e| format!("flush: {e:?}"))?;
                     }
 
@@ -88,6 +87,30 @@ impl App {
                 *shared.lock() = Some(SetupPayload::error_with(s, r, e));
             }
         });
+    }
+
+    /// 用户输入 passphrase 后调用：PBKDF2(原始熵, passphrase) → TPM seal
+    pub fn finalize_setup(&mut self, passphrase: &str) -> Result<(), String> {
+        let storage = self.storage.as_ref().ok_or("Storage lost")?;
+        let raw = storage.db.get(b"identity:raw_entropy")
+            .map_err(|e| format!("read raw: {e}"))?
+            .ok_or("no raw entropy")?;
+        if raw.len() != 32 { return Err("bad raw entropy".into()); }
+        let entropy: [u8; 32] = raw.as_ref().try_into().map_err(|_| "entropy convert")?;
+
+        let derived = crate::auth::recovery::derive_seed_from_mnemonic_raw(&entropy, passphrase)
+            .map_err(|e| format!("derive: {e:?}"))?;
+
+        storage.save_identity_seed(&*derived)
+            .map_err(|e| format!("save seed: {e:?}"))?;
+
+        // 清理临时熵 + 标记已初始化
+        storage.db.remove(b"identity:raw_entropy").map_err(|e| format!("rm raw: {e}"))?;
+        storage.db.insert(b"auth:default", b"1").map_err(|e| format!("auth:default: {e}"))?;
+        storage.db.flush().map_err(|e| format!("flush: {e}"))?;
+
+        self.auth.recovery_passphrase_set = !passphrase.is_empty();
+        Ok(())
     }
 
     pub fn send_cmd(&self, cmd: NetCmd) {

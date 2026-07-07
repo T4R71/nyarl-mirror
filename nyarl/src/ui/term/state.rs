@@ -93,6 +93,7 @@ pub struct OnboardingUiState {
     pub onboarding_pref_focus: usize,
     pub onboarding_password_focus: bool,
     pub onboarding_pin: String,
+    pub onboarding_passphrase: String,
 }
 
 impl Default for OnboardingUiState {
@@ -106,6 +107,7 @@ impl Default for OnboardingUiState {
             onboarding_pref_focus: 0,
             onboarding_password_focus: true,
             onboarding_pin: String::new(),
+            onboarding_passphrase: String::new(),
         }
     }
 }

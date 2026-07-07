@@ -45,6 +45,22 @@ pub fn derive_seed_from_mnemonic(
     Ok(seed)
 }
 
+/// 从原始 32 字节熵 + passphrase 派生种子（用于首次设置）
+/// 与 derive_seed_from_mnemonic 结果一致，但跳过 Mnemonic::parse 开销
+pub fn derive_seed_from_mnemonic_raw(
+    entropy: &[u8; 32],
+    passphrase: &str,
+) -> Result<Zeroizing<[u8; 32]>, PqcError> {
+    use hmac::Hmac;
+    use pbkdf2::pbkdf2;
+    use sha2::Sha512;
+    let salt = format!("mnemonic{passphrase}");
+    let mut seed = Zeroizing::new([0u8; 32]);
+    pbkdf2::<Hmac<Sha512>>(entropy, salt.as_bytes(), 2048, &mut *seed)
+        .map_err(|_e| PqcError::Crypto("PBKDF2 派生失败".into()))?;
+    Ok(seed)
+}
+
 /// 验证助记词短语校验和
 pub fn validate_mnemonic(phrase: &str) -> Result<(), PqcError> {
     Mnemonic::parse(phrase)
