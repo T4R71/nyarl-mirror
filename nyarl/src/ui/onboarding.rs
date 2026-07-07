@@ -19,8 +19,9 @@ pub fn render_onboarding(f: &mut Frame, area: Rect, app: &mut App, tui: &mut Tui
     match tui.onboarding.onboarding_step {
         1 => render_step_lang(f, area, app, tui),
         2 => render_step_nickname(f, area, app, tui, en),
-        3 => render_step_auth(f, area, app, tui, en),
-        4 => render_step_confirm(f, area, app, tui, en),
+        3 => render_step_mnemonic(f, area, app, tui, en),
+        4 => render_step_pin(f, area, app, tui, en),
+        5 => render_step_confirm(f, area, app, tui, en),
         _ => {}
     }
 }
@@ -69,7 +70,7 @@ fn render_step_nickname(f: &mut Frame, area: Rect, _app: &mut App, tui: &mut Tui
 
 
 
-fn render_step_auth(f: &mut Frame, area: Rect, app: &mut App, _tui: &mut TuiState, _en: bool) {
+fn render_step_mnemonic(f: &mut Frame, area: Rect, app: &mut App, _tui: &mut TuiState, _en: bool) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme::ACCENT_GLOW))
@@ -85,6 +86,26 @@ fn render_step_auth(f: &mut Frame, area: Rect, app: &mut App, _tui: &mut TuiStat
     );
     let p = Paragraph::new(hint).block(block).style(Style::default().fg(theme::TEXT_PRIMARY));
     f.render_widget(p, area);
+}
+
+fn render_step_pin(f: &mut Frame, area: Rect, _app: &mut App, tui: &mut TuiState, _en: bool) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme::ACCENT_GLOW))
+        .title(format!(" {} - PIN", l10n::tr("onboarding_title")))
+        .style(Style::default().bg(theme::BG_SURFACE));
+
+    let masked = "\u{25cf}".repeat(tui.onboarding.onboarding_pin.len());
+    let hint_text = format!(
+        "\n  {}\n\n  {}\n  > {}\n\n  [Enter] {}  [Esc] {}  [Tab] {}",
+        l10n::tr("ob_pin_hint"),
+        l10n::tr("ob_pin_label"),
+        masked,
+        l10n::tr("return_button"),
+        l10n::tr("login_quit"),
+        l10n::tr("ob_pin_skip"),
+    );
+    f.render_widget(Paragraph::new(hint_text).block(block).style(Style::default().fg(theme::TEXT_PRIMARY)), area);
 }
 
 fn render_step_confirm(f: &mut Frame, area: Rect, app: &mut App, _tui: &mut TuiState, _en: bool) {
@@ -124,17 +145,6 @@ pub fn handle_onboarding_mouse(_app: &mut App, tui: &mut TuiState, column: u16, 
                 return true;
             }
         }
-        3
-            if tui.onboarding.onboarding_auth_mode == 0 => {
-                let items: Vec<String> = vec![
-                    l10n::tr("ob_auth_keyfile").to_owned(),
-                    l10n::tr("ob_auth_password").to_owned(),
-                ];
-                if let Some(idx) = ClickableList::hit_test_with_prefix(column, row, inner, &items, "▶ ") {
-                    tui.onboarding.onboarding_auth_selection = if idx == 1 { 2 } else { 1 };
-                    return true;
-                }
-            }
         _ => {}
     }
     false
@@ -218,6 +228,38 @@ pub fn handle_onboarding_key(app: &mut App, tui: &mut TuiState, key: ratatui::cr
             }
         }
         4 => {
+            // PIN 设置（可选，可直接跳过）
+            match key {
+                ratatui::crossterm::event::KeyCode::Enter | ratatui::crossterm::event::KeyCode::Tab => {
+                    // 保存 PIN（如果输入了的话）
+                    if !tui.onboarding.onboarding_pin.is_empty() {
+                        if let Some(ref storage) = app.storage {
+                            if let Err(e) = crate::auth::passphrase::set_pin(&storage.db, &tui.onboarding.onboarding_pin) {
+                                app.auth.passphrase_error = format!("PIN: {e:?}");
+                                return false;
+                            }
+                        }
+                        app.auth.pin_enabled = true;
+                        app.cfg.cfg_pin_enabled = true;
+                    }
+                    tui.onboarding.onboarding_step = 5;
+                }
+                ratatui::crossterm::event::KeyCode::Backspace => {
+                    tui.onboarding.onboarding_pin.pop();
+                }
+                ratatui::crossterm::event::KeyCode::Esc => {
+                    tui.onboarding.onboarding_step = 3;
+                }
+                ratatui::crossterm::event::KeyCode::Char(ch) => {
+                    if !tui.debounce_char(ch) { return false; }
+                    if ch.is_ascii_digit() && tui.onboarding.onboarding_pin.len() < 8 {
+                        tui.onboarding.onboarding_pin.push(ch);
+                    }
+                }
+                _ => {}
+            }
+        }
+        5 => {
             // 确认：按 Enter 结束
             match key {
                 ratatui::crossterm::event::KeyCode::Enter => {
@@ -227,7 +269,7 @@ pub fn handle_onboarding_key(app: &mut App, tui: &mut TuiState, key: ratatui::cr
                     }
                 }
                 ratatui::crossterm::event::KeyCode::Esc => {
-                    tui.onboarding.onboarding_step = 3;
+                    tui.onboarding.onboarding_step = 4;
                 }
                 _ => {}
             }

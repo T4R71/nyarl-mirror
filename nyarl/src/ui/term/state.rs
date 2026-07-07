@@ -92,6 +92,7 @@ pub struct OnboardingUiState {
     pub onboarding_auth_selection: u8,
     pub onboarding_pref_focus: usize,
     pub onboarding_password_focus: bool,
+    pub onboarding_pin: String,
 }
 
 impl Default for OnboardingUiState {
@@ -104,6 +105,7 @@ impl Default for OnboardingUiState {
             onboarding_auth_selection: 1,
             onboarding_pref_focus: 0,
             onboarding_password_focus: true,
+            onboarding_pin: String::new(),
         }
     }
 }
