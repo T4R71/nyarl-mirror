@@ -15,6 +15,7 @@
 //! - bit 0: `is_room` (1=群聊房间, 0=1v1 直连)
 
 use crate::crypto::sealed_box;
+use crate::error::PqcError;
 use hkdf::Hkdf;
 use sha2::Sha256;
 use base64::Engine as _;
@@ -33,12 +34,15 @@ pub struct InviteInfo {
     pub relay: String,
 }
 
-/// 派生邀请码加密密钥（静态，所有客户端一致）
-fn invite_key() -> [u8; 32] {
-    let hkdf = Hkdf::<Sha256>::new(None, b"nyarl-invite-static-v1");
+/// 派生邀请码加密密钥（从数据密钥派生，所有客户端一致）
+fn invite_key() -> Result<[u8; 32], PqcError> {
+    let master = crate::auth::passphrase::get_data_key()
+        .unwrap_or_default();
+    let hkdf = Hkdf::<Sha256>::new(None, &master);
     let mut key = [0u8; 32];
-    _ = hkdf.expand(b"invite-key", &mut key);
-    key
+    hkdf.expand(b"invite-key", &mut key)
+        .map_err(|_| PqcError::Crypto("invite key derivation failed".into()))?;
+    Ok(key)
 }
 
 /// 编码邀请码：从身份公钥和连接信息生成加密 base64url 字符串
@@ -78,7 +82,8 @@ pub fn encode_invite(
     payload.extend_from_slice(&u16::try_from(relay_bytes.len()).expect("中继地址过长").to_le_bytes());
     payload.extend_from_slice(relay_bytes);
 
-    let ct = sealed_box::seal(&invite_key(), &payload);
+    let key = invite_key().unwrap_or_default();
+    let ct = sealed_box::seal(&key, &payload);
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&ct)
 }
 
@@ -92,7 +97,8 @@ pub fn decode_invite(code: &str) -> Result<InviteInfo, String> {
         .decode(code)
         .map_err(|_e| "邀请码格式无效（非 base64url）".to_owned())?;
 
-    let plain = sealed_box::open(&invite_key(), &raw)
+    let key = invite_key().unwrap_or_default();
+    let plain = sealed_box::open(&key, &raw)
         .map_err(|_e| "邀请码解密失败（可能已损坏）".to_owned())?;
 
     if plain.len() < 108 {

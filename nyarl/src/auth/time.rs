@@ -1,4 +1,5 @@
 //! 可信时间验证 —— 从 HTTPS Date header 获取时间，交叉验证
+//! - 如果 ureq TLS 特性不可用，所有 HTTPS 请求失败，回退到本地时间
 //!
 //! 使用 ureq（rustls TLS）发起真正的 HTTPS 请求，
 //! 从多个源的 Date 响应头提取服务器时间戳。

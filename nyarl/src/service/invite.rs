@@ -22,7 +22,9 @@ fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
     for (i, p) in parts.iter().enumerate() {
         let v: u16 = p.parse().ok()?;
         if v > 255 { return None; }
-        *octets.get_mut(i).expect("i < 4") = u8::try_from(v).unwrap_or(255);
+        if let Some(o) = octets.get_mut(i) {
+            *o = u8::try_from(v).unwrap_or(255);
+        }
     }
     Some(octets)
 }

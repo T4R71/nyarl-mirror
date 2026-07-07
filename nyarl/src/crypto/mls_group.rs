@@ -358,7 +358,8 @@ impl MlsGroupState {
         {
             let storage_values: Vec<(Vec<u8>, Vec<u8>)> = serde_json::from_slice(storage_json)
                 .map_err(|e| PqcError::Format(format!("storage json: {e}")))?;
-            let mut values = backend.storage().values.write().unwrap();
+            let mut values = backend.storage().values.write()
+                .map_err(|_e| PqcError::Crypto("MLS storage lock poisoned".into()))?;
             for (k, v) in storage_values {
                 values.insert(k, v);
             }
