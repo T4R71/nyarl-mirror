@@ -35,6 +35,30 @@ pub fn hkdf_expand_32(master: &[u8], info: &[u8]) -> Result<[u8; 32], PqcError> 
     Ok(key)
 }
 
+/// HKDF-SHA256 扩展，写入预分配缓冲区（用于 `Zeroizing` 或其他预分配容器）
+///
+/// # Errors
+///
+/// 当 HKDF 扩展失败时返回 `PqcError`。
+pub fn hkdf_expand_into(master: &[u8], info: &[u8], output: &mut [u8]) -> Result<(), PqcError> {
+    let hkdf = Hkdf::<Sha256>::new(None, master);
+    hkdf.expand(info, output)
+        .map_err(|_e| PqcError::Crypto("HKDF expand 失败".into()))?;
+    Ok(())
+}
+
+/// HKDF-SHA256 带盐扩展，写入预分配缓冲区
+///
+/// # Errors
+///
+/// 当 HKDF 扩展失败时返回 `PqcError`。
+pub fn hkdf_expand_salted_into(master: &[u8], salt: &[u8], info: &[u8], output: &mut [u8]) -> Result<(), PqcError> {
+    let hkdf = Hkdf::<Sha256>::new(Some(salt), master);
+    hkdf.expand(info, output)
+        .map_err(|_e| PqcError::Crypto("HKDF expand 失败".into()))?;
+    Ok(())
+}
+
 /// `派生传输层加密密钥：BLAKE2b(shared_secret` || "nyarl-transport-v1")
 ///
 /// 用于 TCP/Tor 传输层的 XChaCha20-Poly1305 加密

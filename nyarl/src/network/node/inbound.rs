@@ -44,6 +44,6 @@ pub(super) async fn handle_inbound(
     let hm = crate::network::transport::recv(&mut stream, &transport_key).await?;
     let result = crate::crypto::handshake::complete_handshake(&hm, &identity, &prekey, &peer_pk)?;
     let ratchet = RatchetState::new(result.root_key, result.chain_key,
-        result.our_ratchet_sk, result.our_ratchet_pk, result.peer_ratchet_pk);
+        result.our_ratchet_sk, result.our_ratchet_pk, result.peer_ratchet_pk)?;
     spawn_bidirectional_from_boxed(Box::new(stream), ratchet, peer_id_hex, pk_bytes, event_tx, Some(transport_key)).await
 }

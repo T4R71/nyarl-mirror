@@ -9,10 +9,9 @@
 use crate::auth::time::fetch_trusted_time;
 use crate::error::PqcError;
 use crate::crypto::sealed_box;
+use crate::crypto::kdf;
 use argon2::Argon2;
 use blake2::Digest as _;
-use hkdf::Hkdf;
-use sha2::Sha256;
 use zeroize::Zeroizing;
 use subtle::ConstantTimeEq as _;
 use parking_lot::Mutex;
@@ -89,13 +88,10 @@ pub fn set_passphrase(password: &str) -> Result<Vec<u8>, PqcError> {
     let derived = derive_argon2_key(password, &salt)?;
 
     // HKDF 派生两个独立密钥: verify_hash(存入DB验证) + data_key(缓存用于加解密)
-    let hkdf = Hkdf::<Sha256>::new(None, &derived);
     let mut verify_hash = [0u8; 32];
     let mut data_key = Zeroizing::new([0u8; 32]);
-    hkdf.expand(b"nyarl-pass-verify-v1", &mut verify_hash)
-        .map_err(|_e| PqcError::Crypto("HKDF verify 派生失败".into()))?;
-    hkdf.expand(b"nyarl-pass-data-v1", &mut *data_key)
-        .map_err(|_e| PqcError::Crypto("HKDF data 派生失败".into()))?;
+    kdf::hkdf_expand_into(&derived, b"nyarl-pass-verify-v1", &mut verify_hash)?;
+    kdf::hkdf_expand_into(&derived, b"nyarl-pass-data-v1", &mut *data_key)?;
 
     // 缓存 data_key
     *CACHED_KEY.lock() = Some(data_key_to_secure(data_key));
@@ -179,18 +175,15 @@ pub fn unlock(password: &str, stored: &[u8]) -> Result<(), PqcError> {
 
     let derived = derive_argon2_key(password, &salt)?;
 
-    let hkdf = Hkdf::<Sha256>::new(None, &derived);
     let mut verify_hash = [0u8; 32];
-    hkdf.expand(b"nyarl-pass-verify-v1", &mut verify_hash)
-        .map_err(|_e| PqcError::Crypto("HKDF verify 派生失败".into()))?;
+    kdf::hkdf_expand_into(&derived, b"nyarl-pass-verify-v1", &mut verify_hash)?;
 
     if verify_hash.ct_eq(&expected_verify).unwrap_u8() != 1 {
         return Err(PqcError::BadPassphrase);
     }
 
     let mut data_key = Zeroizing::new([0u8; 32]);
-    hkdf.expand(b"nyarl-pass-data-v1", &mut *data_key)
-        .map_err(|_e| PqcError::Crypto("HKDF data 派生失败".into()))?;
+    kdf::hkdf_expand_into(&derived, b"nyarl-pass-data-v1", &mut *data_key)?;
 
     *CACHED_KEY.lock() = Some(data_key_to_secure(data_key));
     Ok(())
@@ -598,9 +591,8 @@ fn encrypt_lockout_data_with_password_fallback(password: &str, plaintext: &[u8])
 /// 获取锁定数据用的加密密钥（回退策略：优先用 `data_key，否则从口令派生`）
 fn lockout_encryption_key() -> Option<[u8; 32]> {
     if let Ok(master) = get_data_key() {
-        let hkdf = Hkdf::<Sha256>::new(None, &master);
         let mut key = [0u8; 32];
-        if hkdf.expand(b"nyarl-lockout-v1", &mut key).is_ok() {
+        if kdf::hkdf_expand_into(&master, b"nyarl-lockout-v1", &mut key).is_ok() {
             return Some(key);
         }
     }

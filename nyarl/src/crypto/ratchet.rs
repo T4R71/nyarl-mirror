@@ -1,7 +1,6 @@
 use crate::error::PqcError;
 use crate::crypto::sealed_box;
-use hkdf::Hkdf;
-use sha2::Sha256;
+use crate::crypto::kdf;
 use zeroize::Zeroizing;
 use dryoc::dryocsecretbox::{DryocSecretBox, Key, Nonce};
 
@@ -61,16 +60,15 @@ impl RatchetState {
         our_dh_sk: Zeroizing<[u8; 32]>,
         our_dh_pk: [u8; 32],
         peer_dh_pk: [u8; 32],
-    ) -> Self {
+    ) -> Result<Self, PqcError> {
         // FIX P0-5: 从同一个 chain_key 派生出两个方向独立的链密钥
         // 防止双方首条响应消息使用相同 msg_key + nonce 导致 AEAD nonce 复用
-        let hkdf = Hkdf::<Sha256>::new(None, &*chain_key);
         let mut chain_key_send = Zeroizing::new([0u8; 32]);
-        _ = hkdf.expand(b"nyarl-chain-send-v3", &mut *chain_key_send);
+        kdf::hkdf_expand_into(&*chain_key, b"nyarl-chain-send-v3", &mut *chain_key_send)?;
         let mut chain_key_recv = Zeroizing::new([0u8; 32]);
-        _ = hkdf.expand(b"nyarl-chain-recv-v3", &mut *chain_key_recv);
+        kdf::hkdf_expand_into(&*chain_key, b"nyarl-chain-recv-v3", &mut *chain_key_recv)?;
         let peer_dh_known = peer_dh_pk.iter().any(|&b| b != 0);
-        Self {
+        Ok(Self {
             root_key, chain_key_send, chain_key_recv,
             dh_sk: our_dh_sk, dh_pk: our_dh_pk, peer_dh_pk,
             peer_dh_known,
@@ -82,7 +80,7 @@ impl RatchetState {
             send_msg_id: rand::random::<u64>(),
             seen_msg_ids: VecDeque::with_capacity(MAX_SEEN_IDS),
             seen_set: HashSet::with_capacity(MAX_SEEN_IDS),
-        }
+        })
     }
 
     /// 记录已接收的消息 ID，查重 + 滑动窗口
@@ -274,15 +272,12 @@ impl RatchetState {
 
     /// 基础 `msg_key` + nonce 派生（纯函数，无副作用）
     fn derive_msg_key_impl(chain_key: &[u8; 32], counter: u32) -> Result<(Zeroizing<[u8; 32]>, Nonce), PqcError> {
-        let hkdf = Hkdf::<Sha256>::new(Some(&counter.to_le_bytes()), chain_key);
         let mut msg_key = Zeroizing::new([0u8; 32]);
-        hkdf.expand(b"nyarl-msg-key-v3", &mut *msg_key)
-            .map_err(|_e| PqcError::Crypto("HKDF expand".into()))?;
+        kdf::hkdf_expand_salted_into(chain_key, &counter.to_le_bytes(), b"nyarl-msg-key-v3", &mut *msg_key)?;
         // FIX P0-3: 构造完整 24 字节 Nonce: [counter:4][HKDF 派生 20 字节]
         // 确保 Nonce 唯一性，防止 XChaCha20-Poly1305 复用
         let mut nonce_deriver = [0u8; 20];
-        hkdf.expand(b"nyarl-nonce-v3", &mut nonce_deriver)
-            .map_err(|_e| PqcError::Crypto("Nonce HKDF expand".into()))?;
+        kdf::hkdf_expand_salted_into(chain_key, &counter.to_le_bytes(), b"nyarl-nonce-v3", &mut nonce_deriver)?;
         let mut nonce_bytes = [0u8; 24];
         nonce_bytes[..4].copy_from_slice(&counter.to_le_bytes());
         nonce_bytes[4..].copy_from_slice(&nonce_deriver);
@@ -291,10 +286,8 @@ impl RatchetState {
 
     /// `对称棘轮：HKDF(chain_key`, `SYM_RATCHET_INFO`) → `new_chain_key`
     fn sym_ratchet(chain_key: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, PqcError> {
-        let hkdf = Hkdf::<Sha256>::new(None, chain_key);
         let mut new_key = Zeroizing::new([0u8; 32]);
-        hkdf.expand(SYM_RATCHET_INFO, &mut *new_key)
-            .map_err(|_e| PqcError::Crypto("sym ratchet".into()))?;
+        kdf::hkdf_expand_into(chain_key, SYM_RATCHET_INFO, &mut *new_key)?;
         Ok(new_key)
     }
 
@@ -313,13 +306,10 @@ impl RatchetState {
         combined.extend_from_slice(&*self.root_key);
         combined.extend_from_slice(&*self.pq_ss);
         combined.extend_from_slice(ss);
-        let hkdf = Hkdf::<Sha256>::new(None, &combined);
         let mut new_root = Zeroizing::new([0u8; 32]);
-        hkdf.expand(b"nyarl-pq-ratchet-v3", &mut *new_root)
-            .map_err(|_e| PqcError::Crypto("HKDF expand".into()))?;
+        kdf::hkdf_expand_into(&combined, b"nyarl-pq-ratchet-v3", &mut *new_root)?;
         let mut new_pq_ss = Zeroizing::new([0u8; 32]);
-        hkdf.expand(b"nyarl-pq-ss-v3", &mut *new_pq_ss)
-            .map_err(|_e| PqcError::Crypto("HKDF expand".into()))?;
+        kdf::hkdf_expand_into(&combined, b"nyarl-pq-ss-v3", &mut *new_pq_ss)?;
         self.root_key = new_root;
         self.pq_ss = new_pq_ss;
         Ok(())
@@ -329,19 +319,14 @@ impl RatchetState {
     ///
     /// `assign_send` = true 时赋值给 `chain_key_send，false` 时赋值给 `chain_key_recv`
     fn dh_mix(&mut self, dh_output: [u8; 32], assign_send: bool) -> Result<(), PqcError> {
-        use hkdf::Hkdf;
-        use sha2::Sha256;
         let mut combined = Vec::with_capacity(96);
         combined.extend_from_slice(&*self.root_key);
         combined.extend_from_slice(&dh_output);
         combined.extend_from_slice(&*self.pq_ss);
-        let hkdf = Hkdf::<Sha256>::new(None, &combined);
         let mut new_root = Zeroizing::new([0u8; 32]);
-        hkdf.expand(b"nyarl-ratchet-root-v3", &mut *new_root)
-            .map_err(|_e| PqcError::Crypto("HKDF expand".into()))?;
+        kdf::hkdf_expand_into(&combined, b"nyarl-ratchet-root-v3", &mut *new_root)?;
         let mut new_chain = Zeroizing::new([0u8; 32]);
-        hkdf.expand(b"nyarl-ratchet-chain-v3", &mut *new_chain)
-            .map_err(|_e| PqcError::Crypto("HKDF expand".into()))?;
+        kdf::hkdf_expand_into(&combined, b"nyarl-ratchet-chain-v3", &mut *new_chain)?;
         self.root_key = new_root;
         if assign_send {
             self.chain_key_send = new_chain;

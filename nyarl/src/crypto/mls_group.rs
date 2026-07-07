@@ -5,6 +5,7 @@
 
 use crate::error::PqcError;
 use crate::crypto::sealed_box;
+use crate::crypto::kdf;
 
 use openmls::prelude::*;
 use openmls::prelude::tls_codec::{Serialize as _, Deserialize as _};
@@ -12,8 +13,6 @@ use openmls_rust_crypto::OpenMlsRustCrypto;
 use openmls_basic_credential::SignatureKeyPair;
 use zeroize::Zeroizing;
 use rand::RngCore as _;
-use hkdf::Hkdf;
-use sha2::Sha256;
 use sled::Db;
 
 pub struct MlsGroupState {
@@ -180,7 +179,8 @@ impl MlsGroupState {
 
         // 4. 导出 MemoryStorage 的 values HashMap
         let storage_values: Vec<(Vec<u8>, Vec<u8>)> = {
-            let values = self.backend.storage().values.read().unwrap();
+            let values = self.backend.storage().values.read()
+            .map_err(|_e| PqcError::Crypto("MLS storage lock poisoned".into()))?;
             values.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
         };
         let storage_json = serde_json::to_vec(&storage_values)
@@ -405,10 +405,8 @@ impl MlsGroupState {
     /// HKDF-SHA256(epoch_id || "nyarl-epoch-room-key-v1", `PqRoomKey`)
     /// `epoch_id` 是公开的 `GroupEpoch` 值，每次 Commit 递增，保证前向安全性
     fn derive_epoch_key(pq_room_key: &[u8; 32], epoch_id: &[u8]) -> Result<[u8; 32], PqcError> {
-        let hkdf = Hkdf::<Sha256>::new(Some(epoch_id), pq_room_key);
         let mut key = [0u8; 32];
-        hkdf.expand(b"nyarl-epoch-room-key-v1", &mut key)
-            .map_err(|_e| PqcError::Crypto("epoch 密钥 HKDF 派生失败".into()))?;
+        kdf::hkdf_expand_salted_into(pq_room_key, epoch_id, b"nyarl-epoch-room-key-v1", &mut key)?;
         Ok(key)
     }
 
@@ -634,11 +632,9 @@ impl MlsGroupState {
 
 pub(crate) fn derive_room_key(room_id: &[u8; 32]) -> Result<[u8; 32], PqcError> {
     let master = crate::auth::passphrase::get_data_key()?;
-    let hkdf = Hkdf::<Sha256>::new(None, &master);
     let mut key = [0u8; 32];
     let info = format!("nyarl-rooms-v1:{}", hex::encode(room_id));
-    hkdf.expand(info.as_bytes(), &mut key)
-        .map_err(|_e| PqcError::Crypto("room HKDF 派生失败".into()))?;
+    kdf::hkdf_expand_into(&master, info.as_bytes(), &mut key)?;
     Ok(key)
 }
 
