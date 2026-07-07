@@ -128,17 +128,12 @@ impl AppConfig {
         if let Some(db) = get_db() {
             if let Ok(Some(data)) = db.get(CONFIG_KEY) {
                 if data.len() > 40 {
-                    let Some(nonce_bytes) = data.get(16..40).and_then(|d| <[u8; 24]>::try_from(d).ok()) else { return Self::fallback(); };
-                    let nonce = dryoc::dryocsecretbox::Nonce::from(nonce_bytes);
                     if let Some(raw_key) = Self::derive_key() {
-                        let key = dryoc::dryocsecretbox::Key::from(raw_key);
-                        if let Some(data_tail) = data.get(40..) {
-                            if let Ok(dryocbox) = dryoc::dryocsecretbox::DryocSecretBox::from_bytes(data_tail) {
-                                if let Ok(json) = dryocbox.decrypt_to_vec(&nonce, &key) {
-                                    if let Ok(c) = serde_json::from_slice::<Self>(&json) {
-                                        Self::sync_globals(&c);
-                                        return c;
-                                    }
+                        if let Some(sealed_data) = data.get(16..) {
+                            if let Ok(json) = crate::crypto::sealed_box::open(&raw_key, sealed_data) {
+                                if let Ok(c) = serde_json::from_slice::<Self>(&json) {
+                                    Self::sync_globals(&c);
+                                    return c;
                                 }
                             }
                         }
@@ -162,15 +157,10 @@ impl AppConfig {
         let path = Self::path();
         let data = std::fs::read(&path).map_err(|_e| ())?;
         if data.len() <= 40 { return Err(()); }
-        let nonce = dryoc::dryocsecretbox::Nonce::from(
-            <[u8; 24]>::try_from(data.get(16..40).ok_or(())?).map_err(|_e| ())?
-        );
+        let sealed_data = data.get(16..).ok_or(())?;
         if let Some(raw_key) = Self::derive_key() {
-            let key = dryoc::dryocsecretbox::Key::from(raw_key);
-            if let Ok(dryocbox) = dryoc::dryocsecretbox::DryocSecretBox::from_bytes(data.get(40..).ok_or(())?) {
-                if let Ok(json) = dryocbox.decrypt_to_vec(&nonce, &key) {
-                    return serde_json::from_slice::<Self>(&json).map_err(|_e| ());
-                }
+            if let Ok(json) = crate::crypto::sealed_box::open(&raw_key, sealed_data) {
+                return serde_json::from_slice::<Self>(&json).map_err(|_e| ());
             }
         }
         Err(())
@@ -189,19 +179,13 @@ impl AppConfig {
 
         let mut salt = [0u8; 16];
         rand::rng().fill_bytes(&mut salt);
-        let mut nonce_bytes = [0u8; 24];
-        rand::rng().fill_bytes(&mut nonce_bytes);
-        let nonce = dryoc::dryocsecretbox::Nonce::from(nonce_bytes);
 
         if let Some(raw_key) = Self::derive_key() {
-            let key = dryoc::dryocsecretbox::Key::from(raw_key);
-            let dryocbox = dryoc::dryocsecretbox::DryocSecretBox::encrypt_to_vecbox(&json, &nonce, &key);
-            let encrypted = dryocbox.to_vec();
+            let sealed = crate::crypto::sealed_box::seal(&raw_key, &json);
 
-            let mut out = Vec::with_capacity(40_usize.saturating_add(encrypted.len()));
+            let mut out = Vec::with_capacity(16_usize.saturating_add(sealed.len()));
             out.extend_from_slice(&salt);
-            out.extend_from_slice(&nonce_bytes);
-            out.extend_from_slice(&encrypted);
+            out.extend_from_slice(&sealed);
 
             // 写入 sled
             if let Some(db) = get_db() {
