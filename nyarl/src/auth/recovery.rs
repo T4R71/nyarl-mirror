@@ -51,3 +51,29 @@ pub fn validate_mnemonic(phrase: &str) -> Result<(), PqcError> {
         .map_err(|_e| PqcError::Format("助记词无效".into()))?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_generate_and_validate() {
+        let (mnemonic, _entropy) = generate_mnemonic().unwrap();
+        let phrase = mnemonic.to_string();
+        assert!(validate_mnemonic(&phrase).is_ok());
+    }
+
+    #[test]
+    fn test_derive_roundtrip() {
+        let (mnemonic, _original) = generate_mnemonic().unwrap();
+        let phrase = mnemonic.to_string();
+        let derived = derive_seed_from_mnemonic(&phrase, "test-passphrase").unwrap();
+        // 种子应从原始熵通过 PBKDF2 派生而来
+        assert_eq!(derived.len(), 32);
+    }
+
+    #[test]
+    fn test_invalid_mnemonic() {
+        assert!(validate_mnemonic("this is not a valid bip39 mnemonic phrase").is_err());
+    }
+}

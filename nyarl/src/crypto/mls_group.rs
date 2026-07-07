@@ -869,3 +869,32 @@ pub fn load_room_state(db: &Db, room_id: &[u8; 32]) -> Result<Option<MlsGroupSta
         None => Ok(None),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_create_and_encrypt() {
+        let group_id = vec![0x10u8; 32];
+        let mut state = MlsGroupState::create(group_id.clone(), "test-group", 0, false).unwrap();
+        let plain = b"hello mls group";
+        let ct = state.encrypt_message(plain).unwrap();
+        assert!(!ct.is_empty());
+    }
+
+    #[test]
+    fn test_export_key_package() {
+        let group_id = vec![0x20u8; 32];
+        let state = MlsGroupState::create(group_id, "test-kp", 0, false).unwrap();
+        let kp = state.export_key_package().unwrap();
+        assert!(!kp.is_empty());
+    }
+
+    #[test]
+    fn test_prepare_joiner() {
+        let state = MlsGroupState::prepare_joiner("test-joiner").unwrap();
+        assert!(state.group.is_none());
+        assert!(!state.export_key_package().unwrap().is_empty());
+    }
+}

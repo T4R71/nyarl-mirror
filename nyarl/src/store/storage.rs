@@ -132,3 +132,32 @@ impl AppStorage {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_storage() -> AppStorage {
+        let dir = std::env::temp_dir().join(format!("nyarl_store_test_{}", rand::random::<u64>()));
+        let path = dir.to_string_lossy().to_string();
+        AppStorage::open(&path).unwrap()
+    }
+
+    #[test]
+    fn test_seed_save_load_device_lock() {
+        let storage = temp_storage();
+        let seed = [0xABu8; 32];
+        storage.save_identity_seed(&seed).unwrap();
+        let loaded = storage.load_identity_seed().unwrap();
+        assert_eq!(loaded, Some(seed));
+    }
+
+    #[test]
+    fn test_no_binding_returns_none() {
+        let storage = temp_storage();
+        assert!(!storage.has_tpm_binding());
+        assert!(!storage.has_device_binding());
+        let result = storage.load_identity_seed().unwrap();
+        assert_eq!(result, None);
+    }
+}

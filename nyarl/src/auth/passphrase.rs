@@ -406,3 +406,44 @@ pub fn load_key_into_cache(db: &sled::Db) -> Result<(), PqcError> {
     screen_unlock_restore(db)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db() -> sled::Db {
+        let dir = std::env::temp_dir().join(format!("nyarl_test_{}", rand::random::<u64>()));
+        sled::open(&dir).unwrap()
+    }
+
+    #[test]
+    fn test_pin_set_and_verify() {
+        let db = temp_db();
+        set_pin(&db, "123456").unwrap();
+        assert!(has_pin(&db));
+        assert!(verify_pin(&db, "123456").unwrap());
+        assert!(!verify_pin(&db, "654321").unwrap());
+        drop(db);
+    }
+
+    #[test]
+    fn test_pin_too_short() {
+        let db = temp_db();
+        assert!(set_pin(&db, "123").is_err());
+        drop(db);
+    }
+
+    #[test]
+    fn test_pin_too_long() {
+        let db = temp_db();
+        assert!(set_pin(&db, "123456789").is_err());
+        drop(db);
+    }
+
+    #[test]
+    fn test_pin_non_digit() {
+        let db = temp_db();
+        assert!(set_pin(&db, "abcd12").is_err());
+        drop(db);
+    }
+}
+
