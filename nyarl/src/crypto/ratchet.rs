@@ -17,6 +17,10 @@ const PQ_INTERVAL: u32 = 10;
 /// 确保攻击者获得当前 `chain_key` 后无法推算之前的 `msg_key`
 const SYM_RATCHET_INFO: &[u8] = b"nyarl-chain-sym-next-v3";
 
+/// 随机重验证间隔范围（消息数）
+const REHANDSHAKE_MIN: u32 = 50;
+const REHANDSHAKE_MAX: u32 = 150;
+
 /// `应用层重放保护：seen_ids` 滑动窗口最大容量
 const MAX_SEEN_IDS: usize = 1000;
 
@@ -45,6 +49,8 @@ pub struct RatchetState {
     /// 应用层重放保护（P2-2）：接收方滑动窗口，存已见消息 ID
     seen_msg_ids: VecDeque<u64>,
     seen_set: HashSet<u64>,
+    /// 随机重验证：下次触发 PQ 棘轮的计数器阈值
+    rehandshake_at: u32,
 }
 
 pub struct RatchetOutput {
@@ -80,6 +86,7 @@ impl RatchetState {
             send_msg_id: rand::random::<u64>(),
             seen_msg_ids: VecDeque::with_capacity(MAX_SEEN_IDS),
             seen_set: HashSet::with_capacity(MAX_SEEN_IDS),
+            rehandshake_at: rand::random_range(REHANDSHAKE_MIN..REHANDSHAKE_MAX),
         })
     }
 
@@ -117,6 +124,14 @@ impl RatchetState {
         let ciphertext = sealed_box::seal_with_nonce(&msg_key, &nonce, &msg_plain);
         self.send_counter = self.send_counter.wrapping_add(1);
         self.pq_send_counter = self.pq_send_counter.wrapping_add(1);
+
+        // 随机重验证：达到阈值时强制触发 PQ 棘轮，刷新 root_key
+        if self.send_counter >= self.rehandshake_at && !self.peer_pq_pk.is_empty() {
+            self.pq_send_counter = PQ_INTERVAL; // 强制触发下方 pq_ct 生成
+            self.rehandshake_at = self.send_counter.saturating_add(
+                rand::random_range(REHANDSHAKE_MIN..REHANDSHAKE_MAX)
+            );
+        }
 
         let new_dh_pk = if self.peer_dh_known {
             let (new_sk, new_pk) = crate::crypto::random_x25519_keypair();
@@ -363,6 +378,7 @@ impl RatchetState {
         for id in &self.seen_msg_ids {
             data.extend_from_slice(&id.to_le_bytes());
         }
+        data.extend_from_slice(&self.rehandshake_at.to_le_bytes());
 
         // 加密完成后立即清零明文缓冲区，防止私钥材料残留在内存中
         let out = sealed_box::seal(wrap_key, &data);
@@ -408,7 +424,7 @@ impl RatchetState {
 
         let data = sealed_box::open(wrap_key, encrypted)?;
 
-        if data.len() < 32*7 + 64 + 4*5 + 2 + 8 + 4 { return Err(PqcError::Format("棘轮状态损坏".into())); }
+        if data.len() < 32*7 + 64 + 4*5 + 2 + 8 + 4 + 4 { return Err(PqcError::Format("棘轮状态损坏".into())); }
         let mut pos = 0;
         let root_key = Zeroizing::new(read32(&data, &mut pos)?);
         let chain_key_send = Zeroizing::new(read32(&data, &mut pos)?);
@@ -472,6 +488,9 @@ impl RatchetState {
             seen_msg_ids.push_back(id);
         }
 
+        // rehandshake_at
+        let rehandshake_at = read_u32(&data, &mut pos)?;
+
         Ok(Self {
             root_key, chain_key_send, chain_key_recv,
             dh_sk, dh_pk, peer_dh_pk, peer_dh_known,
@@ -479,6 +498,7 @@ impl RatchetState {
             pq_ss, pq_dk_seed, peer_pq_pk,
             pq_send_counter, pq_recv_counter,
             send_msg_id, seen_msg_ids, seen_set,
+            rehandshake_at,
         })
     }
 }
