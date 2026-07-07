@@ -112,7 +112,7 @@ impl RatchetState {
 
         // 从 send_chain 派生 msg_key + nonce（带对称棘轮自推进）
         let (msg_key, nonce) = self.derive_message_key_send()?;
-        let ciphertext = sealed_box::seal_with_nonce(&*msg_key, &nonce, &msg_plain);
+        let ciphertext = sealed_box::seal_with_nonce(&msg_key, &nonce, &msg_plain);
         self.send_counter = self.send_counter.wrapping_add(1);
         self.pq_send_counter = self.pq_send_counter.wrapping_add(1);
 
@@ -174,7 +174,7 @@ impl RatchetState {
             // 用旧 chain_key_recv 解密
             let nonce_bytes: &[u8] = nonce.as_ref();
             let nonce_arr: [u8; 24] = nonce_bytes.try_into().map_err(|_e| PqcError::Crypto("nonce 解析失败".into()))?;
-            let mut plaintext = sealed_box::open_with_nonce(&*msg_key, &nonce_arr, ciphertext)?;
+            let mut plaintext = sealed_box::open_with_nonce(&msg_key, &nonce_arr, ciphertext)?;
             self.recv_counter = self.recv_counter.wrapping_add(1);
             self.pq_recv_counter = self.pq_recv_counter.wrapping_add(1);
 
@@ -213,7 +213,7 @@ impl RatchetState {
 
             let nonce_bytes: &[u8] = nonce.as_ref();
             let nonce_arr: [u8; 24] = nonce_bytes.try_into().map_err(|_e| PqcError::Crypto("nonce 解析失败".into()))?;
-            let mut plaintext = sealed_box::open_with_nonce(&*msg_key, &nonce_arr, ciphertext)?;
+            let mut plaintext = sealed_box::open_with_nonce(&msg_key, &nonce_arr, ciphertext)?;
             self.recv_counter = self.recv_counter.wrapping_add(1);
             self.pq_recv_counter = self.pq_recv_counter.wrapping_add(1);
 
