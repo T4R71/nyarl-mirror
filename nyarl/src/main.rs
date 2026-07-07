@@ -228,7 +228,9 @@ fn main() {
                     seed.copy_from_slice(&data);
                     let stored = db.get(b"auth:default").ok().flatten()?;
                     if nyarl::auth::passphrase::unlock_with_seed(&seed, &stored).is_ok() {
-                        nyarl::auth::passphrase::clear_failed_attempts(db, "default");
+                        if let Err(e) = nyarl::auth::passphrase::clear_failed_attempts(db, "default") {
+                            eprintln!("[main] 清除失败记录失败: {e}");
+                        }
                         Some(saved_path)
                     } else { None }
                 } else { None }
@@ -270,7 +272,9 @@ fn main() {
                     seed.copy_from_slice(&data);
                     let stored = db.get(b"auth:default").ok().flatten()?;
                     if nyarl::auth::passphrase::unlock_with_seed(&seed, &stored).is_ok() {
-                        nyarl::auth::passphrase::clear_failed_attempts(db, "default");
+                        if let Err(e) = nyarl::auth::passphrase::clear_failed_attempts(db, "default") {
+                            eprintln!("[main] 清除失败记录失败: {e}");
+                        }
                         Some(saved_path)
                     } else { None }
                 } else { None }

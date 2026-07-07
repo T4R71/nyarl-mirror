@@ -158,7 +158,9 @@ impl App {
                         .ok_or("No record")?;
                     match crate::auth::passphrase::unlock(&pwd, &auth) {
                         Ok(()) => {
-                            crate::auth::passphrase::clear_failed_attempts(&s.db, "default");
+                            if let Err(e) = crate::auth::passphrase::clear_failed_attempts(&s.db, "default") {
+                                eprintln!("[auth] 清除失败记录失败: {e}");
+                            }
                         }
                         Err(_) => {
                             crate::auth::passphrase::record_failed_attempt(&s.db, "default", None)

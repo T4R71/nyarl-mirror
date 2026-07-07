@@ -65,7 +65,8 @@ impl App {
                     std::fs::write(&keyfile_name, seed)
                         .map_err(|e| format!("write keyfile: {e:?}"))?;
                     // 保存路径
-                    crate::auth::passphrase::save_keyfile_path(&db, &keyfile_name);
+                    crate::auth::passphrase::save_keyfile_path(&db, &keyfile_name)
+                        .map_err(|e| format!("save keyfile path: {e:?}"))?;
                     crate::dlog!("[setup-keyfile] first time: created new seed and keyfile");
                 } else {
                     // 第二次启动：CACHED_KEY 已由 unlock_with_seed 设置，直接继续

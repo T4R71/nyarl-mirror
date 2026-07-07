@@ -240,9 +240,10 @@ pub fn get_username() -> Option<String> {
 }
 
 /// 保存密钥文件路径到 sled DB（供下次自动加载）
-pub fn save_keyfile_path(db: &sled::Db, path: &str) {
-    _ = db.insert(b"auth:default:keyfile", path.as_bytes());
-    _ = db.flush();
+pub fn save_keyfile_path(db: &sled::Db, path: &str) -> Result<(), PqcError> {
+    db.insert(b"auth:default:keyfile", path.as_bytes())?;
+    db.flush()?;
+    Ok(())
 }
 
 /// 从 sled DB 读取密钥文件路径
@@ -325,8 +326,8 @@ pub fn check_lockout(db: &sled::Db, username: &str) -> Result<u64, PqcError> {
             }
         }
         // 无法解密或已过期，清除损坏的锁定记录
-        _ = db.remove(locked_key.as_bytes());
-        _ = db.flush();
+        db.remove(locked_key.as_bytes())?;
+        db.flush()?;
     }
     Ok(0)
 }
@@ -416,11 +417,13 @@ pub fn record_failed_attempt(db: &sled::Db, username: &str, app_storage: Option<
     let attempts_key = format!("auth:{username}:attempts_enc");
     let locked_key = format!("auth:{username}:locked_enc");
 
-    let count = read_attempt_count(db, &attempts_key)?.checked_add(1).expect("attempt count overflow");
+    let count = read_attempt_count(db, &attempts_key)?
+        .checked_add(1)
+        .ok_or_else(|| PqcError::Crypto("attempt count overflow".into()))?;
 
     // 加密存储新计数
     if let Some(enc) = encrypt_lockout_data(&count.to_le_bytes()) {
-        _ = db.insert(attempts_key.as_bytes(), enc);
+        db.insert(attempts_key.as_bytes(), enc)?;
     }
 
     let duration = lock_duration(count);
@@ -432,7 +435,7 @@ pub fn record_failed_attempt(db: &sled::Db, username: &str, app_storage: Option<
         lock_data.extend_from_slice(&locked_until.to_le_bytes());
         lock_data.extend_from_slice(&count.to_le_bytes());
         if let Some(enc) = encrypt_lockout_data(&lock_data) {
-            _ = db.insert(locked_key.as_bytes(), enc);
+            db.insert(locked_key.as_bytes(), enc)?;
         }
         db.flush()?;
 
@@ -440,7 +443,9 @@ pub fn record_failed_attempt(db: &sled::Db, username: &str, app_storage: Option<
         let policy = read_policy(db);
         if policy.self_destruct {
             if let Some(storage) = app_storage {
-                _ = storage.wipe_all_data();
+                if let Err(e) = storage.wipe_all_data() {
+                    eprintln!("[CRITICAL] 数据焚毁失败: {e}");
+                }
                 return Ok(u64::MAX); // 特殊值：表示已焚毁
             }
         }
@@ -473,11 +478,11 @@ pub fn record_failed_attempt_with_password(db: &sled::Db, username: &str, passwo
         })
         .unwrap_or(0)
         .checked_add(1)
-        .expect("attempt count overflow");
+        .ok_or_else(|| PqcError::Crypto("attempt count overflow".into()))?;
 
     let enc = encrypt_lockout_data(&count.to_le_bytes())
         .unwrap_or_else(|| encrypt_lockout_data_with_password(password, &count.to_le_bytes()));
-    _ = db.insert(attempts_key.as_bytes(), enc);
+    db.insert(attempts_key.as_bytes(), enc)?;
 
     let duration = lock_duration(count);
 
@@ -489,13 +494,15 @@ pub fn record_failed_attempt_with_password(db: &sled::Db, username: &str, passwo
         lock_data.extend_from_slice(&count.to_le_bytes());
         let enc = encrypt_lockout_data(&lock_data)
             .unwrap_or_else(|| encrypt_lockout_data_with_password(password, &lock_data));
-        _ = db.insert(locked_key.as_bytes(), enc);
+        db.insert(locked_key.as_bytes(), enc)?;
         db.flush()?;
 
         let policy = read_policy(db);
         if policy.self_destruct {
             if let Some(storage) = app_storage {
-                _ = storage.wipe_all_data();
+                if let Err(e) = storage.wipe_all_data() {
+                    eprintln!("[CRITICAL] 数据焚毁失败: {e}");
+                }
                 return Ok(u64::MAX);
             }
         }
@@ -507,10 +514,11 @@ pub fn record_failed_attempt_with_password(db: &sled::Db, username: &str, passwo
 }
 
 /// 登录成功后清除失败记录
-pub fn clear_failed_attempts(db: &sled::Db, username: &str) {
-    _ = db.remove(format!("auth:{username}:attempts_enc").as_bytes());
-    _ = db.remove(format!("auth:{username}:locked_enc").as_bytes());
-    _ = db.flush();
+pub fn clear_failed_attempts(db: &sled::Db, username: &str) -> Result<(), PqcError> {
+    db.remove(format!("auth:{username}:attempts_enc").as_bytes())?;
+    db.remove(format!("auth:{username}:locked_enc").as_bytes())?;
+    db.flush()?;
+    Ok(())
 }
 
 /// 从口令直接派生锁定专用密钥，不依赖已解锁的 `CACHED_KEY`

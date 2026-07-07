@@ -138,9 +138,11 @@ pub fn handle_login_key(app: &mut App, tui: &mut TuiState, key: ratatui::crosste
                                     let data = std::fs::read(entry.path()).ok()?;
                                     if data.len() == 32 {
                                         if let Ok(full_path) = entry.path().canonicalize() {
-                                            crate::auth::passphrase::save_keyfile_path(
+                                            if let Err(e) = crate::auth::passphrase::save_keyfile_path(
                                                 &db.db, &full_path.to_string_lossy()
-                                            );
+                                            ) {
+                                                eprintln!("[login] 保存密钥文件路径失败: {e}");
+                                            }
                                         }
                                         return Some(data);
                                     }
@@ -165,9 +167,13 @@ pub fn handle_login_key(app: &mut App, tui: &mut TuiState, key: ratatui::crosste
                 match crate::auth::passphrase::unlock_with_seed(&seed, &stored) {
                     Ok(()) => {
                         if !tui.login.login_keyfile_path.is_empty() {
-                            crate::auth::passphrase::save_keyfile_path(&db.db, &tui.login.login_keyfile_path);
+                            if let Err(e) = crate::auth::passphrase::save_keyfile_path(&db.db, &tui.login.login_keyfile_path) {
+                                eprintln!("[login] 保存密钥文件路径失败: {e}");
+                            }
                         }
-                        crate::auth::passphrase::clear_failed_attempts(&db.db, "default");
+                        if let Err(e) = crate::auth::passphrase::clear_failed_attempts(&db.db, "default") {
+                            eprintln!("[login] 清除失败记录失败: {e}");
+                        }
                         app.setup_after_seed();
                         tui.login.show_login = false;
                         return true;
