@@ -62,6 +62,7 @@ async-trait = "0.1"
 parking_lot = "0.12"
 machine-uid = "0.4"
 libc = "0.2"
+ureq = { version = "3", default-features = false, features = ["_tls"] }
 
 # Windows API（时区获取）
 [target.'cfg(windows)'.dependencies]

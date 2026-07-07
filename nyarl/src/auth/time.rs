@@ -1,5 +1,8 @@
 //! 可信时间验证 —— 从 HTTPS Date header 获取时间，交叉验证
 //!
+//! 使用 ureq（rustls TLS）发起真正的 HTTPS 请求，
+//! 从多个源的 Date 响应头提取服务器时间戳。
+//!
 //! - 从多个 HTTPS 源获取 Date header
 //! - 交叉验证：至少 2 个源差值 ≤ 60 秒
 //! - 与本地时间偏差 ≤ 300 秒
@@ -53,40 +56,15 @@ pub fn fetch_trusted_time() -> (Option<i64>, bool) {
 }
 
 /// 从单个 HTTPS URL 的 Date header 解析时间
-/// 使用 raw TCP（不依赖额外 HTTP 库，与 config.rs 保持一致）
 fn fetch_date_header(url: &str) -> Option<i64> {
-    use std::io::{Read as _, Write as _};
+    let agent = ureq::Agent::new_with_defaults();
+    let resp = agent.get(url)
+        .header("User-Agent", "Mozilla/5.0 (compatible; Nyarl/3.0)")
+        .call()
+        .ok()?;
 
-    // 从 URL 提取 host
-    let host = url.strip_prefix("https://")?.trim_end_matches('/');
-    let addr = format!("{host}:443");
-
-    // TCP 连接（HTTPS 不需要 TLS，因为只取 Date header 不验证内容——Date 只是明文 header）
-    // 注意：这不是安全要求的，时间仅用于防锁定绕过
-    let mut stream = std::net::TcpStream::connect_timeout(
-        &addr.parse().ok()?,
-        std::time::Duration::from_secs(5),
-    ).ok()?;
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok()?;
-
-    let req = format!(
-        "GET / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0 (compatible; Nyarl/3.0)\r\nConnection: close\r\n\r\n"
-    );
-    stream.write_all(req.as_bytes()).ok()?;
-
-    let mut resp = String::new();
-    stream.read_to_string(&mut resp).ok()?;
-
-    // 解析响应头，找 Date header
-    for line in resp.lines() {
-        let lower = line.to_lowercase();
-        if lower.starts_with("date:") {
-            let date_str = line[5..].trim();
-            let ts = parse_http_date(date_str)?;
-            return Some(ts);
-        }
-    }
-    None
+    let date_str = resp.headers().get("Date")?.to_str().ok()?;
+    parse_http_date(date_str)
 }
 
 /// 解析 RFC 7231 HTTP date 格式，返回 Unix 时间戳
