@@ -99,7 +99,7 @@ pub(crate) async fn handle_room_create_with_payload(
                 members: m,
                 creator,
                 config: config.clone(),
-                pq_room_key: pq_key,
+                pq_room_key: pq_key.clone(),
                 pq_room_key_prev: None,
                 pq_room_key_ts: now_ms(),
                 ml_kem_ct: {
@@ -124,7 +124,7 @@ pub(crate) async fn handle_room_create_with_payload(
     // 返回成功 + pq_room_key 给创建者
     let mut resp = vec![0x00u8];
     resp.extend_from_slice(&0u16.to_le_bytes());
-    resp.extend_from_slice(&pq_key);
+    resp.extend_from_slice(&*pq_key);
     transport::send(&mut stream, &tk, &resp)
         .await
         .map_err(|e| e.to_string())?;
@@ -199,14 +199,14 @@ pub(crate) async fn handle_room_join_with_payload(
     let mut lock = rooms.lock().await;
     if let Some(room) = lock.get_mut(&rid) {
         room.members.insert(joiner, (tx, identity_pk));
-        let pq_room_key = room.pq_room_key;
+        let pq_room_key = room.pq_room_key.clone();
         drop(lock);
 
         // 响应格式: [0x00] + [history_count:2] + [pq_room_key:32] + ...histories
         let history_count = u16::try_from(history.len()).unwrap_or(u16::MAX);
         let mut resp = vec![0x00u8];
         resp.extend_from_slice(&history_count.to_le_bytes());
-        resp.extend_from_slice(&pq_room_key);
+        resp.extend_from_slice(&*pq_room_key);
         transport::send(&mut stream, &tk, &resp)
             .await
             .map_err(|e| e.to_string())?;
@@ -335,7 +335,7 @@ pub(crate) async fn handle_get_room_key(
     if let Some(room) = lock.get(&rid) {
         if room.members.contains_key(&sender) {
             let mut resp = vec![0x00u8];
-            resp.extend_from_slice(&room.pq_room_key);
+            resp.extend_from_slice(&*room.pq_room_key);
             drop(lock);
             transport::send(stream, &tk, &resp)
                 .await
@@ -383,9 +383,9 @@ pub(crate) async fn handle_key_broadcast(
         return Err("not a room member".into());
     }
 
-    let old_key = room.pq_room_key;
+    let old_key = room.pq_room_key.clone();
     let new_key = rotate_and_rewrap(room, &rid, db, rk, dk, ek).map_err(|e| e.to_string())?;
-    broadcast_new_key(room, &old_key, &new_key);
+    broadcast_new_key(room, &*old_key, &*new_key);
     save_relay_rooms(db, rk, &lock);
     drop(lock);
 
@@ -519,7 +519,7 @@ pub(crate) async fn serve_room_member(
                 "[Relay] 成员 {} 离开，触发密钥轮换",
                 hex::encode(mid)
             );
-            let old_key = room.pq_room_key;
+            let old_key = room.pq_room_key.clone();
             let new_key = match rotate_and_rewrap(room, &rid, db, rk, dk, ek) {
                 Ok(k) => k,
                 Err(e) => {
@@ -527,7 +527,7 @@ pub(crate) async fn serve_room_member(
                     return;
                 }
             };
-            broadcast_new_key(room, &old_key, &new_key);
+            broadcast_new_key(room, &*old_key, &*new_key);
             save_relay_rooms(db, rk, &lock);
         }
     }

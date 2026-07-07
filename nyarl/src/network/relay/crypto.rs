@@ -17,6 +17,7 @@ use crate::service::storage_trait::FileMeta;
 use serde::{Serialize, Deserialize};
 
 use super::protocol::KEY_FILE;
+use zeroize::Zeroizing;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct RoomConfig {
@@ -53,8 +54,8 @@ pub struct RelayRoom {
     // peer_id -> (sender_tx, `identity_pk`)
     pub creator: [u8; 32],  // 房间创建者
     pub config: RoomConfig,
-    pub pq_room_key: [u8; 32],
-    pub pq_room_key_prev: Option<[u8; 32]>,
+    pub pq_room_key: Zeroizing<[u8; 32]>,
+    pub pq_room_key_prev: Option<Zeroizing<[u8; 32]>>,
     pub pq_room_key_ts: u64,
     pub ml_kem_ct: Vec<u8>,
     pub file_count: u32,
@@ -232,9 +233,9 @@ pub(super) fn derive_mlkem_keypair(seed: &[u8; 64]) -> (ml_kem::DecapsulationKey
 pub(super) fn mlkem_seal_pqkey(ek: &ml_kem::EncapsulationKey<ml_kem::MlKem1024>, pq_key: &[u8; 32]) -> (Vec<u8>, Vec<u8>) {
     use ml_kem::Encapsulate as _;
     let (ct_arr, ss_arr) = ek.encapsulate();
-    let mut shared = [0u8; 32];
+    let mut shared = Zeroizing::new([0u8; 32]);
     shared.copy_from_slice(&ss_arr[..]);
-    let encrypted = sealed_box::seal(&shared, pq_key);
+    let encrypted = sealed_box::seal(&*shared, pq_key);
     let ct_bytes: &[u8] = &ct_arr[..];
     (ct_bytes.to_vec(), encrypted)
 }
@@ -243,9 +244,9 @@ pub(super) fn mlkem_seal_pqkey(ek: &ml_kem::EncapsulationKey<ml_kem::MlKem1024>,
 pub(super) fn mlkem_open_pqkey(dk: &ml_kem::DecapsulationKey<ml_kem::MlKem1024>, ct: &[u8], encrypted: &[u8]) -> Option<[u8; 32]> {
     use ml_kem::Decapsulate as _;
     let ss_arr = dk.decapsulate_slice(ct).ok()?;
-    let mut shared = [0u8; 32];
+    let mut shared = Zeroizing::new([0u8; 32]);
     shared.copy_from_slice(&ss_arr[..]);
-    sealed_box::open(&shared, encrypted).ok().and_then(|v| {
+    sealed_box::open(&*shared, encrypted).ok().and_then(|v| {
         if v.len() == 32 {
             let mut key = [0u8; 32];
             key.copy_from_slice(&v);
@@ -255,10 +256,10 @@ pub(super) fn mlkem_open_pqkey(dk: &ml_kem::DecapsulationKey<ml_kem::MlKem1024>,
 }
 
 /// 生成新的 `pq_room_key` 并 ML-KEM 加密存储
-pub(super) fn generate_pq_room_key(_dk: &ml_kem::DecapsulationKey<ml_kem::MlKem1024>, ek: &ml_kem::EncapsulationKey<ml_kem::MlKem1024>) -> ([u8; 32], Vec<u8>, Vec<u8>) {
-    let mut key = [0u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::rng(), &mut key);
-    let (ct, enc) = mlkem_seal_pqkey(ek, &key);
+pub(super) fn generate_pq_room_key(_dk: &ml_kem::DecapsulationKey<ml_kem::MlKem1024>, ek: &ml_kem::EncapsulationKey<ml_kem::MlKem1024>) -> (Zeroizing<[u8; 32]>, Vec<u8>, Vec<u8>) {
+    let mut key = Zeroizing::new([0u8; 32]);
+    rand::RngCore::fill_bytes(&mut rand::rng(), &mut *key);
+    let (ct, enc) = mlkem_seal_pqkey(ek, &*key);
     (key, ct, enc)
 }
 
@@ -312,10 +313,11 @@ pub(super) fn rotate_and_rewrap(
     relay_key: &[u8; 32],
     dk: &Arc<ml_kem::DecapsulationKey<ml_kem::MlKem1024>>,
     ek: &Arc<ml_kem::EncapsulationKey<ml_kem::MlKem1024>>,
-) -> Result<[u8; 32], PqcError> {
-    let old_key = room.pq_room_key;
+) -> Result<Zeroizing<[u8; 32]>, PqcError> {
+    let old_key = room.pq_room_key.clone();
     let (new_key, ct, enc) = generate_pq_room_key(dk, ek);
-    room.pq_room_key_prev = Some(old_key);
+    let ret = new_key.clone();
+    room.pq_room_key_prev = Some(old_key.clone());
     room.pq_room_key = new_key;
     room.pq_room_key_ts = now_ms();
     room.ml_kem_ct = {
@@ -327,8 +329,8 @@ pub(super) fn rotate_and_rewrap(
         blob.extend_from_slice(&enc);
         blob
     };
-    rewrap_all_wrapped_keys(db, relay_key, rid, &old_key, &new_key);
-    Ok(new_key)
+    rewrap_all_wrapped_keys(db, relay_key, rid, &*old_key, &*ret);
+    Ok(ret)
 }
 
 // ── 房间状态持久化 ──
@@ -396,10 +398,10 @@ pub(super) fn load_relay_rooms(db: &Db, key: &[u8; 32], dk: &ml_kem::Decapsulati
                                             Some(s) => s,
                                             None => &[],
                                         };
-                                        mlkem_open_pqkey(dk, ct, enc).unwrap_or([0u8; 32])
-                                    } else { [0u8; 32] }
-                                } else { [0u8; 32] }
-                            } else { [0u8; 32] };
+                                        mlkem_open_pqkey(dk, ct, enc).map(Zeroizing::new).unwrap_or_else(|| Zeroizing::new([0u8; 32]))
+                                    } else { Zeroizing::new([0u8; 32]) }
+                                } else { Zeroizing::new([0u8; 32]) }
+                            } else { Zeroizing::new([0u8; 32]) };
                             let mk = format!("relay:filemeta:{rid_hex}");
                             let (file_count, file_total_size) = if let Ok(Some(mdata)) = db.get(mk.as_bytes()) {
                                 relay_decrypt(key, &mdata)

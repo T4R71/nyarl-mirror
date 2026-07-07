@@ -79,11 +79,11 @@ pub fn serialize_message(header: &MessageHeader, body: &MessageBody) -> Vec<u8> 
 /// Returns `PqcError::Format` if the message is malformed, has an unsupported version, or contains an unknown message type.
 pub fn deserialize_message(data: &[u8]) -> Result<(MessageHeader, MessageBody), PqcError> {
     if data.len() < 34 { return Err(PqcError::Format("消息太短".into())); }
-    let version = *data.first().expect("len >= 34 已检查");
+    let version = *data.first().ok_or_else(|| PqcError::Format("version".into()))?;
     if version != 1 { return Err(PqcError::Format("不支持的版本".into())); }
-    let msg_type = MessageType::from_u8(*data.get(1).expect("len >= 34 已检查"))
+    let msg_type = MessageType::from_u8(*data.get(1).ok_or_else(|| PqcError::Format("msg_type".into()))?)
         .ok_or_else(|| PqcError::Format("未知的消息类型".into()))?;
-    let session_id: [u8; 32] = data.get(2..34).expect("len >= 34 已检查").try_into()
+    let session_id: [u8; 32] = data.get(2..34).ok_or_else(|| PqcError::Format("session_id".into()))?.try_into()
         .map_err(|_e| PqcError::Format("会话 ID 解析失败".into()))?;
     let mut pos: usize = 34;
     let header = MessageHeader { version, msg_type, session_id };
@@ -93,70 +93,70 @@ pub fn deserialize_message(data: &[u8]) -> Result<(MessageHeader, MessageBody), 
             let r = || Err(PqcError::Format("PreKeyBundle 解析失败".into()));
             let end_2 = pos.checked_add(2).ok_or(PqcError::Format("overflow".into()))?;
             if end_2 > data.len() { return r(); }
-            let pk_len = usize::from(u16::from_le_bytes(data.get(pos..end_2).expect("已检查长度").try_into().map_err(|_e| PqcError::Format("pk_len".into()))?));
+            let pk_len = usize::from(u16::from_le_bytes(data.get(pos..end_2).ok_or_else(|| PqcError::Format("pk_len".into()))?.try_into().map_err(|_e| PqcError::Format("pk_len".into()))?));
             pos = end_2;
             let end_pk = pos.checked_add(pk_len).ok_or(PqcError::Format("overflow".into()))?;
             if end_pk > data.len() { return r(); }
-            let ml_kem_pk = data.get(pos..end_pk).expect("已检查长度").to_vec();
+            let ml_kem_pk = data.get(pos..end_pk).ok_or_else(|| PqcError::Format("ml_kem_pk".into()))?.to_vec();
             pos = end_pk;
             let end_32 = pos.checked_add(32).ok_or(PqcError::Format("overflow".into()))?;
             if end_32 > data.len() { return r(); }
-            let x25519_pk: [u8; 32] = data.get(pos..end_32).expect("已检查长度").try_into().map_err(|_e| PqcError::Format("x25519_pk".into()))?;
+            let x25519_pk: [u8; 32] = data.get(pos..end_32).ok_or_else(|| PqcError::Format("x25519_pk".into()))?.try_into().map_err(|_e| PqcError::Format("x25519_pk".into()))?;
             pos = end_32;
             let end_4 = pos.checked_add(4).ok_or(PqcError::Format("overflow".into()))?;
             if end_4 > data.len() { return r(); }
-            let prekey_id = u32::from_le_bytes(data.get(pos..end_4).expect("已检查长度").try_into().map_err(|_e| PqcError::Format("prekey_id".into()))?);
+            let prekey_id = u32::from_le_bytes(data.get(pos..end_4).ok_or_else(|| PqcError::Format("prekey_id".into()))?.try_into().map_err(|_e| PqcError::Format("prekey_id".into()))?);
             pos = end_4;
             let end_8 = pos.checked_add(8).ok_or(PqcError::Format("overflow".into()))?;
             if end_8 > data.len() { return r(); }
-            let expires_at = u64::from_le_bytes(data.get(pos..end_8).expect("已检查长度").try_into().map_err(|_e| PqcError::Format("expires_at".into()))?);
+            let expires_at = u64::from_le_bytes(data.get(pos..end_8).ok_or_else(|| PqcError::Format("expires_at".into()))?.try_into().map_err(|_e| PqcError::Format("expires_at".into()))?);
             pos = end_8;
             let end_sl = pos.checked_add(2).ok_or(PqcError::Format("overflow".into()))?;
             if end_sl > data.len() { return r(); }
-            let sig_len = usize::from(u16::from_le_bytes(data.get(pos..end_sl).expect("已检查长度").try_into().map_err(|_e| PqcError::Format("sig_len".into()))?));
+            let sig_len = usize::from(u16::from_le_bytes(data.get(pos..end_sl).ok_or_else(|| PqcError::Format("sig_len".into()))?.try_into().map_err(|_e| PqcError::Format("sig_len".into()))?));
             pos = end_sl;
             let end_sig = pos.checked_add(sig_len).ok_or(PqcError::Format("overflow".into()))?;
             if end_sig > data.len() { return r(); }
-            let signature = data.get(pos..end_sig).expect("已检查长度").to_vec();
+            let signature = data.get(pos..end_sig).ok_or_else(|| PqcError::Format("signature".into()))?.to_vec();
             MessageBody::PreKeyBundle { ml_kem_pk, x25519_pk, prekey_id, expires_at, signature }
         }
         MessageType::HandshakeInit => {
             let r = || Err(PqcError::Format("HandshakeInit 解析失败".into()));
             let end_32a = pos.checked_add(32).ok_or(PqcError::Format("overflow".into()))?;
             if end_32a > data.len() { return r(); }
-            let identity_pk: [u8; 32] = data.get(pos..end_32a).expect("已检查长度").try_into().map_err(|_e| PqcError::Format("identity_pk".into()))?;
+            let identity_pk: [u8; 32] = data.get(pos..end_32a).ok_or_else(|| PqcError::Format("identity_pk".into()))?.try_into().map_err(|_e| PqcError::Format("identity_pk".into()))?;
             pos = end_32a;
             let end_32b = pos.checked_add(32).ok_or(PqcError::Format("overflow".into()))?;
             if end_32b > data.len() { return r(); }
-            let eph_pk: [u8; 32] = data.get(pos..end_32b).expect("已检查长度").try_into().map_err(|_e| PqcError::Format("eph_pk".into()))?;
+            let eph_pk: [u8; 32] = data.get(pos..end_32b).ok_or_else(|| PqcError::Format("eph_pk".into()))?.try_into().map_err(|_e| PqcError::Format("eph_pk".into()))?;
             pos = end_32b;
             let end_4 = pos.checked_add(4).ok_or(PqcError::Format("overflow".into()))?;
             if end_4 > data.len() { return r(); }
-            let prekey_id = u32::from_le_bytes(data.get(pos..end_4).expect("已检查长度").try_into().map_err(|_e| PqcError::Format("prekey_id".into()))?);
+            let prekey_id = u32::from_le_bytes(data.get(pos..end_4).ok_or_else(|| PqcError::Format("prekey_id".into()))?.try_into().map_err(|_e| PqcError::Format("prekey_id".into()))?);
             pos = end_4;
             let end_2 = pos.checked_add(2).ok_or(PqcError::Format("overflow".into()))?;
             if end_2 > data.len() { return r(); }
-            let ct_kem_len = usize::from(u16::from_le_bytes(data.get(pos..end_2).expect("已检查长度").try_into().map_err(|_e| PqcError::Format("ct_kem_len".into()))?));
+            let ct_kem_len = usize::from(u16::from_le_bytes(data.get(pos..end_2).ok_or_else(|| PqcError::Format("ct_kem_len".into()))?.try_into().map_err(|_e| PqcError::Format("ct_kem_len".into()))?));
             pos = end_2;
             let end_ct = pos.checked_add(ct_kem_len).ok_or(PqcError::Format("overflow".into()))?;
             let end_32c = end_ct.checked_add(32).ok_or(PqcError::Format("overflow".into()))?;
             if end_32c > data.len() { return r(); }
-            let ct_kem = data.get(pos..end_ct).expect("已检查长度").to_vec();
+            let ct_kem = data.get(pos..end_ct).ok_or_else(|| PqcError::Format("ct_kem".into()))?.to_vec();
             pos = end_ct;
-            let ratchet_pk: [u8; 32] = data.get(pos..end_32c).expect("已检查长度").try_into().map_err(|_e| PqcError::Format("ratchet_pk".into()))?;
+            let ratchet_pk: [u8; 32] = data.get(pos..end_32c).ok_or_else(|| PqcError::Format("ratchet_pk".into()))?.try_into().map_err(|_e| PqcError::Format("ratchet_pk".into()))?;
             MessageBody::HandshakeInit { identity_pk, eph_pk, prekey_id, ct_kem, ratchet_pk }
         }
         MessageType::RatchetMessage => {
             let end_4 = pos.checked_add(4).ok_or(PqcError::Format("overflow".into()))?;
             if end_4 > data.len() { return Err(PqcError::Format("RatchetMessage 解析失败".into())); }
-            let ct_len = usize::try_from(u32::from_le_bytes(data.get(pos..end_4).expect("已检查长度").try_into().map_err(|_e| PqcError::Format("ct_len".into()))?)).unwrap_or(0);
+            let ct_len = usize::try_from(u32::from_le_bytes(data.get(pos..end_4).ok_or_else(|| PqcError::Format("ct_len".into()))?.try_into().map_err(|_e| PqcError::Format("ct_len".into()))?)).unwrap_or(0);
             pos = end_4;
             // FIX P1-4: 将最大密文长度从 10MB 降低到 100KB（100,000 字节）
             // 10MB 允许敌人发送巨量数据消耗服务器/客户端内存，且对聊天场景无意义
             if ct_len > 100_000 { return Err(PqcError::Format("密文长度超出限制".into())); }
             let end_ct = pos.checked_add(ct_len).ok_or(PqcError::Format("overflow".into()))?;
             if end_ct > data.len() { return Err(PqcError::Format("RatchetMessage 被截断".into())); }
-            let ciphertext = data.get(pos..end_ct).expect("已检查长度").to_vec();
+            let ciphertext = data.get(pos..end_ct).ok_or_else(|| PqcError::Format("ciphertext".into()))?.to_vec();
             MessageBody::RatchetMessage { ciphertext }
         }
     };
