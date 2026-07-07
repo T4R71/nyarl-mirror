@@ -118,7 +118,7 @@ pub fn write_policy(db: &sled::Db, policy: &SecurityPolicy) {
 pub fn check_lockout(db: &sled::Db, username: &str) -> Result<u64, PqcError> {
     let locked_key = format!("auth:{username}:locked_enc");
     if let Ok(Some(data)) = db.get(locked_key.as_bytes()) {
-        if let Some(plain) = decrypt_lockout_data(&data) {
+        if let Some(plain) = decrypt_lockout_data(&data)? {
             if plain.len() >= 16 {
                 let locked_slice = plain.get(..8).ok_or(PqcError::Crypto("锁定数据损坏".into()))?;
                 if let Ok(locked_bytes) = <[u8; 8]>::try_from(locked_slice) {
@@ -166,14 +166,13 @@ fn lockout_remaining_secs(locked_until: u64) -> u64 {
 /// 读取失败次数（内部函数，复用逻辑）
 fn read_attempt_count(db: &sled::Db, attempts_key: &str) -> Result<u32, PqcError> {
     Ok(db.get(attempts_key.as_bytes())?
-        .and_then(|v| {
-            decrypt_lockout_data(&v)
-                .or(None)
-                .and_then(|plain| {
-                    if plain.len() >= 4 {
-                        <[u8; 4]>::try_from(plain.get(..4)?).ok().map(u32::from_le_bytes)
-                    } else { None }
-                })
+        .map(|v| decrypt_lockout_data(&v))
+        .transpose()?
+        .flatten()
+        .and_then(|plain| {
+            if plain.len() >= 4 {
+                <[u8; 4]>::try_from(plain.get(..4)?).ok().map(u32::from_le_bytes)
+            } else { None }
         })
         .unwrap_or(0))
 }
@@ -192,7 +191,7 @@ pub fn record_failed_attempt(db: &sled::Db, username: &str, app_storage: Option<
         .ok_or_else(|| PqcError::Crypto("attempt count overflow".into()))?;
 
     // 加密存储新计数
-    if let Some(enc) = encrypt_lockout_data(&count.to_le_bytes()) {
+    if let Some(enc) = encrypt_lockout_data(&count.to_le_bytes())? {
         db.insert(attempts_key.as_bytes(), enc)?;
     }
 
@@ -204,7 +203,7 @@ pub fn record_failed_attempt(db: &sled::Db, username: &str, app_storage: Option<
         let mut lock_data = Vec::with_capacity(16);
         lock_data.extend_from_slice(&locked_until.to_le_bytes());
         lock_data.extend_from_slice(&count.to_le_bytes());
-        if let Some(enc) = encrypt_lockout_data(&lock_data) {
+        if let Some(enc) = encrypt_lockout_data(&lock_data)? {
             db.insert(locked_key.as_bytes(), enc)?;
         }
         db.flush()?;
@@ -238,26 +237,24 @@ pub fn clear_failed_attempts(db: &sled::Db, username: &str) -> Result<(), PqcErr
 }
 
 /// 获取锁定数据用的加密密钥（回退策略：优先用 `data_key，否则从口令派生`）
-fn lockout_encryption_key() -> Option<[u8; 32]> {
-    if let Ok(master) = get_data_key() {
-        let mut key = [0u8; 32];
-        if kdf::hkdf_expand_into(&master, b"nyarl-lockout-v1", &mut key).is_ok() {
-            return Some(key);
-        }
-    }
-    None
+fn lockout_encryption_key() -> Result<[u8; 32], PqcError> {
+    let master = get_data_key()?;
+    let mut key = [0u8; 32];
+    kdf::hkdf_expand_into(&master, b"nyarl-lockout-v1", &mut key)
+        .map_err(|_| PqcError::Crypto("lockout HKDF 派生失败".into()))?;
+    Ok(key)
 }
 
 /// 加密锁定数据: [nonce:24][ciphertext]
-fn encrypt_lockout_data(plaintext: &[u8]) -> Option<Vec<u8>> {
+fn encrypt_lockout_data(plaintext: &[u8]) -> Result<Option<Vec<u8>>, PqcError> {
     let raw_key = lockout_encryption_key()?;
-    Some(sealed_box::seal(&raw_key, plaintext))
+    Ok(Some(sealed_box::seal(&raw_key, plaintext)))
 }
 
 /// 解密锁定数据
-fn decrypt_lockout_data(data: &[u8]) -> Option<Vec<u8>> {
+fn decrypt_lockout_data(data: &[u8]) -> Result<Option<Vec<u8>>, PqcError> {
     let raw_key = lockout_encryption_key()?;
-    sealed_box::open(&raw_key, data).ok()
+    Ok(sealed_box::open(&raw_key, data).ok())
 }
 
 /// 生成设备绑定密钥
