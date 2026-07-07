@@ -1,9 +1,15 @@
 //! 统一加密封装：将 DryocSecretBox（XChaCha20-Poly1305）打包为 `[nonce:24][ciphertext]`
 //!
-//! 使用方法：
+//! 使用方法（随机 Nonce）：
 //! ```ignore
 //! let ct = seal(&key, b"plaintext");
 //! let pt = open(&key, &ct).unwrap();
+//! ```
+//!
+//! 使用方法（确定性 Nonce — 仅棘轮使用）：
+//! ```ignore
+//! let ct = seal_with_nonce(&key, &nonce, b"plaintext");
+//! let pt = open_with_nonce(&key, &nonce_bytes, &ct[24..]).unwrap();
 //! ```
 
 use crate::error::PqcError;
@@ -20,6 +26,37 @@ pub fn seal(key: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
     out.extend_from_slice(nonce.as_ref());
     out.extend_from_slice(&ct);
     out
+}
+
+/// 使用指定 Nonce 加密（供棘轮等确定性 Nonce 场景使用）
+///
+/// ⚠️ 调用方必须保证 Nonce 唯一性，不可复用！
+pub fn seal_with_nonce(key: &[u8; 32], nonce: &Nonce, plaintext: &[u8]) -> Vec<u8> {
+    let k = Key::from(*key);
+    let boxed = DryocSecretBox::encrypt_to_vecbox(plaintext, nonce, &k);
+    let ct = boxed.to_vec();
+    let mut out = Vec::with_capacity(24_usize.saturating_add(ct.len()));
+    out.extend_from_slice(nonce.as_ref());
+    out.extend_from_slice(&ct);
+    out
+}
+
+/// 使用指定 Nonce 解密（供棘轮等确定性 Nonce 场景使用）
+///
+/// # Errors
+///
+/// 密封数据太短或解密失败时返回 `PqcError::Crypto`。
+pub fn open_with_nonce(
+    key: &[u8; 32],
+    nonce_bytes: &[u8; 24],
+    ct: &[u8],
+) -> Result<Vec<u8>, PqcError> {
+    let nonce = Nonce::from(*nonce_bytes);
+    let k = Key::from(*key);
+    let boxed = DryocSecretBox::from_bytes(ct)?;
+    boxed
+        .decrypt_to_vec(&nonce, &k)
+        .map_err(|_e| PqcError::Crypto("解密失败".into()))
 }
 
 /// 从 `[nonce:24][ciphertext]` 解密

@@ -2,7 +2,7 @@ use crate::error::PqcError;
 use crate::crypto::sealed_box;
 use crate::crypto::kdf;
 use zeroize::Zeroizing;
-use dryoc::dryocsecretbox::{DryocSecretBox, Key, Nonce};
+use dryoc::dryocsecretbox::Nonce;
 
 use zeroize::Zeroize as _;
 use std::collections::{VecDeque, HashSet};
@@ -112,9 +112,7 @@ impl RatchetState {
 
         // 从 send_chain 派生 msg_key + nonce（带对称棘轮自推进）
         let (msg_key, nonce) = self.derive_message_key_send()?;
-        let key = Key::from(*msg_key);
-        let dryocbox = DryocSecretBox::encrypt_to_vecbox(&msg_plain, &nonce, &key);
-        let ciphertext = dryocbox.to_vec();
+        let ciphertext = sealed_box::seal_with_nonce(&*msg_key, &nonce, &msg_plain);
         self.send_counter = self.send_counter.wrapping_add(1);
         self.pq_send_counter = self.pq_send_counter.wrapping_add(1);
 
@@ -174,9 +172,9 @@ impl RatchetState {
             let (msg_key, nonce) = self.derive_message_key_recv()?;
 
             // 用旧 chain_key_recv 解密
-            let dryocbox = DryocSecretBox::from_bytes(ciphertext)?;
-            let key = Key::from(*msg_key);
-            let mut plaintext = dryocbox.decrypt_to_vec(&nonce, &key)?;
+            let nonce_bytes: &[u8] = nonce.as_ref();
+            let nonce_arr: [u8; 24] = nonce_bytes.try_into().map_err(|_e| PqcError::Crypto("nonce 解析失败".into()))?;
+            let mut plaintext = sealed_box::open_with_nonce(&*msg_key, &nonce_arr, ciphertext)?;
             self.recv_counter = self.recv_counter.wrapping_add(1);
             self.pq_recv_counter = self.pq_recv_counter.wrapping_add(1);
 
@@ -213,9 +211,9 @@ impl RatchetState {
             let (msg_key, nonce) = self.derive_message_key_recv()?;
             let ciphertext = data.get(1..tail).ok_or(PqcError::Crypto("ciphertext truncated".into()))?;
 
-            let dryocbox = DryocSecretBox::from_bytes(ciphertext)?;
-            let key = Key::from(*msg_key);
-            let mut plaintext = dryocbox.decrypt_to_vec(&nonce, &key)?;
+            let nonce_bytes: &[u8] = nonce.as_ref();
+            let nonce_arr: [u8; 24] = nonce_bytes.try_into().map_err(|_e| PqcError::Crypto("nonce 解析失败".into()))?;
+            let mut plaintext = sealed_box::open_with_nonce(&*msg_key, &nonce_arr, ciphertext)?;
             self.recv_counter = self.recv_counter.wrapping_add(1);
             self.pq_recv_counter = self.pq_recv_counter.wrapping_add(1);
 
@@ -496,7 +494,7 @@ mod tests {
         let our_sk = Zeroizing::new([0x01u8; 32]);
         let our_pk = [0x02u8; 32];
         let peer_pk = [0x03u8; 32];
-        let r = RatchetState::new(root, chain, our_sk, our_pk, peer_pk);
+        let r = RatchetState::new(root, chain, our_sk, our_pk, peer_pk).unwrap();
         assert_ne!(r.chain_key_send, r.chain_key_recv, "send/recv chain keys must differ");
         assert!(r.peer_dh_known);
         assert_eq!(r.dh_pk, our_pk);
@@ -514,7 +512,7 @@ mod tests {
         let sk = Zeroizing::new([0x01u8; 32]);
         let pk = [0x02u8; 32];
         let peer_pk = [0x00u8; 32]; // 全零=不触发 DH 棘轮
-        let mut state = RatchetState::new(root, chain, sk, pk, peer_pk);
+        let mut state = RatchetState::new(root, chain, sk, pk, peer_pk).unwrap();
 
         let plain = b"Hello Nyarl!";
         let out = state.encrypt(plain).unwrap();
@@ -534,7 +532,7 @@ mod tests {
         let sk = Zeroizing::new([0x01u8; 32]);
         let pk = [0x02u8; 32];
         let peer_pk = [0x00u8; 32];
-        let mut state = RatchetState::new(root, chain, sk, pk, peer_pk);
+        let mut state = RatchetState::new(root, chain, sk, pk, peer_pk).unwrap();
 
         let save = Zeroizing::new(*state.chain_key_send);
         _ = state.encrypt(b"msg1").unwrap();
@@ -556,7 +554,7 @@ mod tests {
         let mut alice = RatchetState::new(
             Zeroizing::new(*root), Zeroizing::new(*chain),
             Zeroizing::new(*sk), pk, peer_pk,
-        );
+        ).unwrap();
 
         // 记录 Alice encrypt 前的 send_chain 值，Bob 解密时需要
         let send_before = Zeroizing::new(*alice.chain_key_send);
@@ -569,7 +567,7 @@ mod tests {
         let mut bob = RatchetState::new(
             Zeroizing::new(*root), Zeroizing::new(*chain),
             Zeroizing::new(*sk), pk, peer_pk,
-        );
+        ).unwrap();
         bob.chain_key_recv = send_before;
         let decrypted = bob.decrypt(&wire1).unwrap();
         assert_eq!(decrypted, msg1);
@@ -586,7 +584,7 @@ mod tests {
         let mut bob = RatchetState::new(
             Zeroizing::new(*root), Zeroizing::new(*chain),
             Zeroizing::new(*sk), pk, peer_pk,
-        );
+        ).unwrap();
 
         // 首次记录应成功
         assert!(bob.record_seen(42).is_ok());
@@ -604,7 +602,7 @@ mod tests {
         let sk = Zeroizing::new([0x01u8; 32]);
         let pk = [0x02u8; 32];
         let peer_pk = [0x03u8; 32];
-        let state = RatchetState::new(root, chain, sk, pk, peer_pk);
+        let state = RatchetState::new(root, chain, sk, pk, peer_pk).unwrap();
 
         let wrap_key = [0xDEu8; 32];
         let enc = state.serialize_encrypted(&wrap_key).unwrap();
