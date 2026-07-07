@@ -829,3 +829,23 @@ pub fn render_room_file_list_popup(f: &mut Frame, area: Rect, _app: &mut App, tu
     let p = Paragraph::new(lines).block(block).wrap(Wrap { trim: false });
     f.render_widget(p, popup);
 }
+
+/// 渲染 PIN 输入弹窗（登录后检查）
+pub fn render_pin_popup(f: &mut Frame, area: Rect, app: &mut App, tui: &mut TuiState) {
+    let popup = popup_area(area, 40, 20);
+    f.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme::ACCENT_GLOW))
+        .title(" PIN ")
+        .style(Style::default().bg(theme::BG_SURFACE));
+    let masked = "●".repeat(tui.dialogs.pin_input.len());
+    let error = if app.auth.passphrase_error.is_empty() { String::new() } else { format!("\n  {}", app.auth.passphrase_error) };
+    let hint = if app.auth.pin_locked_permanent {
+        l10n::tr("pin_permanent_locked")
+    } else {
+        l10n::tr("pin_prompt")
+    };
+    let text = format!("\n  {hint}\n\n  > {masked}{error}");
+    f.render_widget(Paragraph::new(text).block(block).style(Style::default().fg(theme::TEXT_PRIMARY)), popup);
+}

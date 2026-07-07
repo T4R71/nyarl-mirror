@@ -237,6 +237,31 @@ fn main() {
         if gui_app.net.identity_loaded {
             log!("[main] TPM 自动解封成功");
             tui_state.login.show_login = false;
+            // 检查是否设置了 PIN
+            if let Some(ref storage) = gui_app.storage {
+                if nyarl::auth::passphrase::has_pin(&storage.db) {
+                    // 检查永久锁定
+                    if nyarl::auth::passphrase::is_pin_permanently_locked(&storage.db) {
+                        gui_app.auth.pin_locked_permanent = true;
+                        tui_state.login.show_login = true;
+                        log!("[main] PIN 永久锁定，需要恢复");
+                    } else {
+                        // 检查临时锁定
+                        match nyarl::auth::passphrase::check_lockout(&storage.db, "pin") {
+                            Ok(0) => {
+                                tui_state.dialogs.show_pin = true;
+                            }
+                            Ok(secs) => {
+                                let mins = secs / 60;
+                                let s = secs % 60;
+                                gui_app.auth.passphrase_error = format!("PIN locked {mins}m{s}s");
+                                tui_state.dialogs.show_pin = true;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+            }
         } else {
             log!("[main] TPM 解封失败，需要恢复");
             tui_state.login.show_login = true;

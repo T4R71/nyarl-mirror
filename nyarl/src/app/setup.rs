@@ -61,6 +61,7 @@ impl App {
                 recovery_passphrase_set: false,
                 pin_enabled: false,
                 pin_hash: [0u8; 32],
+                pin_locked_permanent: false,
             },
             room: AppRoom {
                 room_keys: HashMap::new(),

@@ -87,6 +87,7 @@ pub struct AppAuth {
     pub recovery_passphrase_set: bool,
     pub pin_enabled: bool,
     pub pin_hash: [u8; 32],
+    pub pin_locked_permanent: bool,
 }
 
 /// 房间/群组相关字段

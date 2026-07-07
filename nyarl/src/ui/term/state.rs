@@ -36,6 +36,8 @@ pub struct DialogState {
     pub show_relay_popup: bool,
     pub show_success_popup: bool,
     pub success_popup_msg: String,
+    pub pin_input: String,
+    pub show_pin: bool,
     pub relay_popup_reason: String,
     pub relay_popup_rid: Option<[u8; 32]>,
     pub show_connect_popup: bool,
@@ -120,6 +122,8 @@ pub struct LoginUiState {
     pub login_password: String,
     pub login_keyfile_path: String,
     pub login_error: String,
+    pub recovery_mnemonic: String,
+    pub recovery_passphrase: String,
 }
 
 

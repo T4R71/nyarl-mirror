@@ -32,6 +32,52 @@ pub fn handle_key_event(app: &mut App, tui: &mut TuiState, key: KeyEvent) -> boo
         return true;
     }
 
+    // PIN 输入弹窗
+    if tui.dialogs.show_pin {
+        match key.code {
+            KeyCode::Enter => {
+                let storage = match app.storage.as_ref() { Some(s) => s, None => return false };
+                // 检查永久锁定
+                if crate::auth::passphrase::is_pin_permanently_locked(&storage.db) {
+                    app.auth.pin_locked_permanent = true;
+                    return true;
+                }
+                // 验证 PIN
+                match crate::auth::passphrase::verify_pin(&storage.db, &tui.dialogs.pin_input) {
+                    Ok(true) => {
+                        crate::auth::passphrase::clear_failed_attempts(&storage.db, "pin").ok();
+                        tui.dialogs.show_pin = false;
+                        tui.dialogs.pin_input.clear();
+                        app.auth.passphrase_error.clear();
+                    }
+                    Ok(false) | Err(_) => {
+                        let remaining = crate::auth::passphrase::record_failed_attempt(
+                            &storage.db, "pin", app.storage.as_ref()
+                        ).unwrap_or(0);
+                        if remaining == u64::MAX {
+                            // 自焚或永久锁定
+                            app.auth.pin_locked_permanent = true;
+                            app.auth.passphrase_error = l10n::tr("pin_permanent_locked").to_string();
+                        } else if remaining > 0 {
+                            let mins = remaining / 60;
+                            let secs = remaining % 60;
+                            app.auth.passphrase_error = format!("Locked {mins}m{secs}s");
+                        } else {
+                            app.auth.passphrase_error = l10n::tr("pin_wrong").to_string();
+                        }
+                        tui.dialogs.pin_input.clear();
+                    }
+                }
+                return true;
+            }
+            KeyCode::Backspace => { tui.dialogs.pin_input.pop(); return true; }
+            KeyCode::Char(ch) if ch.is_ascii_digit() && tui.dialogs.pin_input.len() < 8 => {
+                tui.dialogs.pin_input.push(ch); return true;
+            }
+            _ => return true,
+        }
+    }
+
     // 成功弹窗
     if tui.dialogs.show_success_popup {
         match key.code {

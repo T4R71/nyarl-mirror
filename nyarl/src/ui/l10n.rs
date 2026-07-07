@@ -389,6 +389,13 @@ static TRANSLATIONS_ZH: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "login_no_auth" => "无认证记录",
     "login_wrong_keyfile" => "密钥文件错误",
     "login_keyfile_not_found" => "未找到密钥文件",
+    "login_recovery" => "恢复身份",
+    "login_recovery_label" => "输入 24 个助记词",
+    "login_recovery_hint" => "输入你的 24 个助记词\n来在这台设备上恢复身份。",
+    "login_recovering" => "正在派生密钥...",
+    "pin_permanent_locked" => "错误次数过多，需要恢复。\n请输入助记词恢复身份。",
+    "pin_prompt" => "输入 PIN 解锁",
+    "pin_wrong" => "PIN 错误",
 
     // ── 引导流程补充 ──
     "ob_nickname_label" => "昵称 (留空随机生成):",
@@ -839,6 +846,13 @@ static TRANSLATIONS_EN: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "login_no_auth" => "No auth record",
     "login_wrong_keyfile" => "Wrong key file",
     "login_keyfile_not_found" => "Key file not found",
+    "login_recovery" => "Recovery",
+    "login_recovery_label" => "Enter 24-word recovery phrase",
+    "login_recovery_hint" => "Enter your 24-word mnemonic phrase\nto recover your identity on this device.",
+    "login_recovering" => "Deriving keys...",
+    "pin_permanent_locked" => "Too many failures. Recovery required.\nEnter your mnemonic phrase to restore.",
+    "pin_prompt" => "Enter PIN to unlock",
+    "pin_wrong" => "Wrong PIN",
 
     // ── 引导流程补充 ──
     "ob_nickname_label" => "Nickname (empty = random):",

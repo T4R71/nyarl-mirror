@@ -105,13 +105,17 @@ pub fn start_lock_monitor(
 
                 // 消息循环
                 let mut msg = std::mem::zeroed();
+                let mut was_locked = false;
                 while GetMessageA(&mut msg, hwnd, 0, 0) > 0 {
                     DispatchMessageA(&msg);
-                    // 检查标志位触发回调
-                    if SCREEN_LOCKED.load(Ordering::Relaxed) {
-                        on_lock();
-                    } else {
-                        on_unlock();
+                    let now_locked = SCREEN_LOCKED.load(Ordering::Relaxed);
+                    if now_locked != was_locked {
+                        if now_locked {
+                            on_lock();
+                        } else {
+                            on_unlock();
+                        }
+                        was_locked = now_locked;
                     }
                 }
                 WTSUnRegisterSessionNotification(hwnd);

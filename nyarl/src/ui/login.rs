@@ -61,6 +61,37 @@ pub fn render_login(f: &mut Frame, area: Rect, app: &mut App, _tui: &mut TuiStat
     f.render_widget(Paragraph::new(text).block(block).style(Style::default().fg(theme::TEXT_PRIMARY)), popup);
 }
 
+/// 渲染恢复模式（PIN 永久锁定后显示）
+pub fn render_recovery(f: &mut Frame, area: Rect, app: &mut App, tui: &mut TuiState) {
+    let popup = popup_area(area, 60, 50);
+    f.render_widget(Clear, popup);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme::ACCENT_GLOW))
+        .title(format!(" {} ", l10n::tr("login_recovery")))
+        .style(Style::default().bg(theme::BG_SURFACE));
+
+    let status = if app.setup_pending {
+        l10n::tr("login_recovering")
+    } else if !app.auth.passphrase_error.is_empty() {
+        &app.auth.passphrase_error
+    } else {
+        l10n::tr("login_recovery_hint")
+    };
+
+    let text = format!(
+        "{}\n\n  > {}\n\n  {}: {}\n\n  [Enter] {}  [Esc] {}",
+        status,
+        tui.login.recovery_mnemonic,
+        l10n::tr("ob_passphrase_title"),
+        "●".repeat(tui.login.recovery_passphrase.len()),
+        l10n::tr("return_button"),
+        l10n::tr("login_quit"),
+    );
+
+    f.render_widget(Paragraph::new(text).block(block).style(Style::default().fg(theme::TEXT_PRIMARY)), popup);
+}
+
 /// 处理登录按键
 pub fn handle_login_key(app: &mut App, tui: &mut TuiState, key: ratatui::crossterm::event::KeyCode) -> bool {
     let _en = app.cfg.cfg_lang == 1;

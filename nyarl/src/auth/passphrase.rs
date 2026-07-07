@@ -359,6 +359,14 @@ pub fn verify_pin(db: &sled::Db, pin: &str) -> Result<bool, PqcError> {
     Ok(computed.ct_eq(&stored).unwrap_u8() == 1)
 }
 
+/// PIN 失败超过 12 次 → 永久锁定，必须助记词恢复
+const PIN_MAX_ATTEMPTS: u32 = 12;
+
+pub fn is_pin_permanently_locked(db: &sled::Db) -> bool {
+    let count = read_attempt_count(db, "auth:pin:attempts_enc").unwrap_or(0);
+    count >= PIN_MAX_ATTEMPTS
+}
+
 /// 检查是否设置了 PIN
 pub fn has_pin(db: &sled::Db) -> bool {
     db.get(b"auth:pin_hash").ok().flatten().is_some()

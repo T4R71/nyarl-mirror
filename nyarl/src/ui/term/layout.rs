@@ -24,7 +24,11 @@ pub fn render_ui(f: &mut Frame, app: &mut App, tui: &mut TuiState) {
         return;
     }
     if tui.login.show_login {
-        login::render_login(f, area, app, tui);
+        if app.auth.pin_locked_permanent {
+            login::render_recovery(f, area, app, tui);
+        } else {
+            login::render_login(f, area, app, tui);
+        }
         return;
     }
     if tui.dialogs.show_tor_fallback_popup {
@@ -116,4 +120,9 @@ pub fn render_ui(f: &mut Frame, app: &mut App, tui: &mut TuiState) {
     tui.panel_rooms_rect = (rooms_area.x, rooms_area.y, rooms_area.width, rooms_area.height);
     tui.panel_messages_rect = (0, 0, 0, 0);
     tui.panel_input_rect = (0, 0, 0, 0);
+
+    // PIN 弹窗覆盖层
+    if tui.dialogs.show_pin {
+        dialogs::render_pin_popup(f, area, app, tui);
+    }
 }
