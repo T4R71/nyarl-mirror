@@ -291,7 +291,7 @@ pub(crate) async fn handle_room_msg(
         .verify(&sig_payload, &sig)
         .map_err(|_e| "signature verification failed".to_owned())?;
 
-    room_history_store(db, rk, &rid, &sender, &data);
+    room_history_store(db, rk, &rid, &sender, &data).map_err(|e| e.to_string())?;
 
     let lock = rooms.lock().await;
     if let Some(room) = lock.get(&rid) {
@@ -384,7 +384,7 @@ pub(crate) async fn handle_key_broadcast(
     }
 
     let old_key = room.pq_room_key;
-    let new_key = rotate_and_rewrap(room, &rid, db, rk, dk, ek);
+    let new_key = rotate_and_rewrap(room, &rid, db, rk, dk, ek).map_err(|e| e.to_string())?;
     broadcast_new_key(room, &old_key, &new_key);
     save_relay_rooms(db, rk, &lock);
     drop(lock);
@@ -520,7 +520,13 @@ pub(crate) async fn serve_room_member(
                 hex::encode(mid)
             );
             let old_key = room.pq_room_key;
-            let new_key = rotate_and_rewrap(room, &rid, db, rk, dk, ek);
+            let new_key = match rotate_and_rewrap(room, &rid, db, rk, dk, ek) {
+                Ok(k) => k,
+                Err(e) => {
+                    eprintln!("[Relay] 密钥轮换失败: {e}");
+                    return;
+                }
+            };
             broadcast_new_key(room, &old_key, &new_key);
             save_relay_rooms(db, rk, &lock);
         }

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use crate::crypto::sealed_box;
 use crate::network::transport;
+use crate::error::PqcError;
 use blake2::{Digest as _, Blake2s256};
 use dryoc::dryocbox::NewByteArray;
 use dryoc::dryocsecretbox::{DryocSecretBox, Key, Nonce};
@@ -320,7 +321,7 @@ pub(super) fn rotate_and_rewrap(
     relay_key: &[u8; 32],
     dk: &Arc<ml_kem::DecapsulationKey<ml_kem::MlKem1024>>,
     ek: &Arc<ml_kem::EncapsulationKey<ml_kem::MlKem1024>>,
-) -> [u8; 32] {
+) -> Result<[u8; 32], PqcError> {
     let old_key = room.pq_room_key;
     let (new_key, ct, enc) = generate_pq_room_key(dk, ek);
     room.pq_room_key_prev = Some(old_key);
@@ -328,14 +329,15 @@ pub(super) fn rotate_and_rewrap(
     room.pq_room_key_ts = now_ms();
     room.ml_kem_ct = {
         let ct_len_u32 = u32::try_from(ct.len()).unwrap_or(0);
-        let mut blob = Vec::with_capacity(ct.len().wrapping_add(enc.len()).wrapping_add(4));
+        let cap = ct.len().checked_add(enc.len()).and_then(|v| v.checked_add(4)).ok_or_else(|| PqcError::Crypto("blob capacity overflow".into()))?;
+        let mut blob = Vec::with_capacity(cap);
         blob.extend_from_slice(&ct_len_u32.to_le_bytes());
         blob.extend_from_slice(&ct);
         blob.extend_from_slice(&enc);
         blob
     };
     rewrap_all_wrapped_keys(db, relay_key, rid, &old_key, &new_key);
-    new_key
+    Ok(new_key)
 }
 
 // ── 房间状态持久化 ──
@@ -393,16 +395,18 @@ pub(super) fn load_relay_rooms(db: &Db, key: &[u8; 32], dk: &ml_kem::Decapsulati
                                     .and_then(|s| s.try_into().ok())
                                     .unwrap_or_default();
                                 let ct_len = usize::try_from(u32::from_le_bytes(ct_len_bytes)).unwrap_or(0);
-                                if 4_usize.wrapping_add(ct_len) <= ml_kem_ct.len() {
-                                    let ct = match ml_kem_ct.get(4..4_usize.wrapping_add(ct_len)) {
-                                        Some(s) => s,
-                                        None => &[],
-                                    };
-                                    let enc = match ml_kem_ct.get(4_usize.wrapping_add(ct_len)..) {
-                                        Some(s) => s,
-                                        None => &[],
-                                    };
-                                    mlkem_open_pqkey(dk, ct, enc).unwrap_or([0u8; 32])
+                                if let Some(ct_end) = 4_usize.checked_add(ct_len) {
+                                    if ct_end <= ml_kem_ct.len() {
+                                        let ct = match ml_kem_ct.get(4..ct_end) {
+                                            Some(s) => s,
+                                            None => &[],
+                                        };
+                                        let enc = match ml_kem_ct.get(ct_end..) {
+                                            Some(s) => s,
+                                            None => &[],
+                                        };
+                                        mlkem_open_pqkey(dk, ct, enc).unwrap_or([0u8; 32])
+                                    } else { [0u8; 32] }
                                 } else { [0u8; 32] }
                             } else { [0u8; 32] };
                             let mk = format!("relay:filemeta:{rid_hex}");
@@ -455,9 +459,10 @@ pub(super) fn load_relay_rooms(db: &Db, key: &[u8; 32], dk: &ml_kem::Decapsulati
 
 // -- Mailbox storage --
 
-pub(super) fn room_history_store(db: &Db, _key: &[u8], room_id: &[u8; 32], sender: &[u8; 32], payload: &[u8]) {
+pub(super) fn room_history_store(db: &Db, _key: &[u8], room_id: &[u8; 32], sender: &[u8; 32], payload: &[u8]) -> Result<(), PqcError> {
     let ts = now_ms();
-    let mut blob = Vec::with_capacity(8_usize.wrapping_add(32).wrapping_add(payload.len()));
+    let cap = 8_usize.checked_add(32).and_then(|v| v.checked_add(payload.len())).ok_or_else(|| PqcError::Crypto("room history blob capacity overflow".into()))?;
+    let mut blob = Vec::with_capacity(cap);
     blob.extend_from_slice(&ts.to_le_bytes());
     blob.extend_from_slice(sender);
     blob.extend_from_slice(payload);
@@ -465,6 +470,7 @@ pub(super) fn room_history_store(db: &Db, _key: &[u8], room_id: &[u8; 32], sende
     if let Err(e) = db.insert(k.as_bytes(), blob) {
         eprintln!("[Relay] 房间历史存储失败: {e}");
     }
+    Ok(())
 }
 
 pub(super) fn room_history_replay(db: &Db, _key: &[u8], room_id: &[u8; 32]) -> Vec<([u8; 32], Vec<u8>)> {

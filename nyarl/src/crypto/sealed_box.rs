@@ -16,7 +16,7 @@ pub fn seal(key: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
     let nonce = Nonce::generate();
     let boxed = DryocSecretBox::encrypt_to_vecbox(plaintext, &nonce, &k);
     let ct = boxed.to_vec();
-    let mut out = Vec::with_capacity(24usize.wrapping_add(ct.len()));
+    let mut out = Vec::with_capacity(24usize.saturating_add(ct.len()));
     out.extend_from_slice(nonce.as_ref());
     out.extend_from_slice(&ct);
     out
