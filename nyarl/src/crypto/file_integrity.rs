@@ -232,7 +232,7 @@ pub fn merkle_proof(leaves: &[[u8; 32]], idx: usize) -> Vec<[u8; 32]> {
                 *level.get(i).unwrap_or(&[0u8; 32])
             }
         } else {
-            *level.get(i.checked_sub(1).unwrap_or(0)).unwrap_or(&[0u8; 32])
+            *level.get(i.saturating_sub(1)).unwrap_or(&[0u8; 32])
         };
         proof.push(sibling);
         let mut next = Vec::with_capacity(level.len().div_ceil(2));

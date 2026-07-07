@@ -124,8 +124,7 @@ fn days_from_epoch(year: i64, month: u32, day: u32) -> Option<i64> {
         total = total.checked_add(i64::from(days))
             .unwrap_or(i64::MAX);
         if m == 1 && is_leap {
-            total = total.checked_add(1)
-                .unwrap_or(i64::MAX);
+            total = total.saturating_add(1);
         }
     }
 
