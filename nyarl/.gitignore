@@ -1,0 +1,9 @@
+# Rust 构建产物与运行时数据
+/target/
+/build_out/
+*.log
+stderr.txt
+stdout.txt
+test_out.txt
+nyarl-data-*/
+dist*/

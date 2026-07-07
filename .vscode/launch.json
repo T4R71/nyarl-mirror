@@ -1,0 +1,48 @@
+{
+    // 使用 IntelliSense 了解相关属性。
+    // 悬停以查看现有属性的描述。
+    // 欲了解更多信息，请访问: https://go.microsoft.com/fwlink/?linkid=830387
+    "version": "0.2.0",
+    "configurations": [
+        // ==================== Rust / PQCrypt Chat ====================
+        {
+            "name": "🔑 生成身份密钥 (init)",
+            "type": "lldb",
+            "request": "launch",
+            "preLaunchTask": "cargo build (nyarl)",
+            "program": "${workspaceFolder}/nyarl/target/debug/nyarl.exe",
+            "args": ["init"],
+            "cwd": "${workspaceFolder}/nyarl",
+            "sourceLanguages": ["rust"]
+        },
+        {
+            "name": "🔒 加密文本 (调试控制台)",
+            "type": "lldb",
+            "request": "launch",
+            "preLaunchTask": "cargo build (nyarl)",
+            "program": "${workspaceFolder}/nyarl/target/debug/nyarl.exe",
+            "args": ["encrypt-text", "--plaintext", "你好世界"],
+            "cwd": "${workspaceFolder}/nyarl",
+            "sourceLanguages": ["rust"]
+        },
+        {
+            "name": "🔐 启动聊天 (外部控制台)",
+            "type": "lldb",
+            "request": "launch",
+            "preLaunchTask": "cargo build (nyarl)",
+            "program": "${workspaceFolder}/nyarl/target/debug/nyarl.exe",
+            "args": [],
+            "cwd": "${workspaceFolder}/nyarl",
+            "sourceLanguages": ["rust"],
+            "stdio": null
+        },
+        // ==================== PowerShell ====================
+        {
+            "name": "PowerShell: Launch Current File",
+            "type": "PowerShell",
+            "request": "launch",
+            "script": "${file}",
+            "args": []
+        }
+    ]
+}

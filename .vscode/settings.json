@@ -1,0 +1,15 @@
+{
+    "rust-analyzer.check.command": "clippy",
+    "rust-analyzer.check.extraArgs": [
+        "--",
+        "-W", "clippy::all",
+        "-W", "clippy::indexing_slicing",
+        "-W", "clippy::arithmetic_side_effects",
+        "-W", "clippy::as_conversions",
+        "-W", "clippy::map_err_ignore",
+        "-W", "clippy::decimal_bitwise_operands",
+        "-W", "clippy::mod_module_files",
+        "-A", "clippy::absolute_paths",
+        "-A", "clippy::module_name_repetitions"
+    ]
+}

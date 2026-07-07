@@ -1,0 +1,168 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "cargo build (nyarl)",
+			"type": "shell",
+			"command": "cargo",
+			"args": [
+				"build",
+				"--bin",
+				"nyarl"
+			],
+			"options": {
+				"cwd": "${workspaceFolder}/nyarl"
+			},
+			"problemMatcher": [
+				"$rustc"
+			],
+			"group": {
+				"kind": "build",
+				"isDefault": true
+			}
+		},
+		{
+			"label": "cargo check",
+			"type": "shell",
+			"command": "cargo",
+			"args": [
+				"check"
+			],
+			"options": {
+				"cwd": "${workspaceFolder}/nyarl"
+			},
+			"problemMatcher": [
+				"$rustc"
+			],
+			"group": "build"
+		},
+		{
+			"label": "cargo test",
+			"type": "shell",
+			"command": "cargo",
+			"args": [
+				"test"
+			],
+			"options": {
+				"cwd": "${workspaceFolder}/nyarl"
+			},
+			"problemMatcher": [
+				"$rustc"
+			],
+			"group": "test"
+		},
+		{
+			"label": "cargo build release",
+			"type": "shell",
+			"command": "cargo",
+			"args": [
+				"build",
+				"--release",
+				"--bin",
+				"nyarl"
+			],
+			"group": "build"
+		},
+		{
+			"label": "cargo build release",
+			"type": "shell",
+			"command": "cargo",
+			"args": [
+				"build",
+				"--release",
+				"--bin",
+				"nyarl"
+			],
+			"group": "build"
+		},
+		{
+			"label": "cargo build release",
+			"type": "shell",
+			"command": "cd /d c:\Users\TRI\Desktop\K\nyarl && cargo build --release --bin nyarl",
+			"group": "build"
+		},
+		{
+			"label": "cargo check onboarding",
+			"type": "shell",
+			"command": "cargo",
+			"args": [
+				"check",
+				"--bin",
+				"nyarl"
+			],
+			"group": "build"
+		},
+		{
+			"label": "nyarl-test-runner",
+			"type": "shell",
+			"command": "powershell",
+			"args": [
+				"-NoLogo",
+				"-File",
+				"nyarl/auto-test.ps1"
+			]
+		},
+		{
+			"label": "nyarl-test-runner",
+			"type": "shell",
+			"command": "pwsh",
+			"args": [
+				"-ExecutionPolicy",
+				"Bypass",
+				"-NoLogo",
+				"-File",
+				"nyarl/auto-test.ps1"
+			]
+		},
+		{
+			"label": "modify-clipboard-step2",
+			"type": "shell",
+			"command": "powershell",
+			"args": [
+				"-ExecutionPolicy",
+				"Bypass",
+				"-NoLogo",
+				"-File",
+				"i:\\K\\nyarl\\modify_clipboard.ps1"
+			],
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "modify-clipboard-step2-py",
+			"type": "shell",
+			"command": "python",
+			"args": [
+				"i:\\K\\nyarl\\modify_clipboard.py"
+			],
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "cargo-check-verify",
+			"type": "shell",
+			"command": "cargo",
+			"args": [
+				"check",
+				"--bin",
+				"nyarl"
+			],
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "cargo-check-verify2",
+			"type": "shell",
+			"command": "cargo",
+			"args": [
+				"check",
+				"--bin",
+				"nyarl",
+				"--manifest-path",
+				"i:\\K\\nyarl\\Cargo.toml"
+			],
+			"problemMatcher": [],
+			"group": "build"
+		}
+	]
+}

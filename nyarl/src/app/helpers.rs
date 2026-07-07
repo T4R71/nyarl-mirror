@@ -1,0 +1,139 @@
+use crate::store::storage::AppStorage;
+use crate::crypto::identity::Identity;
+use crate::crypto::prekey::PreKeyPool;
+use crate::crypto::mls_group::MlsGroupState;
+use crate::network::node::{NetCmd, P2PNode};
+use crate::app::types::Message;
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+pub(crate) fn now_time() -> String {
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let secs = t.as_secs();
+    let local_offset_secs = local_offset_secs_or_default();
+    let local_secs = u64::try_from(
+        i64::try_from(secs).unwrap_or(0).wrapping_add(local_offset_secs)
+    ).unwrap_or(0);
+    format!("{:02}:{:02}:{:02}", (local_secs / 3600) % 24, (local_secs / 60) % 60, local_secs % 60)
+}
+
+fn local_offset_secs_or_default() -> i64 {
+    if let Ok(tz_str) = std::env::var("TZ") {
+        if let Some(offset) = parse_tz_offset(&tz_str) {
+            return offset;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::mem;
+        unsafe {
+            let mut tzi: windows_sys::Win32::System::Time::TIME_ZONE_INFORMATION = mem::zeroed();
+            let ret = windows_sys::Win32::System::Time::GetTimeZoneInformation(std::ptr::addr_of_mut!(tzi));
+            if ret != 0xFFFF_FFFF {
+                let bias = i64::from(tzi.Bias);
+                return bias.wrapping_neg().wrapping_mul(60);
+            }
+        }
+    }
+    8 * 3600
+}
+
+fn parse_tz_offset(tz: &str) -> Option<i64> {
+    if tz.starts_with("UTC") || tz.starts_with("utc") {
+        let rest = &tz[3..];
+        if rest.is_empty() { return Some(0); }
+        let sign = if rest.starts_with('+') { 1i64 } else if rest.starts_with('-') { -1i64 } else { return None; };
+        let num = &rest[1..];
+        if let Some(colon) = num.find(':') {
+            let h: i64 = num[..colon].parse().ok()?;
+            let m: i64 = num.get(colon.checked_add(1).expect("valid")..).expect("valid").parse().ok()?;
+            let total: i64 = h.saturating_mul(3600).saturating_add(m.saturating_mul(60));
+            return Some(sign.saturating_mul(total));
+        }
+    }
+    None
+}
+
+/// 默认群组的确定性 room_id（BLAKE2b("nyarl-default-room-v1")）
+pub(crate) fn default_room_id() -> [u8; 32] {
+    use blake2::Digest as _;
+    let mut hasher = blake2::Blake2b512::new();
+    hasher.update(b"nyarl-default-room-v1");
+    let hash = hasher.finalize();
+    let mut rid = [0u8; 32];
+    rid.copy_from_slice(hash.get(..32).expect("hash always 32"));
+    rid
+}
+
+/// 从 sled 加载所有已持久化的 MLS 房间状态
+pub(crate) fn load_rooms_from_disk_raw(db: &sled::Db) -> Vec<([u8; 32], MlsGroupState)> {
+    let mut rooms = Vec::new();
+    for (key, val) in db.scan_prefix(b"room:state:").flatten() {
+        let hex_id = match std::str::from_utf8(key.get(b"room:state:".len()..).expect("key has prefix")) {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let id_bytes = match hex::decode(hex_id) {
+            Ok(b) if b.len() == 32 => {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&b);
+                arr
+            }
+            _ => continue,
+        };
+        if let Ok(enc_key) = crate::crypto::mls_group::derive_room_key(&id_bytes) {
+            if let Ok(state) = MlsGroupState::deserialize_encrypted(&enc_key, &val) {
+                rooms.push((id_bytes, state));
+            }
+        }
+    }
+    rooms
+}
+
+/// 从 sled 加载所有已持久化的对端 KeyPackage（公开数据，无需解密）
+pub(crate) fn load_peer_kps_from_disk(db: &sled::Db) -> HashMap<String, Vec<u8>> {
+    let mut kps = HashMap::new();
+    for (key, val) in db.scan_prefix(b"peer_kp:").flatten() {
+        if let Ok(peer_id) = std::str::from_utf8(key.get(b"peer_kp:".len()..).expect("key has prefix")) {
+            kps.insert(peer_id.to_owned(), val.to_vec());
+        }
+    }
+    kps
+}
+
+fn load_history_from_disk(_storage: &AppStorage) -> Vec<Message> {
+    Vec::new()  // 1v1 messages are not persisted; room messages are loaded on demand
+}
+
+pub(crate) fn setup_identity_and_network(
+    storage: AppStorage,
+    port: u16,
+    _data_dir: PathBuf,
+    runtime: Option<tokio::runtime::Handle>,
+) -> Result<crate::app::types::AppInitResult, String> {
+    let identity = match storage.load_identity_seed().map_err(|e| format!("{e:?}"))? {
+        Some(seed) => Identity::from_seed(&seed).map_err(|e| format!("{e:?}"))?,
+        None => {
+            let id = Identity::generate();
+            storage.save_identity_seed(&id.to_seed()).map_err(|e| format!("Save seed: {e:?}"))?;
+            id
+        }
+    };
+
+    let peer_id_hex = identity.peer_id_hex();
+    let safety_code = Identity::safety_code(&identity.verifying_key);
+    let identity_pk_hex = hex::encode(identity.verifying_key.as_bytes());
+    let identity_pk_bytes = *identity.verifying_key.as_bytes();
+
+    let db_arc = std::sync::Arc::new(storage.db.clone());
+    let prekey_pool = PreKeyPool::with_db(5, Some(db_arc)).map_err(|e| format!("Prekey: {e:?}"))?;
+
+    let _guard = runtime.as_ref().ok_or("Runtime unavailable")?.enter();
+    let (cmd_tx, event_rx) = P2PNode::spawn(identity, prekey_pool);
+    _ = cmd_tx.send(NetCmd::Listen(port));
+
+    let messages = load_history_from_disk(&storage);
+
+    Ok((storage, runtime, cmd_tx, event_rx, peer_id_hex, safety_code, identity_pk_hex, identity_pk_bytes, messages))
+}

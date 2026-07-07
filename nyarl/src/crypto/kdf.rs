@@ -1,0 +1,90 @@
+//! 统一密钥派生工具
+//!
+//! 封装项目中频繁出现的 HKDF-SHA256 派生模式。
+
+use crate::error::PqcError;
+use hkdf::Hkdf;
+use sha2::Sha256;
+use blake2::Digest as _;
+use zeroize::Zeroizing;
+
+/// HKDF-SHA256 扩展：从主密钥派生长度为 `key_len` 的派生密钥
+///
+/// `info` 用作上下文分离，防止不同用途的密钥产生关联
+///
+/// # Errors
+///
+/// 当 HKDF 扩展失败时返回 `PqcError`。
+pub fn hkdf_expand(master: &[u8], info: &[u8], key_len: usize) -> Result<Zeroizing<Vec<u8>>, PqcError> {
+    let hkdf = Hkdf::<Sha256>::new(None, master);
+    let mut okm = Zeroizing::new(vec![0u8; key_len]);
+    hkdf.expand(info, &mut okm)
+        .map_err(|_e| PqcError::Crypto("HKDF expand 失败".into()))?;
+    Ok(okm)
+}
+
+/// HKDF-SHA256 扩展为固定 32 字节密钥
+///
+/// # Errors
+///
+/// 当 HKDF 扩展失败时返回 `PqcError`。
+pub fn hkdf_expand_32(master: &[u8], info: &[u8]) -> Result<[u8; 32], PqcError> {
+    let okm = hkdf_expand(master, info, 32)?;
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&okm);
+    Ok(key)
+}
+
+/// `派生传输层加密密钥：BLAKE2b(shared_secret` || "nyarl-transport-v1")
+///
+/// 用于 TCP/Tor 传输层的 XChaCha20-Poly1305 加密
+///
+/// # Panics
+///
+/// 当 `BLAKE2b` 输出不足 32 字节时崩溃（理论上不会发生）。
+pub fn derive_transport_key(shared_secret: &[u8; 32]) -> [u8; 32] {
+    let mut hasher = blake2::Blake2b512::new();
+    hasher.update(shared_secret);
+    hasher.update(b"nyarl-transport-v1");
+    let hash = hasher.finalize();
+    let mut key = [0u8; 32];
+    key.copy_from_slice(hash.get(..32).expect("BLAKE2b512 always >= 32 bytes"));
+    key
+}
+
+/// 计算 `peer_id`: `BLAKE2b512(identity_pk)`[..32]
+///
+/// 与 `crypto::identity::Identity::peer_id()` 一致
+///
+/// # Panics
+///
+/// 当 `BLAKE2b` 输出不足 32 字节时崩溃（理论上不会发生）。
+pub fn peer_id_from_pk(pk: &[u8; 32]) -> [u8; 32] {
+    let hash = blake2::Blake2b512::digest(pk);
+    let mut pid = [0u8; 32];
+    pid.copy_from_slice(hash.get(..32).expect("BLAKE2b512 always >= 32 bytes"));
+    pid
+}
+
+/// 派生的一对密钥：`root_key` 和 `chain_key`
+pub(crate) type RootAndChainKeys = (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>);
+
+/// 从合并共享密钥派生 `root_key` 和 `chain_key（握手专用`）
+///
+/// HKDF-SHA256(combined) → 两个独立 32 字节密钥
+///
+/// # Errors
+///
+/// 当 HKDF 派生失败时返回 `PqcError`。
+pub fn derive_root_and_chain_keys(combined: &[u8]) -> Result<RootAndChainKeys, PqcError> {
+    use hkdf::Hkdf;
+    use sha2::Sha256;
+    let hkdf = Hkdf::<Sha256>::new(None, combined);
+    let mut root_key = Zeroizing::new([0u8; 32]);
+    let mut chain_key = Zeroizing::new([0u8; 32]);
+    hkdf.expand(b"nyarl-chat-root-key-v1", &mut *root_key)
+        .map_err(|_e| PqcError::Crypto("HKDF root key 派生失败".into()))?;
+    hkdf.expand(b"nyarl-chat-chain-key-v1", &mut *chain_key)
+        .map_err(|_e| PqcError::Crypto("HKDF chain key 派生失败".into()))?;
+    Ok((root_key, chain_key))
+}

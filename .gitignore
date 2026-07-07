@@ -1,0 +1,8 @@
+# ══ 白名单模式 ══ 根目录只放行以下路径，其余一律忽略
+/*
+!/.github/
+!/.vscode/
+!/README.md
+!/nyarl/
+
+# nyarl-test 全是构建产物，不放行

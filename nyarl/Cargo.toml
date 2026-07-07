@@ -1,0 +1,77 @@
+[package]
+name = "nyarl"
+version = "3.0.0"
+edition = "2021"
+
+[lib]
+name = "nyarl"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "nyarl"
+path = "src/main.rs"
+
+[dependencies]
+# 加密
+dryoc = "0.8"                                    # XChaCha20-Poly1305 + BLAKE2b
+ml-kem = { version = "0.3", features = ["getrandom"] } # ML-KEM-1024 后量子 KEM
+x25519-dalek = "2"                               # X25519 ECDH
+ed25519-dalek = "2"                              # Ed25519 签名
+hkdf = "0.13"                                    # HKDF 密钥派生
+argon2 = "0.5"                                   # Argon2id 密码 KDF
+zeroize = { version = "1", features = ["derive"] } # 密钥内存清零
+rand = "0.9"                                     # CSPRNG (待确认 API)
+base64 = "0.22"                                  # Base64 编解码
+hex = "0.4"                                      # Hex 编解码
+blake2 = "0.10"                                  # BLAKE2b 哈希 (独立使用)
+subtle = "2"                                     # 常量时间比较
+sha2 = "0.11"                                   # SHA-256
+openmls = "0.8"                                  # MLS (RFC 9420) 群聊加密
+openmls_rust_crypto = "0.5"                       # openmls 默认加密后端
+openmls_basic_credential = "0.5"                  # BasicCredential 签名密钥
+
+# P2P 网络
+tokio = { version = "1", features = ["full"] }
+arti-client = { version = "0.44", features = ["tokio", "pt-client", "static"] }
+tor-rtcompat = "0.44"
+tor-guardmgr = "0.44"
+
+# 存储
+sled = "0.34"
+
+# TUI
+ratatui = "0.29"
+crossterm = { version = "0.28", features = ["bracketed-paste"] }
+unicode-width = "0.2"
+# 压缩
+zstd = "0.13"
+
+# 剪贴板
+arboard = "3"
+
+# 通用
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+phf = { version = "0.11", features = ["macros"] }
+hostname = "0.4"
+get_if_addrs = "0.5"
+thiserror = "1"
+async-trait = "0.1"
+
+# 并发安全（替代 std::sync::Mutex，不可中毒）
+parking_lot = "0.12"
+machine-uid = "0.4"
+libc = "0.2"
+
+# Windows API（时区获取）
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_System_Time", "Win32_Security_Cryptography", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_Foundation"] }
+
+[profile.release]
+opt-level = "z"     # 最大化体积优化，省带宽
+lto = true          # 链接时优化
+codegen-units = 1   # 单代码生成单元
+strip = true        # 去除符号
+
+[dev-dependencies]
+tempfile = "3.27.0"

@@ -1,0 +1,11 @@
+pub mod term;
+pub mod chat;
+pub mod rooms;
+pub mod dialogs;
+pub mod login;
+pub mod fake_log;
+pub mod onboarding;
+pub mod theme;
+pub mod l10n;
+pub mod chat_window;
+pub mod clickable_list;
