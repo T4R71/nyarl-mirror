@@ -1,3 +1,4 @@
 pub mod passphrase;
-pub mod tpm;
+pub mod recovery;
 pub mod time;
+pub mod tpm;

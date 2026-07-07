@@ -76,19 +76,17 @@ pub struct AppUI {
 
 /// 认证/引导字段
 pub struct AppAuth {
-    pub passphrase_is_first: bool,
-    pub passphrase_input: String,
-    pub passphrase_confirm: String,
+    pub is_first: bool,
     pub passphrase_error: String,
     pub onboarding_step: u8,
-    pub auth_mode: u8,
     pub ob_compression: bool,
     pub ob_compression_level: String,
     pub ob_self_destruct: bool,
-    pub ob_auth_password: String,
-    pub ob_auth_confirm: String,
     pub ob_auth_error: String,
-    pub ob_keyfile_path: String,
+    pub mnemonic_saved: bool,
+    pub recovery_passphrase_set: bool,
+    pub pin_enabled: bool,
+    pub pin_hash: [u8; 32],
 }
 
 /// 房间/群组相关字段
@@ -110,7 +108,7 @@ pub struct AppCfg {
     pub cfg_status: String,
     pub cfg_lang: usize,
     pub cfg_device_lock: bool,
-    pub cfg_tpm_enabled: bool,
+    pub cfg_pin_enabled: bool,
     pub cfg_username: String,
     pub cfg_download_dir: String,
     pub cfg_storage_dir: String,
@@ -123,6 +121,7 @@ pub struct App {
     pub runtime: Option<tokio::runtime::Handle>,
     pub setup_pending: bool,
     pub(crate) setup_shared: Option<Arc<ParkingMutex<Option<SetupPayload>>>>,
+    pub mnemonic_phrase: Option<String>,
 
     // 子结构体
     pub net: AppNet,
@@ -144,6 +143,8 @@ pub(crate) struct SetupPayload {
     pub(crate) identity_pk_bytes: [u8; 32],
     pub(crate) messages: Vec<Message>,
     pub(crate) error: Option<String>,
+    pub(crate) mnemonic_phrase: Option<String>,
+    pub(crate) is_first: bool,
 }
 
 impl SetupPayload {
@@ -153,6 +154,8 @@ impl SetupPayload {
             peer_id_hex: tuple.4, safety_code: tuple.5, identity_pk_hex: tuple.6,
             identity_pk_bytes: tuple.7, messages: tuple.8,
             error: None,
+            mnemonic_phrase: None,
+            is_first: false,
         }
     }
     pub(crate) fn error_with(storage: Option<AppStorage>, runtime: Option<tokio::runtime::Handle>, e: String) -> Self {
@@ -162,6 +165,8 @@ impl SetupPayload {
             identity_pk_hex: String::new(), identity_pk_bytes: [0u8; 32],
             messages: Vec::new(),
             error: Some(e),
+            mnemonic_phrase: None,
+            is_first: false,
         }
     }
 }

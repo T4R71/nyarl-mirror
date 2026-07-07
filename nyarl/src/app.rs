@@ -1,3 +1,4 @@
+pub mod lock;
 pub mod types;
 pub mod helpers;
 pub mod runtime;

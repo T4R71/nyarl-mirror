@@ -77,6 +77,6 @@ pub async fn bind_tcp(port: u16) -> Result<(tokio::net::TcpListener, u16), std::
             Err(_) => { p = p.checked_add(1).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AddrInUse, "port exhaustion"))?; }
         }
     }
-    // Fallback IPv4
-    tokio::net::TcpListener::bind(format!("0.0.0.0:{port}")).await.map(|l| (l, port))
+    // Fallback IPv4 (use incremented p from loop above)
+    tokio::net::TcpListener::bind(format!("0.0.0.0:{p}")).await.map(|l| (l, p))
 }

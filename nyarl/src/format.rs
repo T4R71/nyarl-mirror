@@ -41,7 +41,7 @@ fn invite_key() -> Result<[u8; 32], PqcError> {
     let hkdf = Hkdf::<Sha256>::new(None, &master);
     let mut key = [0u8; 32];
     hkdf.expand(b"invite-key", &mut key)
-        .map_err(|_| PqcError::Crypto("invite key derivation failed".into()))?;
+        .map_err(|e| PqcError::Crypto(format!("invite key derivation failed: {e}")))?;
     Ok(key)
 }
 

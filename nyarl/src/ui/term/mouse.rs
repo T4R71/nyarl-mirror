@@ -36,7 +36,7 @@ fn handle_mouse_click(app: &mut App, tui: &mut TuiState, column: u16, row: u16) 
         if tui.dialogs.show_settings {
             let comp_str: String = if app.cfg.cfg_compression { app.cfg.cfg_compression_level.clone() } else { l10n::tr("settings_off").to_owned() };
             let device_lock_str = if app.cfg.cfg_device_lock { l10n::tr("settings_on") } else { l10n::tr("settings_off_val") };
-            let tpm_str = if app.cfg.cfg_tpm_enabled { l10n::tr("settings_on") } else { l10n::tr("settings_off_val") };
+            let tpm_str = if app.cfg.cfg_pin_enabled { l10n::tr("settings_on") } else { l10n::tr("settings_off_val") };
             let tpm_avail = if crate::auth::tpm::is_tpm_available() { l10n::tr("settings_tpm_available") } else { l10n::tr("settings_tpm_na") };
             let tor_ready = crate::network::tor::is_tor_ready();
             let use_tor_str = if tor_ready {

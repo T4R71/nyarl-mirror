@@ -26,6 +26,10 @@ hex = "0.4"                                      # Hex 编解码
 blake2 = "0.10"                                  # BLAKE2b 哈希 (独立使用)
 subtle = "2"                                     # 常量时间比较
 sha2 = "0.11"                                   # SHA-256
+bip39 = { version = "2", features = ["rand"] }
+pbkdf2 = "0.13"
+hmac = "0.13"
+getrandom = "0.2"
 openmls = "0.8"                                  # MLS (RFC 9420) 群聊加密
 openmls_rust_crypto = "0.5"                       # openmls 默认加密后端
 openmls_basic_credential = "0.5"                  # BasicCredential 签名密钥
@@ -66,7 +70,7 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 # Windows API（时区获取）
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_System_Time", "Win32_Security_Cryptography", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_Foundation"] }
+windows-sys = { version = "0.59", features = ["Win32_System_Time", "Win32_Security_Cryptography", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_Foundation", "Win32_System_RemoteDesktop"] }
 
 [profile.release]
 opt-level = "z"     # 最大化体积优化，省带宽

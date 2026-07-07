@@ -74,7 +74,11 @@ pub fn handle_key_event(app: &mut App, tui: &mut TuiState, key: KeyEvent) -> boo
                 match tui.dialogs.settings_edit_field {
                     1 => app.cfg.cfg_compression = !app.cfg.cfg_compression,
                     2 => app.cfg.cfg_device_lock = !app.cfg.cfg_device_lock,
-                    3 => app.cfg.cfg_tpm_enabled = !app.cfg.cfg_tpm_enabled,
+                    3 => {
+                        if crate::auth::tpm::is_tpm_available() {
+                            app.cfg.cfg_pin_enabled = !app.cfg.cfg_pin_enabled;
+                        }
+                    }
                     4 => {
                         if crate::network::tor::is_tor_ready() {
                             let mut cfg = crate::store::config::AppConfig::load();

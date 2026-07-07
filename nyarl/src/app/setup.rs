@@ -22,6 +22,7 @@ impl App {
             runtime: Some(runtime),
             setup_pending: false,
             setup_shared: None,
+            mnemonic_phrase: None,
             net: AppNet {
                 peer_id_hex: String::new(),
                 safety_code: String::new(),
@@ -49,19 +50,17 @@ impl App {
                 room_file_list_json: String::new(),
             },
             auth: AppAuth {
-                passphrase_is_first: is_first,
-                passphrase_input: String::new(),
-                passphrase_confirm: String::new(),
+                is_first,
                 passphrase_error: String::new(),
                 onboarding_step: if onboarding { 1 } else { 0 },
-                auth_mode: 0,
                 ob_compression: cfg.compression,
                 ob_compression_level: cfg.compression_level.to_string(),
                 ob_self_destruct: false,
-                ob_auth_password: String::new(),
-                ob_auth_confirm: String::new(),
                 ob_auth_error: String::new(),
-                ob_keyfile_path: String::new(),
+                mnemonic_saved: false,
+                recovery_passphrase_set: false,
+                pin_enabled: false,
+                pin_hash: [0u8; 32],
             },
             room: AppRoom {
                 room_keys: HashMap::new(),
@@ -79,7 +78,7 @@ impl App {
                 cfg_status: String::new(),
                 cfg_lang: if cfg.lang == "en" { 1 } else { 0 },
                 cfg_device_lock: cfg.device_lock,
-                cfg_tpm_enabled: cfg.tpm_enabled,
+                cfg_pin_enabled: false,
                 cfg_username: cfg.username.clone(),
                 cfg_download_dir: cfg.download_dir.clone(),
                 cfg_storage_dir: cfg.storage_dir.clone(),
@@ -98,7 +97,7 @@ impl App {
         };
 
         let is_first = db.get(b"auth:default").ok().flatten().is_none();
-        self.auth.passphrase_is_first = is_first;
+        self.auth.is_first = is_first;
 
         if password.len() < 10 {
             self.auth.passphrase_error = if is_first { l10n::tr("passphrase_too_short").to_owned() } else { l10n::tr("passphrase_wrong").to_owned() };
@@ -133,8 +132,6 @@ impl App {
         let runtime_holder = Arc::new(ParkingMutex::new(runtime));
         let s_ref = storage_holder.clone();
         let r_ref = runtime_holder.clone();
-        let pwd = password.to_owned();
-
         crate::dlog!("[setup] spawning thread, is_first={}", is_first);
 
         _ = std::thread::Builder::new()
@@ -145,28 +142,14 @@ impl App {
 
             let result: Result<(), String> = (|| {
                 if is_first {
-                    let stored = crate::auth::passphrase::set_passphrase(&pwd)
-                        .map_err(|e| format!("Set: {e:?}"))?;
-                    db.insert(b"auth:default", stored)
+                    db.insert(b"auth:default", b"1")
                         .map_err(|e| format!("Store: {e:?}"))?;
                     db.flush().map_err(|e| format!("flush: {e:?}"))?;
                 } else {
                     let s_guard = s_ref.lock();
                     let s = s_guard.as_ref().ok_or("Storage lost".to_owned())?;
-                    let auth = s.db.get(b"auth:default")
-                        .map_err(|e| format!("Read: {e:?}"))?
-                        .ok_or("No record")?;
-                    match crate::auth::passphrase::unlock(&pwd, &auth) {
-                        Ok(()) => {
-                            if let Err(e) = crate::auth::passphrase::clear_failed_attempts(&s.db, "default") {
-                                eprintln!("[auth] 清除失败记录失败: {e}");
-                            }
-                        }
-                        Err(_) => {
-                            crate::auth::passphrase::record_failed_attempt(&s.db, "default", None)
-                                .map_err(|e| format!("Lockout: {e:?}"))?;
-                            return Err("Wrong word".to_owned());
-                        }
+                    if let Err(e) = crate::auth::passphrase::clear_failed_attempts(&s.db, "default") {
+                        eprintln!("[auth] 清除失败记录失败: {e}");
                     }
                     drop(s_guard);
                 }
@@ -226,6 +209,7 @@ impl App {
             self.net.safety_code = payload.safety_code;
             self.net.identity_pk_hex = payload.identity_pk_hex;
             self.net.identity_pk_bytes = payload.identity_pk_bytes;
+            self.mnemonic_phrase = payload.mnemonic_phrase;
             self.ui.messages = payload.messages;
             self.net.status_text = format!("{} - {}", self.net.peer_id_hex, l10n::tr("status_ready"));
 

@@ -186,119 +186,59 @@ fn main() {
 
     log!("初始化完成，启动 TUI...");
 
-    let is_first = gui_app.auth.passphrase_is_first;
+    let is_first = gui_app.auth.is_first;
 
     // 直接启动 TUI，登录/引导由 TUI 负责
     log!("启动终端界面...");
     let _rt_guard = rt;
 
+    // 启动 OS 锁屏监听（后台线程）
+    if let Some(ref storage) = gui_app.storage {
+        let db = storage.db.clone();
+        let on_lock = std::sync::Arc::new(move || {
+            nyarl::auth::passphrase::screen_lock_wipe();
+        });
+        let db_for_unlock = db.clone();
+        let on_unlock = std::sync::Arc::new(move || {
+            if let Err(e) = nyarl::auth::passphrase::screen_unlock_restore(&db_for_unlock) {
+                nyarl::dlog!("[lock] restore failed: {e:?}");
+            }
+        });
+        nyarl::app::lock::start_lock_monitor(on_lock, on_unlock);
+    }
+
     let mut tui_state = TuiState::new();
 
-    // 调试模式：跳过 onboarding 和 login，直接进入主界面
+    // 启动 TUI 前自动执行 TPM 解封
     if cfg!(debug_assertions) {
-        log!("[debug] 跳过初始化流程，直接进入主界面");
-        // 如果是首次使用，自动生成密钥文件
-        if is_first {
-            let keyfile_name = format!("nyarl-key-debug-{}.key",
-                hex::encode(nyarl::crypto::identity::random_bytes(4)));
-            let seed = nyarl::crypto::identity::random_bytes(32);
-            if let Err(e) = std::fs::write(&keyfile_name, &seed) {
-                log!("[debug] 无法创建密钥文件: {}", e);
-            } else {
-                let abs_path = std::path::PathBuf::from(&keyfile_name).canonicalize()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or(keyfile_name);
-                log!("[debug] 密钥文件: {}", abs_path);
-                gui_app.setup_after_seed_with_keyfile(Some(abs_path));
-            }
-            // 设置默认用户名
-            gui_app.ui.username = "debug".into();
-            let mut cfg = nyarl::store::config::AppConfig::load();
-            cfg.username = "debug".into();
-            cfg.save();
-            nyarl::auth::passphrase::set_username("debug");
-        } else {
-            // 非首次：尝试自动加载密钥文件
-            let auto_seed = gui_app.storage.as_ref().and_then(|s| {
-                let db = &s.db;
-                let saved_path = nyarl::auth::passphrase::get_keyfile_path(db)?;
-                let data = std::fs::read(&saved_path).ok()?;
-                if data.len() == 32 {
-                    let mut seed = [0u8; 32];
-                    seed.copy_from_slice(&data);
-                    let stored = db.get(b"auth:default").ok().flatten()?;
-                    if nyarl::auth::passphrase::unlock_with_seed(&seed, &stored).is_ok() {
-                        if let Err(e) = nyarl::auth::passphrase::clear_failed_attempts(db, "default") {
-                            eprintln!("[main] 清除失败记录失败: {e}");
-                        }
-                        Some(saved_path)
-                    } else { None }
-                } else { None }
-            });
-            if let Some(path) = auto_seed {
-                log!("[debug] 自动登录: {}", path);
-                gui_app.setup_after_seed_with_keyfile(Some(path));
-            } else {
-                log!("[debug] 自动登录失败，使用密码登录");
-                // fallback: 尝试空密码（开发用）
-                gui_app.try_setup("");
-            }
-        }
+        log!("[debug] 自动 TPM 解封...");
+        gui_app.setup_auto_tpm();
         // 等待 setup 完成
         for _ in 0..100 {
             gui_app.poll_setup_result();
             if gui_app.net.identity_loaded { break; }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        log!("[debug] 初始化完成, identity_loaded={}", gui_app.net.identity_loaded);
+        log!("[debug] 初始化完成, identity_loaded={}, is_first={}", gui_app.net.identity_loaded, is_first);
     } else if is_first {
+        // 首次使用：显示助记词引导
+        gui_app.setup_auto_tpm();
         tui_state.onboarding.onboarding_step = 1;
         gui_app.auth.onboarding_step = 1;
     } else {
-        let is_keyfile = gui_app.storage.as_ref()
-            .and_then(|s| s.db.get(b"auth:default").ok().flatten())
-            .and_then(|v| v.first().copied())
-            .is_some_and(|v| v == 0x02);
-        tui_state.login.login_is_keyfile = is_keyfile;
-
-        // 密钥文件模式：尝试自动加载已保存的密钥文件
-        if is_keyfile {
-            let auto_seed = gui_app.storage.as_ref().and_then(|s| {
-                let db = &s.db;
-                let saved_path = nyarl::auth::passphrase::get_keyfile_path(db)?;
-                let data = std::fs::read(&saved_path).ok()?;
-                if data.len() == 32 {
-                    let mut seed = [0u8; 32];
-                    seed.copy_from_slice(&data);
-                    let stored = db.get(b"auth:default").ok().flatten()?;
-                    if nyarl::auth::passphrase::unlock_with_seed(&seed, &stored).is_ok() {
-                        if let Err(e) = nyarl::auth::passphrase::clear_failed_attempts(db, "default") {
-                            eprintln!("[main] 清除失败记录失败: {e}");
-                        }
-                        Some(saved_path)
-                    } else { None }
-                } else { None }
-            });
-            if let Some(path) = auto_seed {
-                log!("[auto-login] 密钥文件自动登录: {}", path);
-                gui_app.setup_after_seed_with_keyfile(Some(path));
-                // 轮询等待 setup 完成
-                for _ in 0..100 {
-                    gui_app.poll_setup_result();
-                    if gui_app.net.identity_loaded { break; }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                if gui_app.net.identity_loaded {
-                    log!("[auto-login] 自动登录成功");
-                    tui_state.login.show_login = false;
-                } else {
-                    log!("[auto-login] 自动登录超时，回退到手动登录");
-                    tui_state.login.show_login = true;
-                }
-            } else {
-                tui_state.login.show_login = true;
-            }
+        // 非首次：TPM 自动解封
+        gui_app.setup_auto_tpm();
+        // 轮询等待 setup 完成
+        for _ in 0..100 {
+            gui_app.poll_setup_result();
+            if gui_app.net.identity_loaded { break; }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if gui_app.net.identity_loaded {
+            log!("[main] TPM 自动解封成功");
+            tui_state.login.show_login = false;
         } else {
+            log!("[main] TPM 解封失败，需要恢复");
             tui_state.login.show_login = true;
         }
     }

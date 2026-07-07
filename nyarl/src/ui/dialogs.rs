@@ -50,7 +50,7 @@ pub fn render_settings_popup(f: &mut Frame, area: Rect, app: &mut App, tui: &mut
 
     let comp_str: String = if app.cfg.cfg_compression { app.cfg.cfg_compression_level.clone() } else { l10n::tr("settings_off").to_owned() };
     let device_lock_str = if app.cfg.cfg_device_lock { l10n::tr("settings_on") } else { l10n::tr("settings_off_val") };
-    let tpm_str = if app.cfg.cfg_tpm_enabled { l10n::tr("settings_on") } else { l10n::tr("settings_off_val") };
+    let tpm_str = if app.cfg.cfg_pin_enabled { l10n::tr("settings_on") } else { l10n::tr("settings_off_val") };
     let tpm_avail = if crate::auth::tpm::is_tpm_available() { l10n::tr("settings_tpm_available") } else { l10n::tr("settings_tpm_na") };
 
     let text = format!(
@@ -82,7 +82,7 @@ pub fn render_settings_inline(f: &mut Frame, area: Rect, app: &mut App, tui: &mu
 
     let comp_str: String = if app.cfg.cfg_compression { app.cfg.cfg_compression_level.clone() } else { l10n::tr("settings_off").to_owned() };
     let device_lock_str = if app.cfg.cfg_device_lock { l10n::tr("settings_on") } else { l10n::tr("settings_off_val") };
-    let tpm_str = if app.cfg.cfg_tpm_enabled { l10n::tr("settings_on") } else { l10n::tr("settings_off_val") };
+    let tpm_str = if app.cfg.cfg_pin_enabled { l10n::tr("settings_on") } else { l10n::tr("settings_off_val") };
     let tpm_avail = if crate::auth::tpm::is_tpm_available() { l10n::tr("settings_tpm_available") } else { l10n::tr("settings_tpm_na") };
     let tor_ready = crate::network::tor::is_tor_ready();
     let use_tor_str = if tor_ready {
@@ -419,7 +419,7 @@ pub fn apply_settings(app: &mut App) {
     cfg.compression = app.cfg.cfg_compression;
     if let Ok(l) = app.cfg.cfg_compression_level.parse::<u8>() { cfg.compression_level = l; }
     cfg.device_lock = app.cfg.cfg_device_lock;
-    cfg.tpm_enabled = app.cfg.cfg_tpm_enabled;
+    cfg.tpm_enabled = app.cfg.cfg_pin_enabled;
     cfg.username = app.cfg.cfg_username.clone();
     cfg.lang = if app.cfg.cfg_lang == 1 { "en".into() } else { "zh".into() };
     cfg.tor_bridge = app.cfg.cfg_tor_bridge.clone();

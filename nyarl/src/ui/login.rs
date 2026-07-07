@@ -42,65 +42,23 @@ fn popup_area(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
 }
 
 /// 渲染登录界面
-pub fn render_login(f: &mut Frame, area: Rect, app: &mut App, tui: &mut TuiState) {
-    let popup = popup_area(area, 45, 35);
+pub fn render_login(f: &mut Frame, area: Rect, app: &mut App, _tui: &mut TuiState) {
+    let popup = popup_area(area, 45, 25);
     f.render_widget(Clear, popup);
-
-    let _en = app.cfg.cfg_lang == 1;
-
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme::ACCENT_GLOW))
         .title(format!(" {} ", l10n::tr("login_title")))
         .style(Style::default().bg(theme::BG_SURFACE));
-
-    let is_keyfile = tui.login.login_is_keyfile;
-
-    let masked = if tui.login.login_password.is_empty() {
-        String::new()
+    
+    let status = if app.setup_pending {
+        l10n::tr("login_unlocking_tpm")
     } else {
-        "●".repeat(tui.login.login_password.len())
+        l10n::tr("login_welcome")
     };
-
-    let status_line = if !tui.login.login_error.is_empty() {
-        format!("\n  ⚠ {}", tui.login.login_error)
-    } else if app.net.identity_loaded {
-        format!("\n  ✓ {}", l10n::tr("login_unlocked"))
-    } else if app.setup_pending {
-        format!("\n  ⟳ {}", l10n::tr("login_loading"))
-    } else {
-        String::new()
-    };
-
-    let body = if is_keyfile {
-        let keyfile_display = if tui.login.login_keyfile_path.is_empty() {
-            l10n::tr("login_auto_detect")
-        } else {
-            &tui.login.login_keyfile_path
-        };
-        format!(
-            "\n  {}\n  > {}\n{}\n\n  [Enter] {}  [Esc] {}",
-            l10n::tr("login_keyfile_path"),
-            keyfile_display,
-            status_line,
-            l10n::tr("return_button"),
-            l10n::tr("login_quit"),
-        )
-    } else {
-        format!(
-            "\n  {}\n  > {}\n{}\n\n  [Enter] {}  [Esc] {}",
-            l10n::tr("login_passphrase"),
-            masked,
-            status_line,
-            l10n::tr("return_button"),
-            l10n::tr("login_quit"),
-        )
-    };
-
-    let p = Paragraph::new(body)
-        .block(block)
-        .style(Style::default().fg(theme::TEXT_PRIMARY));
-    f.render_widget(p, popup);
+    
+    let text = format!("\n  {status}\n\n  [Enter] {}  [Esc] {}", l10n::tr("return_button"), l10n::tr("login_quit"));
+    f.render_widget(Paragraph::new(text).block(block).style(Style::default().fg(theme::TEXT_PRIMARY)), popup);
 }
 
 /// 处理登录按键
@@ -115,82 +73,7 @@ pub fn handle_login_key(app: &mut App, tui: &mut TuiState, key: ratatui::crosste
 
     match key {
         ratatui::crossterm::event::KeyCode::Enter => {
-            if is_keyfile {
-                // 密钥文件登录
-                let db = match app.storage.as_ref() {
-                    Some(s) => s,
-                    None => { return false; }
-                };
-
-                let key_data: Option<Vec<u8>> = if tui.login.login_keyfile_path.is_empty() {
-                    // 自动检测
-                    let saved_path = crate::auth::passphrase::get_keyfile_path(&db.db);
-                    let from_saved = saved_path.and_then(|path| {
-                        let data = std::fs::read(&path).ok()?;
-                        if data.len() == 32 { Some(data) } else { None }
-                    });
-
-                    from_saved.or_else(|| {
-                        if let Ok(entries) = std::fs::read_dir(".") {
-                            for entry in entries.flatten() {
-                                let name = entry.file_name().to_string_lossy().to_string();
-                                if name.starts_with("nyarl-key-") && name.ends_with(".key") {
-                                    let data = std::fs::read(entry.path()).ok()?;
-                                    if data.len() == 32 {
-                                        if let Ok(full_path) = entry.path().canonicalize() {
-                                            if let Err(e) = crate::auth::passphrase::save_keyfile_path(
-                                                &db.db, &full_path.to_string_lossy()
-                                            ) {
-                                                eprintln!("[login] 保存密钥文件路径失败: {e}");
-                                            }
-                                        }
-                                        return Some(data);
-                                    }
-                                }
-                            }
-                        }
-                        None
-                    })
-                } else {
-                    std::fs::read(&tui.login.login_keyfile_path).ok()
-                        .and_then(|d| if d.len() == 32 { Some(d) } else { None })
-                };
-
-        match key_data {
-            Some(data) => {
-                let mut seed = [0u8; 32];
-                seed.copy_from_slice(&data);
-                let stored = match db.db.get(b"auth:default") {
-                    Ok(Some(v)) => v,
-                    _ => { tui.login.login_error = l10n::tr("login_no_auth").to_owned(); return false; }
-                };
-                match crate::auth::passphrase::unlock_with_seed(&seed, &stored) {
-                    Ok(()) => {
-                        if !tui.login.login_keyfile_path.is_empty() {
-                            if let Err(e) = crate::auth::passphrase::save_keyfile_path(&db.db, &tui.login.login_keyfile_path) {
-                                eprintln!("[login] 保存密钥文件路径失败: {e}");
-                            }
-                        }
-                        if let Err(e) = crate::auth::passphrase::clear_failed_attempts(&db.db, "default") {
-                            eprintln!("[login] 清除失败记录失败: {e}");
-                        }
-                        app.setup_after_seed();
-                        tui.login.show_login = false;
-                        return true;
-                    }
-                    Err(_) => {
-                        tui.login.login_error = l10n::tr("login_wrong_keyfile").to_owned();
-                    }
-                }
-            }
-            None => {
-                tui.login.login_error = l10n::tr("login_keyfile_not_found").to_owned();
-            }
-                }
-            } else {
-                // 密码登录
-                app.try_setup(&tui.login.login_password);
-            }
+            app.setup_auto_tpm();
         }
         ratatui::crossterm::event::KeyCode::Backspace => {
             if is_keyfile {

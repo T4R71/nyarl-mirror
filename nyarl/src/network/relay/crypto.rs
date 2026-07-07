@@ -35,7 +35,7 @@ pub struct RoomConfig {
 impl Default for RoomConfig {
     fn default() -> Self {
         Self {
-            key_rotation_interval_secs: 86400,
+            key_rotation_interval_secs: 3600,
             max_file_size: 0,
             invite_policy: 0,
             approval_required: false,
@@ -91,12 +91,29 @@ pub(super) fn relay_decrypt(key: &[u8], data: &[u8]) -> Option<Vec<u8>> {
 
 /// Machine-bound key derived from hostname + OS + `MachineGuid`, makes relay-key.bin useless on other machines
 pub(super) fn machine_bind_key() -> [u8; 32] {
-    let host = hostname::get()
+    let host_raw = hostname::get();
+    let host_result = host_raw.as_ref()
         .ok()
-        .and_then(|h| h.into_string().ok())
-        .unwrap_or_else(|| "unknown".into());
-    let machine_id = machine_uid::get()
-        .unwrap_or_else(|_| "unknown".into());
+        .and_then(|h| h.to_str().map(|s| s.to_owned()));
+    let mid_result = machine_uid::get();
+
+    let host: String;
+    let machine_id: String;
+    match (&host_result, &mid_result) {
+        (Some(h), Ok(m)) => {
+            host = h.clone();
+            machine_id = m.clone();
+        }
+        _ => {
+            eprintln!("[Relay] WARNING: machine_bind_key 降级——hostname 或 machine_uid 不可用，中继密钥绑定减弱");
+            // 降级时混入错误详情以区分不同机器
+            let fallback_host = format!("unknown-host-{:?}", host_raw.as_ref().err());
+            let fallback_mid = format!("unknown-mid-{:?}", mid_result.as_ref().err());
+            host = host_result.unwrap_or(fallback_host);
+            machine_id = mid_result.unwrap_or(fallback_mid);
+        }
+    }
+
     let mut hasher = blake2::Blake2s256::new();
     hasher.update(b"nyarl-relay-machine-v3");
     hasher.update(host.as_bytes());

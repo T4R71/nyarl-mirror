@@ -516,15 +516,6 @@ impl MlsGroupState {
         })
     }
 
-    /// 每个 MLS epoch 用 `epoch_id` 派生一次 `EpochRoomKey`
-    /// HKDF-SHA256(epoch_id || "nyarl-epoch-room-key-v1", `PqRoomKey`)
-    /// `epoch_id` 是公开的 `GroupEpoch` 值，每次 Commit 递增，保证前向安全性
-    fn derive_epoch_key(pq_room_key: &[u8; 32], epoch_id: &[u8]) -> Result<[u8; 32], PqcError> {
-        let mut key = [0u8; 32];
-        kdf::hkdf_expand_salted_into(pq_room_key, epoch_id, b"nyarl-epoch-room-key-v1", &mut key)?;
-        Ok(key)
-    }
-
     /// 加密应用消息（双层：消息级密钥内层 + MLS 外层）
     /// 内层格式: [counter:4][pq_gen:2] || sealed_box::seal(msg_key, plaintext)
     /// msg_key = HKDF(pq_key, epoch_id || counter_le || "nyarl-room-msg-v1")
@@ -540,8 +531,8 @@ impl MlsGroupState {
             self.encrypt_counter = self.encrypt_counter.wrapping_add(1);
 
             // 方案B: 每 ROOM_RATCHET_INTERVAL 条消息自推 pq_key
-            if counter > 0 && counter % ROOM_RATCHET_INTERVAL == 0 {
-                let old_pqk = std::mem::replace(&mut **pqk, [0u8; 32]);
+            if counter > 0 && counter.is_multiple_of(ROOM_RATCHET_INTERVAL) {
+                let old_pqk = std::mem::take(&mut **pqk);
                 let old_gen = self.pq_gen;
                 self.pq_gen = self.pq_gen.wrapping_add(1);
                 let mut new_pq_key = Zeroizing::new([0u8; 32]);
@@ -555,7 +546,8 @@ impl MlsGroupState {
             }
 
             // 方案A: 消息级密钥派生
-            let mut info = Vec::with_capacity(epoch_id.len() + 4 + 16);
+            let cap = epoch_id.len().saturating_add(4).saturating_add(16);
+            let mut info = Vec::with_capacity(cap);
             info.extend_from_slice(&epoch_id);
             info.extend_from_slice(&counter.to_le_bytes());
             info.extend_from_slice(b"nyarl-room-msg-v1");
@@ -563,7 +555,8 @@ impl MlsGroupState {
             kdf::hkdf_expand_into(&**pqk, &info, &mut msg_key)?;
 
             // 构建内层明文: [counter:4][pq_gen:2][payload]
-            let mut inner_plain = Vec::with_capacity(6 + plaintext.len());
+            let cap = 6_usize.saturating_add(plaintext.len());
+            let mut inner_plain = Vec::with_capacity(cap);
             inner_plain.extend_from_slice(&counter.to_le_bytes());
             inner_plain.extend_from_slice(&self.pq_gen.to_le_bytes());
             inner_plain.extend_from_slice(plaintext);
@@ -635,7 +628,7 @@ impl MlsGroupState {
                 let steps = msg_pq_gen.wrapping_sub(self.pq_gen);
                 if steps > 100 { return Err(PqcError::Crypto("pq_gen 差距过大".into())); }
                 for _ in 0..steps {
-                    let old_pqk = std::mem::replace(&mut **pqk, [0u8; 32]);
+                    let old_pqk = std::mem::take(&mut **pqk);
                     let old_gen = self.pq_gen;
                     self.pq_gen = self.pq_gen.wrapping_add(1);
                     let mut new_pq_key = Zeroizing::new([0u8; 32]);
@@ -666,7 +659,8 @@ impl MlsGroupState {
                 .tls_serialize_detached()
                 .map_err(|e| PqcError::Crypto(format!("epoch 序列化失败: {e:?}")))?;
 
-            let mut info = Vec::with_capacity(epoch_id.len() + 4 + 16);
+            let cap = epoch_id.len().saturating_add(4).saturating_add(16);
+            let mut info = Vec::with_capacity(cap);
             info.extend_from_slice(&epoch_id);
             info.extend_from_slice(&msg_counter.to_le_bytes());
             info.extend_from_slice(b"nyarl-room-msg-v1");
@@ -680,7 +674,7 @@ impl MlsGroupState {
             if inner_plain.len() < 6 {
                 return Err(PqcError::Crypto("内层明文太短".into()));
             }
-            let payload = inner_plain[6..].to_vec();
+            let payload = inner_plain.get(6..).ok_or_else(|| PqcError::Crypto("inner plain too short".into()))?.to_vec();
 
             Ok(payload)
         } else {

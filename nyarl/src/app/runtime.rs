@@ -6,17 +6,12 @@ use parking_lot::Mutex as ParkingMutex;
 
 impl App {
 
-    pub fn setup_after_seed(&mut self) {
-        self.setup_after_seed_with_keyfile(None);
-    }
-
-    /// 密钥文件方式的首次设置：生成随机种子，写入密钥文件，存储 V2 认证记录，然后创建身份
-    pub fn setup_after_seed_with_keyfile(&mut self, keyfile_path: Option<String>) {
+    /// TPM 自动解封启动（日常零输入路径）
+    pub fn setup_auto_tpm(&mut self) {
         if self.setup_pending { return; }
         self.setup_pending = true;
         let port = self.net.port;
         let data_dir = self.data_dir.clone();
-        let keyfile_path = keyfile_path.unwrap_or_default();
         let storage = match self.storage.take() {
             Some(s) => s, None => { self.auth.passphrase_error = "Storage lost".into(); self.setup_pending = false; return; }
         };
@@ -34,63 +29,60 @@ impl App {
             .stack_size(4 * 1024 * 1024)
             .spawn(move || {
             let result: Result<(), String> = (|| {
-                // 检测是否为首次设置
-                let (db, _data_dir_str) = {
+                let is_first = {
                     let s_guard = s_ref.lock();
                     let s = s_guard.as_ref().ok_or("Storage lost")?;
-                    (s.db.clone(), s.data_dir.clone())
+                    s.db.get(b"auth:default").ok().flatten().is_none()
                 };
-                let is_first = db.get(b"auth:default").ok().flatten().is_none();
 
                 if is_first {
-                    // 首次：生成密钥文件种子并写入 DB 认证记录
-                    let mut seed = [0u8; 32];
-                    rand::RngCore::fill_bytes(&mut rand::rng(), &mut seed);
-                    let auth_record = crate::auth::passphrase::set_seed_auth(&seed)
-                        .map_err(|e| format!("set_seed_auth: {e:?}"))?;
-                    db.insert(b"auth:default", &*auth_record)
-                        .map_err(|e| format!("auth:default insert: {e:?}"))?;
-                    db.flush().map_err(|e| format!("flush: {e:?}"))?;
+                    // 首次：生成种子和助记词（不在这里 TPM seal，留给 setup_identity_and_network 做）
+                    let seed = crate::crypto::identity::random_bytes(32);
+                    let seed_arr: [u8; 32] = seed.as_slice().try_into().map_err(|_e| "seed convert")?;
+                    let mnemonic = crate::auth::recovery::mnemonic_from_seed(&seed_arr)
+                        .map_err(|e| format!("mnemonic: {e:?}"))?;
 
-                    // 写入密钥文件
-                    let keyfile_name = if keyfile_path.is_empty() {
-                        // 自动生成文件名：nyarl-key-<timestamp>-<hexprefix>.key
-                        let ts = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-                        let prefix = hex::encode(&seed[..4]);
-                        format!("nyarl-key-{ts}-{prefix}.key")
-                    } else {
-                        keyfile_path.clone()
-                    };
-                    std::fs::write(&keyfile_name, seed)
-                        .map_err(|e| format!("write keyfile: {e:?}"))?;
-                    // 保存路径
-                    crate::auth::passphrase::save_keyfile_path(&db, &keyfile_name)
-                        .map_err(|e| format!("save keyfile path: {e:?}"))?;
-                    crate::dlog!("[setup-keyfile] first time: created new seed and keyfile");
+                    // 保存种子（TPM seal 或 device_lock fallback）
+                    {
+                        let s_guard = s_ref.lock();
+                        let s = s_guard.as_ref().ok_or("Storage lost")?;
+                        s.save_identity_seed(&seed_arr).map_err(|e| format!("save seed: {e:?}"))?;
+                        // 标记已初始化
+                        s.db.insert(b"auth:default", b"1").map_err(|e| format!("auth:default: {e:?}"))?;
+                        s.db.flush().map_err(|e| format!("flush: {e:?}"))?;
+                    }
+
+                    // 存储助记词短语供 UI 展示
+                    let phrase = mnemonic.to_string();
+                    crate::auth::passphrase::set_username("default");
+
+                    let s = s_ref.lock().take().ok_or("Storage lost".to_owned())?;
+                    let r = r_ref.lock().take();
+                    let (storage, runtime, cmd_tx, event_rx, peer_id_hex, safety_code, identity_pk_hex, identity_pk_bytes, messages) =
+                        setup_identity_and_network(s, port, data_dir, r)?;
+                    let mut payload = SetupPayload::success((storage, runtime.clone(), cmd_tx, event_rx, peer_id_hex, safety_code, identity_pk_hex, identity_pk_bytes, messages));
+                    payload.mnemonic_phrase = Some(phrase);
+                    payload.is_first = true;
+                    payload.storage = storage_holder.lock().take().or(payload.storage);
+                    payload.runtime = runtime_holder.lock().take().or(payload.runtime);
+                    *shared.lock() = Some(payload);
                 } else {
-                    // 第二次启动：CACHED_KEY 已由 unlock_with_seed 设置，直接继续
-                    crate::dlog!("[setup-keyfile] existing user, skipping seed creation");
+                    // 非首次：直接 TPM 自动解封
+                    crate::auth::passphrase::set_username("default");
+                    let s = s_ref.lock().take().ok_or("Storage lost".to_owned())?;
+                    let r = r_ref.lock().take();
+                    let (storage, runtime, cmd_tx, event_rx, peer_id_hex, safety_code, identity_pk_hex, identity_pk_bytes, messages) =
+                        setup_identity_and_network(s, port, data_dir, r)?;
+                    let mut payload = SetupPayload::success((storage, runtime.clone(), cmd_tx, event_rx, peer_id_hex, safety_code, identity_pk_hex, identity_pk_bytes, messages));
+                    payload.is_first = false;
+                    payload.storage = storage_holder.lock().take().or(payload.storage);
+                    payload.runtime = runtime_holder.lock().take().or(payload.runtime);
+                    *shared.lock() = Some(payload);
                 }
-
-                // 设置用户名
-                crate::auth::passphrase::set_username("default");
-
-                drop(db);
-                let s = s_ref.lock().take()
-                    .ok_or("Storage lost".to_owned())?;
-                let r = r_ref.lock().take();
-                let (storage, runtime, cmd_tx, event_rx, peer_id_hex, safety_code, identity_pk_hex, identity_pk_bytes, messages) =
-                    setup_identity_and_network(s, port, data_dir, r)?;
-                let mut payload = SetupPayload::success((storage, runtime.clone(), cmd_tx, event_rx, peer_id_hex, safety_code, identity_pk_hex, identity_pk_bytes, messages));
-                payload.storage = storage_holder.lock().take().or(payload.storage);
-                payload.runtime = runtime_holder.lock().take().or(payload.runtime);
-                *shared.lock() = Some(payload);
                 Ok(())
             })();
             if let Err(e) = result {
-                crate::dlog!("[setup-keyfile] ERROR: {}", e);
-                crate::dlog!("[setup-keyfile] ERROR: {}", e);
+                crate::dlog!("[setup] ERROR: {}", e);
                 let s = storage_holder.lock().take();
                 let r = runtime_holder.lock().take();
                 *shared.lock() = Some(SetupPayload::error_with(s, r, e));

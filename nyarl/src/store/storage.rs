@@ -1,8 +1,6 @@
 use crate::error::PqcError;
-use crate::auth::passphrase;
 use sled::Db;
 use std::path::Path;
-use zeroize::Zeroize as _;
 
 pub struct AppStorage {
     pub db: Db,
@@ -21,118 +19,47 @@ impl AppStorage {
     /// # Errors
     ///
     /// 存储操作失败时返回 `PqcError`。
-    ///
-    /// # Panics
-    ///
-    /// 当容量计算溢出时 panic。
     pub fn save_identity_seed(&self, seed: &[u8; 32]) -> Result<(), PqcError> {
-        let mut salt = [0u8; 16];
-        rand::RngCore::fill_bytes(&mut rand::rng(), &mut salt);
-        let mut nonce_bytes = [0u8; 24];
-        rand::RngCore::fill_bytes(&mut rand::rng(), &mut nonce_bytes);
-        let nonce = dryoc::dryocsecretbox::Nonce::from(nonce_bytes);
-        let key = dryoc::dryocsecretbox::Key::from(passphrase::get_seed_key(&salt)?);
-        // 附加 BLAKE2b MAC 防止篡改: [seed:32][mac:32]
-        let mut mac = [0u8; 32];
-        let mac_key = passphrase::get_seed_key(&salt)?;
-        {
-            use blake2::Digest as _;
-            let mut hasher = blake2::Blake2b512::new();
-            hasher.update(mac_key);
-            hasher.update(*seed);
-            let hash = hasher.finalize();
-            mac.copy_from_slice(hash.get(..32).expect("hash always 32"));
+        // 优先 TPM 密封
+        if let Ok(sealed) = crate::auth::tpm::tpm_seal(seed) {
+            self.save_tpm_binding(&sealed)?;
+            Ok(())
+        } else {
+            // TPM 不可用或失败，回退设备密钥密封
+            let sealed = crate::auth::passphrase::seal_with_device_key(seed)?;
+            self.save_device_binding(&sealed)?;
+            Ok(())
         }
-        let mut blob = Vec::with_capacity(64);
-        blob.extend_from_slice(seed);
-        blob.extend_from_slice(&mac);
-        let dryocbox = dryoc::dryocsecretbox::DryocSecretBox::encrypt_to_vecbox(&blob, &nonce, &key);
-        let encrypted = dryocbox.to_vec();
-
-        let mut out = Vec::with_capacity(40_usize.checked_add(encrypted.len()).expect("encrypted fits"));
-        out.extend_from_slice(&salt);
-        out.extend_from_slice(&nonce_bytes);
-        out.extend_from_slice(&encrypted);
-        self.db.insert(b"identity:seed:v2", out.as_slice())?;
-        self.db.flush()?;
-        Ok(())
     }
 
     /// # Errors
     ///
     /// 存储操作失败时返回 `PqcError`。
     pub fn load_identity_seed(&self) -> Result<Option<[u8; 32]>, PqcError> {
-        use subtle::ConstantTimeEq as _;
-        if !passphrase::is_unlocked() {
-            return Err(PqcError::Locked);
+        // 优先 TPM 解封
+        if let Some(sealed) = self.load_tpm_binding()? {
+            match crate::auth::tpm::tpm_unseal(&sealed) {
+                Ok(seed) => return Ok(Some(seed)),
+                Err(_) => { /* TPM 失败，继续尝试设备密钥 */ }
+            }
         }
 
-        // 尝试新格式 (v2, 含 MAC)
-        if let Some(v) = self.db.get(b"identity:seed:v2")? {
-            if v.len() >= 40 {
-                let salt: [u8; 16] = v.get(..16).ok_or(PqcError::Storage("损坏的种子 salt".into()))?
-                    .try_into().map_err(|_e| PqcError::Storage("损坏的种子 salt".into()))?;
-                let nonce = dryoc::dryocsecretbox::Nonce::from(
-                    <[u8; 24]>::try_from(v.get(16..40).ok_or(PqcError::Storage("损坏的种子 nonce".into()))?).map_err(|_e| PqcError::Storage("损坏的种子 nonce".into()))?
-                );
-                let key = dryoc::dryocsecretbox::Key::from(passphrase::get_seed_key(&salt)?);
-                if let Ok(dryocbox) = dryoc::dryocsecretbox::DryocSecretBox::from_bytes(v.get(40..).ok_or(PqcError::Storage("损坏的种子密文".into()))?) {
-                    if let Ok(mut plain) = dryocbox.decrypt_to_vec(&nonce, &key) {
-                        if plain.len() >= 64 {
-                            let mut seed = [0u8; 32];
-                            seed.copy_from_slice(plain.get(..32).ok_or(PqcError::Storage("损坏的种子数据".into()))?);
-                            let stored_mac: [u8; 32] = plain.get(32..64).ok_or(PqcError::Storage("损坏的 MAC 数据".into()))?
-                                .try_into().map_err(|_e| PqcError::Storage("损坏的 MAC 数据".into()))?;
-                            // 验证 MAC
-                            let mut mac = [0u8; 32];
-                            let mac_key = passphrase::get_seed_key(&salt)?;
-                            {
-                                use blake2::Digest as _;
-                                let mut hasher = blake2::Blake2b512::new();
-                                hasher.update(mac_key);
-                                hasher.update(seed);
-                                let hash = hasher.finalize();
-                                mac.copy_from_slice(hash.get(..32).expect("hash always 32"));
-                            }
-                            if mac.ct_eq(&stored_mac).unwrap_u8() == 1 {
-                                plain.zeroize();
-                                return Ok(Some(seed));
-                            }
-                            eprintln!("[WARN] 身份种子 MAC 校验失败，可能被篡改或损坏");
-                        }
-                        plain.zeroize();
+        // 回退设备密钥解封
+        if let Some(sealed) = self.load_device_binding()? {
+            match crate::auth::passphrase::unseal_with_device_key(&sealed) {
+                Ok(plain) => {
+                    if plain.len() != 32 {
+                        return Err(PqcError::Storage("设备密钥解封结果长度异常".into()));
                     }
+                    let mut seed = [0u8; 32];
+                    seed.copy_from_slice(&plain);
+                    return Ok(Some(seed));
                 }
+                Err(_) => { /* 设备密钥也失败 */ }
             }
-            return Err(PqcError::Storage("无法加载身份种子（v2 格式解密失败）".into()));
         }
 
-        // 回退旧格式 (v1, 无 MAC)
-        match self.db.get(b"identity:seed")? {
-            Some(v) => {
-                if v.len() >= 40 {
-                    let salt: [u8; 16] = v.get(..16).ok_or(PqcError::Storage("损坏的种子 salt".into()))?
-                        .try_into().map_err(|_e| PqcError::Storage("损坏的种子 salt".into()))?;
-                    let nonce = dryoc::dryocsecretbox::Nonce::from(
-                        <[u8; 24]>::try_from(v.get(16..40).ok_or(PqcError::Storage("损坏的种子 nonce".into()))?).map_err(|_e| PqcError::Storage("损坏的种子 nonce".into()))?
-                    );
-                    let key = dryoc::dryocsecretbox::Key::from(passphrase::get_seed_key(&salt)?);
-                    if let Ok(dryocbox) = dryoc::dryocsecretbox::DryocSecretBox::from_bytes(v.get(40..).ok_or(PqcError::Storage("损坏的种子密文".into()))?) {
-                        if let Ok(mut plain) = dryocbox.decrypt_to_vec(&nonce, &key) {
-                            let mut seed = [0u8; 32];
-                            seed.copy_from_slice(plain.get(..32.min(plain.len())).ok_or(PqcError::Storage("seed truncated".into()))?);
-                            plain.zeroize();
-                            // 迁移到 v2 格式
-                            _ = self.save_identity_seed(&seed);
-                            return Ok(Some(seed));
-                        }
-                    }
-                }
-                if v.len() < 24 { return Ok(None); }
-                Ok(None)
-            }
-            None => Ok(None),
-        }
+        Ok(None)
     }
 
     /// 保存设备绑定密封数据
