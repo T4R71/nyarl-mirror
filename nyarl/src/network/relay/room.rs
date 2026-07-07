@@ -369,8 +369,8 @@ pub(crate) async fn handle_key_broadcast(
     if plain.len() < 64 {
         return Err("key_broadcast too short".into());
     }
-    let sender: [u8; 32] = plain.get(..32).ok_or("key_broadcast too short")?.try_into().unwrap();
-    let rid: [u8; 32] = plain.get(32..64).ok_or("key_broadcast too short")?.try_into().unwrap();
+    let sender: [u8; 32] = plain.get(..32).ok_or("key_broadcast too short")?.try_into().map_err(|_e| "parse error".to_owned())?;
+    let rid: [u8; 32] = plain.get(32..64).ok_or("key_broadcast too short")?.try_into().map_err(|_e| "parse error".to_owned())?;
 
     let mut lock = rooms.lock().await;
     let room = lock

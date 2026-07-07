@@ -98,10 +98,10 @@ async fn handle_create_room(
         return Err("create_room payload too short".into());
     }
 
-    let _my_id: [u8; 32] = (*payload.get(..32).ok_or("too short")?).try_into().unwrap();
-    let room_id: [u8; 32] = (*payload.get(32..64).ok_or("too short")?).try_into().unwrap();
-    let _identity_pk: [u8; 32] = (*payload.get(64..96).ok_or("too short")?).try_into().unwrap();
-    let create_token: [u8; 16] = (*payload.get(96..112).ok_or("too short")?).try_into().unwrap();
+    let _my_id: [u8; 32] = (*payload.get(..32).ok_or("too short")?).try_into().map_err(|_e| "parse error".to_owned())?;
+    let room_id: [u8; 32] = (*payload.get(32..64).ok_or("too short")?).try_into().map_err(|_e| "parse error".to_owned())?;
+    let _identity_pk: [u8; 32] = (*payload.get(64..96).ok_or("too short")?).try_into().map_err(|_e| "parse error".to_owned())?;
+    let create_token: [u8; 16] = (*payload.get(96..112).ok_or("too short")?).try_into().map_err(|_e| "parse error".to_owned())?;
 
     // 验证创建码
     let token_key = format!("relay:create_token:{}", hex::encode(create_token));
@@ -170,7 +170,7 @@ async fn handle_query_room(
         return Err("query_room too short".into());
     }
 
-    let room_id: [u8; 32] = payload.get(32..64).ok_or("too short")?.try_into().unwrap();
+    let room_id: [u8; 32] = payload.get(32..64).ok_or("too short")?.try_into().map_err(|_e| "parse error".to_owned())?;
     // invite_token 由房间进程验证，管理进程只负责路由
 
     let port = {

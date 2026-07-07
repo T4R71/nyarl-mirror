@@ -174,8 +174,8 @@ pub(super) fn derive_relay_key() -> [u8; 32] {
 
     let host = hostname::get().ok().and_then(|h| h.into_string().ok()).unwrap_or_else(|| "relay".into());
     let mut key = [0u8; 32];
-    if kdf::hkdf_expand_into(&seed, format!("nyarl-relay-v1:{host}").as_bytes(), &mut key).is_err() {
-        eprintln!("[Relay] CRITICAL: HKDF expand 失败");
+    if let Err(e) = kdf::hkdf_expand_into(&seed, format!("nyarl-relay-v1:{host}").as_bytes(), &mut key) {
+        eprintln!("[Relay] CRITICAL: HKDF expand 失败: {e:?}");
     }
     key
 }
@@ -203,7 +203,14 @@ fn store_seed_with_integrity(enc_key: &Key, seed: &[u8; 32]) {
     let nonce = Nonce::generate();
     let boxed = DryocSecretBox::encrypt_to_vecbox(&blob, &nonce, enc_key);
     let ct = boxed.to_vec();
-    let mut out = Vec::with_capacity(24_usize.checked_add(ct.len()).expect("capacity"));
+    let cap = match 24_usize.checked_add(ct.len()) {
+        Some(c) => c,
+        None => {
+            eprintln!("[Relay] CRITICAL: capacity overflow in store_seed_with_integrity");
+            return;
+        }
+    };
+    let mut out = Vec::with_capacity(cap);
     out.extend_from_slice(nonce.as_ref());
     out.extend_from_slice(&ct);
     if let Err(e) = std::fs::write(KEY_FILE, &out) {

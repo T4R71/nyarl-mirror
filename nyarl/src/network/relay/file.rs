@@ -77,23 +77,23 @@ pub(super) async fn handle_file_upload_init(
     }
     let sender: [u8; 32] = <[u8; 32]>::try_from(
         plain.get(..32).ok_or("upload_init: no sender")?
-    ).expect("sender: len checked");
+    ).map_err(|_e| "sender parse".to_owned())?;
     let rid: [u8; 32] = <[u8; 32]>::try_from(
         plain.get(32..64).ok_or("upload_init: no room_id")?
-    ).expect("rid: len checked");
+    ).map_err(|_e| "rid parse".to_owned())?;
     let fid: [u8; 16] = <[u8; 16]>::try_from(
         plain.get(64..80).ok_or("upload_init: no file_id")?
-    ).expect("fid: len checked");
+    ).map_err(|_e| "fid parse".to_owned())?;
     let sig_bytes: [u8; 64] = <[u8; 64]>::try_from(
         plain.get(80..144).ok_or("upload_init: no sig")?
-    ).expect("sig: len checked");
+    ).map_err(|_e| "sig parse".to_owned())?;
     let name_len_raw = u16::from_le_bytes(
         <[u8; 2]>::try_from(plain.get(144..146).ok_or("upload_init: no name_len")?)
-            .expect("name_len: len checked")
+            .map_err(|_e| "name_len parse".to_owned())?
     );
     let name_len = usize::from(name_len_raw);
     let name_end = 146_usize.checked_add(name_len).ok_or("upload_init: name_len overflow")?;
-    let fields_after_name = 8_usize.checked_add(4).and_then(|v| v.checked_add(4)).and_then(|v| v.checked_add(2)).expect("fields sum");
+    let fields_after_name = 8_usize.checked_add(4).and_then(|v| v.checked_add(4)).and_then(|v| v.checked_add(2)).ok_or("fields overflow".to_owned())?;
     let total_needed = name_end.checked_add(fields_after_name).ok_or("upload_init: total overflow")?;
     if total_needed > plain.len() {
         return Err("upload_init name truncated".into());
@@ -105,25 +105,25 @@ pub(super) async fn handle_file_upload_init(
     let file_size = u64::from_le_bytes(
         <[u8; 8]>::try_from(
             plain.get(pos..pos.checked_add(8).ok_or("pos overflow")?).ok_or("upload_init: no size")?
-        ).expect("size: len checked")
+        ).map_err(|_e| "size parse".to_owned())?
     );
     pos = pos.checked_add(8).ok_or("pos overflow")?;
     let chunk_size = u32::from_le_bytes(
         <[u8; 4]>::try_from(
             plain.get(pos..pos.checked_add(4).ok_or("pos overflow")?).ok_or("upload_init: no chunk_size")?
-        ).expect("chunk_size: len checked")
+        ).map_err(|_e| "chunk_size parse".to_owned())?
     );
     pos = pos.checked_add(4).ok_or("pos overflow")?;
     let total_chunks = u32::from_le_bytes(
         <[u8; 4]>::try_from(
             plain.get(pos..pos.checked_add(4).ok_or("pos overflow")?).ok_or("upload_init: no total_chunks")?
-        ).expect("total_chunks: len checked")
+        ).map_err(|_e| "total_chunks parse".to_owned())?
     );
     pos = pos.checked_add(4).ok_or("pos overflow")?;
     let wk_len_raw = u16::from_le_bytes(
         <[u8; 2]>::try_from(
             plain.get(pos..pos.checked_add(2).ok_or("pos overflow")?).ok_or("upload_init: no wk_len")?
-        ).expect("wk_len: len checked")
+        ).map_err(|_e| "wk_len parse".to_owned())?
     );
     let wk_len = usize::from(wk_len_raw);
     pos = pos.checked_add(2).ok_or("pos overflow")?;
@@ -207,16 +207,16 @@ pub(super) async fn handle_file_upload_data(
     }
     let sender: [u8; 32] = <[u8; 32]>::try_from(
         plain.get(..32).ok_or("upload_data too short")?
-    ).expect("sender: len checked");
+    ).map_err(|_e| "sender parse".to_owned())?;
     let rid: [u8; 32] = <[u8; 32]>::try_from(
         plain.get(32..64).ok_or("upload_data too short")?
-    ).expect("rid: len checked");
+    ).map_err(|_e| "rid parse".to_owned())?;
     let fid: [u8; 16] = <[u8; 16]>::try_from(
         plain.get(64..80).ok_or("upload_data too short")?
-    ).expect("fid: len checked");
+    ).map_err(|_e| "fid parse".to_owned())?;
     let chunk_idx = u32::from_le_bytes(
         <[u8; 4]>::try_from(plain.get(80..84).ok_or("upload_data too short")?)
-            .expect("chunk_idx: len checked")
+            .map_err(|_e| "chunk_idx parse".to_owned())?
     );
     let data = plain.get(84..).ok_or("upload_data too short")?.to_vec();
 
@@ -250,13 +250,13 @@ pub(super) async fn handle_file_upload_done(
     }
     let sender: [u8; 32] = <[u8; 32]>::try_from(
         plain.get(..32).ok_or("upload_done too short")?
-    ).expect("sender: len checked");
+    ).map_err(|_e| "sender parse".to_owned())?;
     let rid: [u8; 32] = <[u8; 32]>::try_from(
         plain.get(32..64).ok_or("upload_done too short")?
-    ).expect("rid: len checked");
+    ).map_err(|_e| "rid parse".to_owned())?;
     let _fid: [u8; 16] = <[u8; 16]>::try_from(
         plain.get(64..80).ok_or("upload_done too short")?
-    ).expect("fid: len checked");
+    ).map_err(|_e| "fid parse".to_owned())?;
 
     // 验证并更新房间文件计数
     {
@@ -287,10 +287,10 @@ pub(super) async fn handle_file_list(
     }
     let sender: [u8; 32] = <[u8; 32]>::try_from(
         plain.get(..32).ok_or("file_list too short")?
-    ).expect("sender: len checked");
+    ).map_err(|_e| "sender parse".to_owned())?;
     let rid: [u8; 32] = <[u8; 32]>::try_from(
         plain.get(32..64).ok_or("file_list too short")?
-    ).expect("rid: len checked");
+    ).map_err(|_e| "rid parse".to_owned())?;
 
     // 验证是房间成员
     {
@@ -326,16 +326,16 @@ pub(super) async fn handle_file_download(
     }
     let sender: [u8; 32] = <[u8; 32]>::try_from(
         plain.get(..32).ok_or("file_download too short")?
-    ).expect("sender: len checked");
+    ).map_err(|_e| "sender parse".to_owned())?;
     let rid: [u8; 32] = <[u8; 32]>::try_from(
         plain.get(32..64).ok_or("file_download too short")?
-    ).expect("rid: len checked");
+    ).map_err(|_e| "rid parse".to_owned())?;
     let fid: [u8; 16] = <[u8; 16]>::try_from(
         plain.get(64..80).ok_or("file_download too short")?
-    ).expect("fid: len checked");
+    ).map_err(|_e| "fid parse".to_owned())?;
     let chunk_idx = u32::from_le_bytes(
         <[u8; 4]>::try_from(plain.get(80..84).ok_or("file_download too short")?)
-            .expect("chunk_idx: len checked")
+            .map_err(|_e| "chunk_idx parse".to_owned())?
     );
 
     // 验证是房间成员
@@ -370,13 +370,13 @@ pub(super) async fn handle_file_resume(
     }
     let sender: [u8; 32] = <[u8; 32]>::try_from(
         plain.get(..32).ok_or("file_resume too short")?
-    ).expect("sender: len checked");
+    ).map_err(|_e| "sender parse".to_owned())?;
     let rid: [u8; 32] = <[u8; 32]>::try_from(
         plain.get(32..64).ok_or("file_resume too short")?
-    ).expect("rid: len checked");
+    ).map_err(|_e| "rid parse".to_owned())?;
     let fid: [u8; 16] = <[u8; 16]>::try_from(
         plain.get(64..80).ok_or("file_resume too short")?
-    ).expect("fid: len checked");
+    ).map_err(|_e| "fid parse".to_owned())?;
 
     // 验证是房间成员
     {
@@ -429,16 +429,16 @@ pub(super) async fn handle_file_delete(
     }
     let sender: [u8; 32] = <[u8; 32]>::try_from(
         plain.get(..32).ok_or("file_delete too short")?
-    ).expect("sender: len checked");
+    ).map_err(|_e| "sender parse".to_owned())?;
     let rid: [u8; 32] = <[u8; 32]>::try_from(
         plain.get(32..64).ok_or("file_delete too short")?
-    ).expect("rid: len checked");
+    ).map_err(|_e| "rid parse".to_owned())?;
     let fid: [u8; 16] = <[u8; 16]>::try_from(
         plain.get(64..80).ok_or("file_delete too short")?
-    ).expect("fid: len checked");
+    ).map_err(|_e| "fid parse".to_owned())?;
     let sig_bytes: [u8; 64] = <[u8; 64]>::try_from(
         plain.get(80..144).ok_or("file_delete too short")?
-    ).expect("sig_bytes: len checked");
+    ).map_err(|_e| "sig parse".to_owned())?;
 
     // 验证签名: sign(file_id || room_id || sender)
     let lock = rooms.lock().await;
