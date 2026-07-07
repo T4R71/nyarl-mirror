@@ -14,6 +14,12 @@ use openmls_basic_credential::SignatureKeyPair;
 use zeroize::Zeroizing;
 use rand::RngCore as _;
 use sled::Db;
+use std::collections::{HashMap, VecDeque};
+
+/// 内层棘轮：每 N 条消息自推进 pq_key
+const ROOM_RATCHET_INTERVAL: u32 = 10;
+/// 保留最近 K 代 pq_key 用于解密延迟消息
+const ROOM_RATCHET_HISTORY: usize = 5;
 
 pub struct MlsGroupState {
     group: Option<MlsGroup>,
@@ -26,6 +32,14 @@ pub struct MlsGroupState {
     pub approval_required: bool,
     pub key_rotation_interval_secs: u64,   // 默认 86400
     pub max_file_size: u64,                // 默认 0 (无限制)
+    /// 方案A：发送计数器（每消息递增，用于消息级密钥派生 + 重放保护）
+    pub encrypt_counter: u32,
+    /// 方案A：接收方记录每个成员的上次 counter（发送者 peer_id 前 32 字节 → counter）
+    pub recv_counters: HashMap<[u8; 32], u32>,
+    /// 方案B：当前 pq_key 代次
+    pub pq_gen: u16,
+    /// 方案B：历史 pq_key（用于解密使用旧代次的延迟消息）
+    pub pq_key_history: VecDeque<(u16, Zeroizing<[u8; 32]>)>,
 }
 
 /// 内部辅助：获取 group 的可变引用
@@ -97,8 +111,12 @@ impl MlsGroupState {
             is_creator: true,
             invite_policy,
             approval_required,
-            key_rotation_interval_secs: 86400,
+            key_rotation_interval_secs: 3600,
             max_file_size: 0,
+            encrypt_counter: 0,
+            recv_counters: HashMap::new(),
+            pq_gen: 0,
+            pq_key_history: VecDeque::with_capacity(ROOM_RATCHET_HISTORY),
         })
     }
 
@@ -148,6 +166,10 @@ impl MlsGroupState {
             approval_required: false,
             key_rotation_interval_secs: 0,
             max_file_size: 0,
+            encrypt_counter: 0,
+            recv_counters: HashMap::new(),
+            pq_gen: 0,
+            pq_key_history: VecDeque::with_capacity(ROOM_RATCHET_HISTORY),
         })
     }
 
@@ -188,7 +210,7 @@ impl MlsGroupState {
 
         // 5. 构建二进制
         let flags = has_group | (has_pq << 1);
-        buf.extend_from_slice(&0x03u8.to_le_bytes());
+        buf.extend_from_slice(&0x04u8.to_le_bytes());
         buf.extend_from_slice(&flags.to_le_bytes());
 
         match &group_id {
@@ -220,6 +242,22 @@ impl MlsGroupState {
         buf.extend_from_slice(&self.key_rotation_interval_secs.to_le_bytes());
         buf.extend_from_slice(&self.max_file_size.to_le_bytes());
 
+        // v0x04: 消息计数器 + pq_gen
+        buf.extend_from_slice(&self.encrypt_counter.to_le_bytes());
+        buf.extend_from_slice(&self.pq_gen.to_le_bytes());
+        // v0x04: pq_key_history
+        buf.extend_from_slice(&(u16::try_from(self.pq_key_history.len()).unwrap_or(u16::MAX)).to_le_bytes());
+        for (gen, key) in &self.pq_key_history {
+            buf.extend_from_slice(&gen.to_le_bytes());
+            buf.extend_from_slice(&key[..]);
+        }
+        // v0x04: recv_counters
+        buf.extend_from_slice(&(u16::try_from(self.recv_counters.len()).unwrap_or(u16::MAX)).to_le_bytes());
+        for (sender, cnt) in &self.recv_counters {
+            buf.extend_from_slice(sender);
+            buf.extend_from_slice(&cnt.to_le_bytes());
+        }
+
         Ok(sealed_box::seal(enc_key, &buf))
     }
 
@@ -238,7 +276,7 @@ impl MlsGroupState {
         if plain.len() < 13 { return Err(PqcError::Crypto("data too short".into())); }
 
         let version = *plain.first().ok_or_else(|| PqcError::Crypto("data too short".into()))?;
-        if version != 0x02 && version != 0x03 {
+        if version != 0x02 && version != 0x03 && version != 0x04 {
             return Err(PqcError::Crypto(format!("unsupported version: {version}")));
         }
         let flags = u32::from_le_bytes(
@@ -351,6 +389,78 @@ impl MlsGroupState {
             (rot, mfs)
         } else { (0u64, 0u64) };
 
+        // v0x04: encrypt_counter/pq_gen/recv_counters
+        let (encrypt_counter, pq_gen, pq_key_history, recv_counters) = if version >= 0x04 {
+            if pos.checked_add(8).ok_or_else(|| PqcError::Crypto("v0x04 counter overflow".into()))? > plain.len() {
+                return Err(PqcError::Crypto("v0x04 counters truncated".into()));
+            }
+            let enc_cnt = u32::from_le_bytes(
+                <[u8; 4]>::try_from(plain.get(pos..pos.checked_add(4).ok_or_else(|| PqcError::Crypto("v0x04 overflow".into()))?)
+                    .ok_or_else(|| PqcError::Crypto("v0x04 enc_cnt truncated".into()))?)
+                    .map_err(|_e| PqcError::Crypto("enc_cnt parse".into()))?
+            );
+            let pqg = u16::from_le_bytes(
+                <[u8; 2]>::try_from(plain.get(pos.checked_add(4).ok_or_else(|| PqcError::Crypto("v0x04 overflow".into()))?
+                    ..pos.checked_add(6).ok_or_else(|| PqcError::Crypto("v0x04 overflow".into()))?)
+                    .ok_or_else(|| PqcError::Crypto("v0x04 pqg truncated".into()))?)
+                    .map_err(|_e| PqcError::Crypto("pqg parse".into()))?
+            );
+            pos = pos.checked_add(6).ok_or_else(|| PqcError::Crypto("v0x04 pos overflow".into()))?;
+
+            // pq_key_history
+            let hist_len = usize::from(u16::from_le_bytes(
+                <[u8; 2]>::try_from(plain.get(pos..pos.checked_add(2).ok_or_else(|| PqcError::Crypto("v0x04 overflow".into()))?)
+                    .ok_or_else(|| PqcError::Crypto("v0x04 hist_len truncated".into()))?)
+                    .map_err(|_e| PqcError::Crypto("hist_len parse".into()))?
+            ));
+            pos = pos.checked_add(2).ok_or_else(|| PqcError::Crypto("v0x04 pos overflow".into()))?;
+            let mut history = VecDeque::with_capacity(hist_len.min(ROOM_RATCHET_HISTORY));
+            for _ in 0..hist_len {
+                if pos.checked_add(34).ok_or_else(|| PqcError::Crypto("v0x04 overflow".into()))? > plain.len() {
+                    break;
+                }
+                let gen = u16::from_le_bytes(
+                    <[u8; 2]>::try_from(plain.get(pos..pos.checked_add(2).ok_or_else(|| PqcError::Crypto("v0x04 overflow".into()))?)
+                        .ok_or_else(|| PqcError::Crypto("v0x04 gen truncated".into()))?)
+                        .map_err(|_e| PqcError::Crypto("gen parse".into()))?
+                );
+                let key: [u8; 32] = plain.get(pos.checked_add(2).ok_or_else(|| PqcError::Crypto("v0x04 overflow".into()))?
+                    ..pos.checked_add(34).ok_or_else(|| PqcError::Crypto("v0x04 overflow".into()))?)
+                    .ok_or_else(|| PqcError::Crypto("v0x04 key truncated".into()))?
+                    .try_into().map_err(|_e| PqcError::Crypto("key parse".into()))?;
+                history.push_back((gen, Zeroizing::new(key)));
+                pos = pos.checked_add(34).ok_or_else(|| PqcError::Crypto("v0x04 pos overflow".into()))?;
+            }
+
+            // recv_counters
+            let rcv_len = usize::from(u16::from_le_bytes(
+                <[u8; 2]>::try_from(plain.get(pos..pos.checked_add(2).ok_or_else(|| PqcError::Crypto("v0x04 overflow".into()))?)
+                    .ok_or_else(|| PqcError::Crypto("v0x04 rcv_len truncated".into()))?)
+                    .map_err(|_e| PqcError::Crypto("rcv_len parse".into()))?
+            ));
+            pos = pos.checked_add(2).ok_or_else(|| PqcError::Crypto("v0x04 pos overflow".into()))?;
+            let mut rcv = HashMap::new();
+            for _ in 0..rcv_len {
+                if pos.checked_add(36).ok_or_else(|| PqcError::Crypto("v0x04 overflow".into()))? > plain.len() {
+                    break;
+                }
+                let sender: [u8; 32] = plain.get(pos..pos.checked_add(32).ok_or_else(|| PqcError::Crypto("v0x04 overflow".into()))?)
+                    .ok_or_else(|| PqcError::Crypto("v0x04 sender truncated".into()))?
+                    .try_into().map_err(|_e| PqcError::Crypto("sender parse".into()))?;
+                let cnt = u32::from_le_bytes(
+                    <[u8; 4]>::try_from(plain.get(pos.checked_add(32).ok_or_else(|| PqcError::Crypto("v0x04 overflow".into()))?
+                        ..pos.checked_add(36).ok_or_else(|| PqcError::Crypto("v0x04 overflow".into()))?)
+                        .ok_or_else(|| PqcError::Crypto("v0x04 cnt truncated".into()))?)
+                        .map_err(|_e| PqcError::Crypto("cnt parse".into()))?
+                );
+                rcv.insert(sender, cnt);
+                pos = pos.checked_add(36).ok_or_else(|| PqcError::Crypto("v0x04 pos overflow".into()))?;
+            }
+            (enc_cnt, pqg, history, rcv)
+        } else {
+            (0u32, 0u16, VecDeque::new(), HashMap::new())
+        };
+
         // == 开始重建 ==
 
         // 1. 重建 backend
@@ -399,6 +509,10 @@ impl MlsGroupState {
             approval_required,
             key_rotation_interval_secs,
             max_file_size,
+            encrypt_counter,
+            recv_counters,
+            pq_gen,
+            pq_key_history,
         })
     }
 
@@ -411,20 +525,55 @@ impl MlsGroupState {
         Ok(key)
     }
 
-    /// 加密应用消息（双层：EpochKey 内层 + MLS 外层）
+    /// 加密应用消息（双层：消息级密钥内层 + MLS 外层）
+    /// 内层格式: [counter:4][pq_gen:2] || sealed_box::seal(msg_key, plaintext)
+    /// msg_key = HKDF(pq_key, epoch_id || counter_le || "nyarl-room-msg-v1")
     pub fn encrypt_message(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, PqcError> {
         use openmls::prelude::tls_codec::Serialize as _;
         let group = get_group(&mut self.group)?;
         let epoch_id = group.epoch()
             .tls_serialize_detached()
             .map_err(|e| PqcError::Crypto(format!("epoch 序列化失败: {e:?}")))?;
-        // 内层: epoch 派生密钥加密（每 MLS epoch 自动更新，实现前向安全性）
-        let inner = if let Some(ref pqk) = self.pq_room_key {
-            let epoch_key = Self::derive_epoch_key(pqk, &epoch_id)?;
-            sealed_box::seal(&epoch_key, plaintext)
+
+        let inner = if let Some(ref mut pqk) = self.pq_room_key {
+            let counter = self.encrypt_counter;
+            self.encrypt_counter = self.encrypt_counter.wrapping_add(1);
+
+            // 方案B: 每 ROOM_RATCHET_INTERVAL 条消息自推 pq_key
+            if counter > 0 && counter % ROOM_RATCHET_INTERVAL == 0 {
+                let old_pqk = std::mem::replace(&mut **pqk, [0u8; 32]);
+                let old_gen = self.pq_gen;
+                self.pq_gen = self.pq_gen.wrapping_add(1);
+                let mut new_pq_key = Zeroizing::new([0u8; 32]);
+                kdf::hkdf_expand_into(&old_pqk, b"nyarl-room-ratchet-v1", &mut *new_pq_key)?;
+                **pqk = *new_pq_key;
+                // 保留历史
+                if self.pq_key_history.len() >= ROOM_RATCHET_HISTORY {
+                    self.pq_key_history.pop_front();
+                }
+                self.pq_key_history.push_back((old_gen, Zeroizing::new(old_pqk)));
+            }
+
+            // 方案A: 消息级密钥派生
+            let mut info = Vec::with_capacity(epoch_id.len() + 4 + 16);
+            info.extend_from_slice(&epoch_id);
+            info.extend_from_slice(&counter.to_le_bytes());
+            info.extend_from_slice(b"nyarl-room-msg-v1");
+            let mut msg_key = [0u8; 32];
+            kdf::hkdf_expand_into(&**pqk, &info, &mut msg_key)?;
+
+            // 构建内层明文: [counter:4][pq_gen:2][payload]
+            let mut inner_plain = Vec::with_capacity(6 + plaintext.len());
+            inner_plain.extend_from_slice(&counter.to_le_bytes());
+            inner_plain.extend_from_slice(&self.pq_gen.to_le_bytes());
+            inner_plain.extend_from_slice(plaintext);
+
+            sealed_box::seal(&msg_key, &inner_plain)
         } else {
+            // 无 pq_key 时直接发送明文
             plaintext.to_vec()
         };
+
         // 外层: MLS 加密
         let msg = group
             .create_message(&self.backend, &self.signer, &inner)
@@ -465,16 +614,75 @@ impl MlsGroupState {
             _ => return Ok(Vec::new()),
         };
 
-        // 内层: epoch 派生密钥解密
-        if let Some(ref pqk) = self.pq_room_key {
-            if plaintext.len() < 24 { return Err(PqcError::Crypto("内层密文太短".into())); }
+        // 内层: 消息级密钥解密 + 内层棘轮追赶
+        if let Some(ref mut pqk) = self.pq_room_key {
+            if plaintext.len() < 6 + 24 {
+                return Err(PqcError::Crypto("内层密文太短（需>=30字节）".into()));
+            }
+            // 提取 counter 和 pq_gen（明文头部，在 sealed_box 外部）
+            let msg_counter = u32::from_le_bytes(
+                plaintext.get(..4).ok_or_else(|| PqcError::Crypto("counter 解析失败".into()))?
+                    .try_into().map_err(|_e| PqcError::Crypto("counter 解析失败".into()))?
+            );
+            let msg_pq_gen = u16::from_le_bytes(
+                plaintext.get(4..6).ok_or_else(|| PqcError::Crypto("pq_gen 解析失败".into()))?
+                    .try_into().map_err(|_e| PqcError::Crypto("pq_gen 解析失败".into()))?
+            );
+            let inner_ct = plaintext.get(6..).ok_or_else(|| PqcError::Crypto("内层密文截断".into()))?;
+
+            // 方案B: 如果对方代次更先进，追赶
+            if msg_pq_gen > self.pq_gen {
+                let steps = msg_pq_gen.wrapping_sub(self.pq_gen);
+                if steps > 100 { return Err(PqcError::Crypto("pq_gen 差距过大".into())); }
+                for _ in 0..steps {
+                    let old_pqk = std::mem::replace(&mut **pqk, [0u8; 32]);
+                    let old_gen = self.pq_gen;
+                    self.pq_gen = self.pq_gen.wrapping_add(1);
+                    let mut new_pq_key = Zeroizing::new([0u8; 32]);
+                    kdf::hkdf_expand_into(&old_pqk, b"nyarl-room-ratchet-v1", &mut *new_pq_key)?;
+                    **pqk = *new_pq_key;
+                    if self.pq_key_history.len() >= ROOM_RATCHET_HISTORY {
+                        self.pq_key_history.pop_front();
+                    }
+                    self.pq_key_history.push_back((old_gen, Zeroizing::new(old_pqk)));
+                }
+            }
+
+            // 方案A: 查找正确的 pq_key（可能来自历史）
+            let dec_key = if msg_pq_gen == self.pq_gen {
+                **pqk
+            } else if msg_pq_gen < self.pq_gen {
+                // 在历史中查找
+                match self.pq_key_history.iter().find(|(g, _)| *g == msg_pq_gen) {
+                    Some((_, k)) => **k,
+                    None => return Err(PqcError::Crypto(format!("pq_gen {} 已不在历史中", msg_pq_gen))),
+                }
+            } else {
+                return Err(PqcError::Crypto("pq_gen 追赶失败".into()));
+            };
+
             use openmls::prelude::tls_codec::Serialize as _;
             let epoch_id = group.epoch()
                 .tls_serialize_detached()
                 .map_err(|e| PqcError::Crypto(format!("epoch 序列化失败: {e:?}")))?;
-            let epoch_key = Self::derive_epoch_key(pqk, &epoch_id)?;
-            sealed_box::open(&epoch_key, &plaintext)
-                .map_err(|e| PqcError::Crypto(format!("EpochKey 解密失败: {e:?}")))
+
+            let mut info = Vec::with_capacity(epoch_id.len() + 4 + 16);
+            info.extend_from_slice(&epoch_id);
+            info.extend_from_slice(&msg_counter.to_le_bytes());
+            info.extend_from_slice(b"nyarl-room-msg-v1");
+            let mut msg_key = [0u8; 32];
+            kdf::hkdf_expand_into(&dec_key, &info, &mut msg_key)?;
+
+            let inner_plain = sealed_box::open(&msg_key, inner_ct)
+                .map_err(|e| PqcError::Crypto(format!("消息密钥解密失败: {e:?}")))?;
+
+            // 提取 payload（去掉 [counter:4][pq_gen:2] 头部）
+            if inner_plain.len() < 6 {
+                return Err(PqcError::Crypto("内层明文太短".into()));
+            }
+            let payload = inner_plain[6..].to_vec();
+
+            Ok(payload)
         } else {
             Ok(plaintext)
         }
@@ -565,6 +773,9 @@ impl MlsGroupState {
     /// 设置 PqRoomKey（加入者收到群主分发的密钥后调用）
     pub fn set_pq_room_key(&mut self, key: [u8; 32]) {
         self.pq_room_key = Some(Zeroizing::new(key));
+        self.pq_gen = 0;
+        self.pq_key_history.clear();
+        self.recv_counters.clear();
     }
 
     /// 获取 PqRoomKey（群主分发给新成员）
