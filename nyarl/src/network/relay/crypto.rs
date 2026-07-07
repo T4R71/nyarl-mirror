@@ -13,7 +13,7 @@ use dryoc::dryocbox::NewByteArray;
 use dryoc::dryocsecretbox::{DryocSecretBox, Key, Nonce};
 use x25519_dalek;
 use sled::Db;
-use crate::crypto::kdf::derive_transport_key;
+use crate::crypto::kdf;
 use crate::service::storage_trait::FileMeta;
 use serde::{Serialize, Deserialize};
 
@@ -110,9 +110,6 @@ pub(super) fn machine_bind_key() -> [u8; 32] {
 }
 
 pub(super) fn derive_relay_key() -> [u8; 32] {
-    use hkdf::Hkdf;
-    use sha2::Sha256;
-
     let machine_key = machine_bind_key();
     let k = Key::from(machine_key);
 
@@ -176,9 +173,8 @@ pub(super) fn derive_relay_key() -> [u8; 32] {
     };
 
     let host = hostname::get().ok().and_then(|h| h.into_string().ok()).unwrap_or_else(|| "relay".into());
-    let hkdf = Hkdf::<Sha256>::new(None, &seed);
     let mut key = [0u8; 32];
-    if hkdf.expand(format!("nyarl-relay-v1:{host}").as_bytes(), &mut key).is_err() {
+    if kdf::hkdf_expand_into(&seed, format!("nyarl-relay-v1:{host}").as_bytes(), &mut key).is_err() {
         eprintln!("[Relay] CRITICAL: HKDF expand 失败");
     }
     key
@@ -219,11 +215,8 @@ fn store_seed_with_integrity(enc_key: &Key, seed: &[u8; 32]) {
 
 /// 从中继主密钥派生 ML-KEM 种子（64 字节，分为 d‖z 两个 32 字节部分）
 pub(super) fn derive_mlkem_seed(relay_key: &[u8; 32]) -> [u8; 64] {
-    use hkdf::Hkdf;
-    use sha2::Sha256;
-    let hkdf = Hkdf::<Sha256>::new(None, relay_key);
     let mut seed = [0u8; 64];
-    _ = hkdf.expand(b"nyarl-relay-mlkem-seed-v1", &mut seed);
+    _ = kdf::hkdf_expand_into(relay_key, b"nyarl-relay-mlkem-seed-v1", &mut seed);
     seed
 }
 
@@ -538,7 +531,7 @@ pub(crate) async fn relay_ecd_h<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut 
     stream.read_exact(&mut peer_eph_pk).await.map_err(|e| e.to_string())?;
     let shared = x25519_dalek::x25519(*eph_sk, peer_eph_pk);
     drop(eph_sk);
-    Ok(derive_transport_key(&shared))
+    Ok(kdf::derive_transport_key(&shared))
 }
 
 /// Encrypt and send data: [nonce:24][len:4][ct] (delegates to `transport::send`)
