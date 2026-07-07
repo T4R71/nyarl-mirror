@@ -179,6 +179,19 @@ pub fn complete_handshake(
     initiator_pk.verify(&sig_payload, &signature)
         .map_err(|_e| PqcError::Handshake("handshake signature verification failed".into()))?;
 
+    // 检查 PreKey 是否过期（1 小时有效期）
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs());
+    if let Some(now_secs) = now {
+        if now_secs > prekey.created_at.saturating_add(3600) {
+            return Err(PqcError::Handshake("prekey expired".into()));
+        }
+    } else {
+        eprintln!("[WARN] system clock unavailable, skipping prekey expiry check");
+    }
+
     let ss2 = crate::crypto::pq_kem::pq_decapsulate(&prekey.mlkem_secret, ct_kem)?;
 
     let ss1 = Zeroizing::new(x25519_dalek::x25519(*prekey.x25519_secret, eph_pk_bytes));
@@ -193,4 +206,63 @@ pub fn complete_handshake(
     let our_ratchet_pk = crate::crypto::x25519_pk_from_sk(&our_ratchet_sk);
 
     Ok(HandshakeResult { root_key, chain_key, our_ratchet_sk, our_ratchet_pk, peer_ratchet_pk, initial_message: Vec::new() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::identity::Identity;
+    use crate::crypto::prekey::PreKeyPool;
+
+    #[test]
+    fn test_handshake_full_roundtrip() {
+        // Alice
+        let alice_id = Identity::generate();
+        // Bob
+        let bob_id = Identity::generate();
+
+        // Bob 生成预密钥
+        let mut pool = PreKeyPool::new(2).unwrap();
+        let (bundle, prekey) = pool.take_bundle(&bob_id).unwrap();
+
+        // Alice 发起握手
+        let init_result = initiate_handshake(
+            &alice_id,
+            &bob_id.verifying_key,
+            &bundle,
+        ).unwrap();
+
+        // Bob 完成握手
+        let complete_result = complete_handshake(
+            &init_result.initial_message,
+            &bob_id,
+            &prekey,
+            &alice_id.verifying_key,
+        ).unwrap();
+
+        // 双方应协商出相同的 root_key
+        assert_eq!(*init_result.root_key, *complete_result.root_key);
+        assert_eq!(*init_result.chain_key, *complete_result.chain_key);
+    }
+
+    #[test]
+    fn test_handshake_wrong_signer() {
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let mallory = Identity::generate();
+        let mut pool = PreKeyPool::new(1).unwrap();
+        let (bundle, _prekey) = pool.take_bundle(&bob).unwrap();
+
+        let result = initiate_handshake(&alice, &mallory.verifying_key, &bundle);
+        assert!(result.is_err(), "用错误身份验证应失败");
+    }
+
+    #[test]
+    fn test_handshake_truncated_message() {
+        let bob = Identity::generate();
+        let mut pool = PreKeyPool::new(1).unwrap();
+        let (_bundle, prekey) = pool.take_bundle(&bob).unwrap();
+        let result = complete_handshake(&[0u8; 50], &bob, &prekey, &bob.verifying_key);
+        assert!(result.is_err(), "截断的握手消息应失败");
+    }
 }
