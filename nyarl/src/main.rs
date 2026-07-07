@@ -57,7 +57,7 @@ fn main() {
     if args.iter().any(|a| a == "--room-process") {
         let get_arg = |name: &str| -> Option<String> {
             args.iter().position(|a| a == name)
-                .and_then(|i| args.get(i.wrapping_add(1)).cloned())
+                .and_then(|i| args.get(i.checked_add(1).expect("i won't overflow")).cloned())
         };
         let room_port: u16 = get_arg("--room-process")
             .and_then(|v| v.parse().ok())
