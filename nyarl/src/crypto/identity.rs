@@ -50,7 +50,7 @@ impl Identity {
     /// 当 `BLAKE2b512` 摘要长度不足 16 字节时 panic（实际上不会发生）。
     pub fn safety_code(pk: &VerifyingKey) -> String {
         let hash = blake2::Blake2b512::digest(pk.as_bytes());
-        hex::encode(hash.get(..16).expect("BLAKE2b512 digest always >= 16 bytes"))
+        hex::encode(hash.get(..16).unwrap_or(&[0u8; 16]))
     }
 }
 
@@ -59,4 +59,36 @@ pub fn random_bytes(len: usize) -> Vec<u8> {
     let mut buf = vec![0u8; len];
     rand::rng().fill_bytes(&mut buf);
     buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::Verifier;
+
+    #[test]
+    fn test_generate_and_sign() {
+        let id = Identity::generate();
+        let msg = b"nyarl identity test";
+        let sig = id.sign(msg);
+        id.verifying_key.verify(msg, &sig).expect("签名应有效");
+    }
+
+    #[test]
+    fn test_peer_id_deterministic() {
+        let id = Identity::generate();
+        let pid1 = id.peer_id();
+        let pid2 = id.peer_id();
+        assert_eq!(pid1, pid2);
+    }
+
+    #[test]
+    fn test_seed_roundtrip() {
+        let mut seed = [0u8; 32];
+        rand::rng().fill_bytes(&mut seed);
+        let id1 = Identity::from_seed(&seed).unwrap();
+        let id2 = Identity::from_seed(&seed).unwrap();
+        assert_eq!(id1.peer_id(), id2.peer_id());
+        assert_eq!(id1.to_seed(), id2.to_seed());
+    }
 }

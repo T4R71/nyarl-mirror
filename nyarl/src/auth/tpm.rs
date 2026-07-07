@@ -123,7 +123,7 @@ mod inner {
 
         // 设置密钥长度
         let len: u32 = 2048;
-        let sz: u32 = mem::size_of::<u32>().try_into().unwrap();
+        let sz: u32 = u32::try_from(mem::size_of::<u32>()).unwrap_or(4);
         let status = unsafe {
             NCryptSetProperty(
                 key_handle,

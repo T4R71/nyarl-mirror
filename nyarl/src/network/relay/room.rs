@@ -385,7 +385,7 @@ pub(crate) async fn handle_key_broadcast(
 
     let old_key = room.pq_room_key.clone();
     let new_key = rotate_and_rewrap(room, &rid, db, rk, dk, ek).map_err(|e| e.to_string())?;
-    broadcast_new_key(room, &*old_key, &*new_key);
+    broadcast_new_key(room, &old_key, &new_key);
     save_relay_rooms(db, rk, &lock);
     drop(lock);
 
@@ -527,7 +527,7 @@ pub(crate) async fn serve_room_member(
                     return;
                 }
             };
-            broadcast_new_key(room, &*old_key, &*new_key);
+            broadcast_new_key(room, &old_key, &new_key);
             save_relay_rooms(db, rk, &lock);
         }
     }

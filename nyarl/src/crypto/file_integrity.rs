@@ -17,7 +17,7 @@ use crate::error::PqcError;
 pub fn compute_root_hash(plaintext: &[u8]) -> [u8; 32] {
     let digest = Blake2b512::digest(plaintext);
     let mut hash = [0u8; 32];
-    hash.copy_from_slice(digest.get(..32).expect("BLAKE2b512 always >= 32 bytes"));
+    hash.copy_from_slice(digest.get(..32).unwrap_or(&[0u8; 32]));
     hash
 }
 
@@ -177,7 +177,7 @@ fn leaf_hash(data: &[u8]) -> [u8; 32] {
     use blake2::Digest as _;
     let h = blake2::Blake2b512::digest(data);
     let mut out = [0u8; 32];
-    out.copy_from_slice(h.get(..32).expect("hash always 32 bytes"));
+    out.copy_from_slice(h.get(..32).unwrap_or(&[0u8; 32]));
     out
 }
 
@@ -205,12 +205,12 @@ pub fn build_merkle_tree(chunks: &[Vec<u8>]) -> (Vec<[u8; 32]>, [u8; 32]) {
             }
             let hash = hasher.finalize();
             let mut node = [0u8; 32];
-            node.copy_from_slice(hash.get(..32).expect("hash always 32 bytes"));
+            node.copy_from_slice(hash.get(..32).unwrap_or(&[0u8; 32]));
             next.push(node);
         }
         level = next;
     }
-    (leaves, *level.first().expect("level non-empty"))
+    (leaves, *level.first().unwrap_or(&[0u8; 32]))
 }
 
 /// 获取指定叶子索引的 Merkle 证明（兄弟路径）
@@ -227,26 +227,26 @@ pub fn merkle_proof(leaves: &[[u8; 32]], idx: usize) -> Vec<[u8; 32]> {
         let _is_odd = level.len() % 2 == 1;
         let sibling = if i & 1 == 0 {
             if i.checked_add(1).is_some_and(|j| j < level.len()) {
-                *level.get(i.checked_add(1).unwrap()).unwrap_or_else(|| level.get(i).unwrap())
+                *level.get(i.checked_add(1).unwrap_or(0)).unwrap_or_else(|| level.get(i).unwrap_or(&[0u8; 32]))
             } else {
-                *level.get(i).expect("i in range")
+                *level.get(i).unwrap_or(&[0u8; 32])
             }
         } else {
-            *level.get(i.checked_sub(1).unwrap()).expect("i > 0")
+            *level.get(i.checked_sub(1).unwrap_or(0)).unwrap_or(&[0u8; 32])
         };
         proof.push(sibling);
         let mut next = Vec::with_capacity(level.len().div_ceil(2));
         for pair in level.chunks(2) {
             let mut hasher = blake2::Blake2b512::new();
-            hasher.update(pair.first().expect("chunks always >= 1"));
+            hasher.update(pair.first().unwrap_or(&[0u8; 32]));
             if pair.len() > 1 {
-                hasher.update(pair.get(1).unwrap_or_else(|| pair.first().unwrap()));
+                hasher.update(pair.get(1).unwrap_or(pair.first().unwrap_or(&[0u8; 32])));
             } else {
-                hasher.update(pair.first().expect("chunks always >= 1"));
+                hasher.update(pair.first().unwrap_or(&[0u8; 32]));
             }
             let hash = hasher.finalize();
             let mut node = [0u8; 32];
-            node.copy_from_slice(hash.get(..32).expect("hash always 32 bytes"));
+            node.copy_from_slice(hash.get(..32).unwrap_or(&[0u8; 32]));
             next.push(node);
         }
         i /= 2;
@@ -279,7 +279,7 @@ pub fn verify_merkle_chunk(leaf: &[u8; 32], proof: &[[u8; 32]], idx: u32, root: 
         }
         let h = hasher.finalize();
         let mut node = [0u8; 32];
-        node.copy_from_slice(h.get(..32).expect("hash always 32 bytes"));
+        node.copy_from_slice(h.get(..32).unwrap_or(&[0u8; 32]));
         hash = node;
         i /= 2;
     }

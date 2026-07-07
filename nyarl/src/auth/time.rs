@@ -43,7 +43,7 @@ pub fn fetch_trusted_time() -> (Option<i64>, bool) {
 
     times.sort_unstable();
     let mid = times.len() / 2;
-    let trusted = *times.get(mid).expect("mid < len");
+    let trusted = *times.get(mid).unwrap_or(&0);
 
     // 与本地时间比对：偏差 ≤ 300 秒才可信
     let local = SystemTime::now().duration_since(UNIX_EPOCH)
@@ -115,21 +115,21 @@ fn days_from_epoch(year: i64, month: u32, day: u32) -> Option<i64> {
     // 1970 年到 year-1 年
     for y in 1970..year {
         total = total.checked_add(if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 { 366 } else { 365 })
-            .expect("days won't overflow i64");
+            .unwrap_or(i64::MAX);
     }
 
     let month_idx = usize::try_from(month).unwrap_or(1).saturating_sub(1);
     // year 年 1 月到 month-1 月
     for (m, &days) in days_in_month.iter().enumerate().take(month_idx) {
         total = total.checked_add(i64::from(days))
-            .expect("days won't overflow i64");
+            .unwrap_or(i64::MAX);
         if m == 1 && is_leap {
             total = total.checked_add(1)
-                .expect("days won't overflow i64");
+                .unwrap_or(i64::MAX);
         }
     }
 
     total = total.checked_add(i64::from(day).saturating_sub(1))
-        .expect("days won't overflow i64");
+        .unwrap_or(i64::MAX);
     Some(total)
 }

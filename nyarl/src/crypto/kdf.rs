@@ -72,7 +72,7 @@ pub fn derive_transport_key(shared_secret: &[u8; 32]) -> [u8; 32] {
     hasher.update(b"nyarl-transport-v1");
     let hash = hasher.finalize();
     let mut key = [0u8; 32];
-    key.copy_from_slice(hash.get(..32).expect("BLAKE2b512 always >= 32 bytes"));
+    key.copy_from_slice(hash.get(..32).unwrap_or(&[0u8; 32]));
     key
 }
 
@@ -86,7 +86,7 @@ pub fn derive_transport_key(shared_secret: &[u8; 32]) -> [u8; 32] {
 pub fn peer_id_from_pk(pk: &[u8; 32]) -> [u8; 32] {
     let hash = blake2::Blake2b512::digest(pk);
     let mut pid = [0u8; 32];
-    pid.copy_from_slice(hash.get(..32).expect("BLAKE2b512 always >= 32 bytes"));
+    pid.copy_from_slice(hash.get(..32).unwrap_or(&[0u8; 32]));
     pid
 }
 
@@ -111,4 +111,42 @@ pub fn derive_root_and_chain_keys(combined: &[u8]) -> Result<RootAndChainKeys, P
     hkdf.expand(b"nyarl-chat-chain-key-v1", &mut *chain_key)
         .map_err(|_e| PqcError::Crypto("HKDF chain key 派生失败".into()))?;
     Ok((root_key, chain_key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_hkdf_expand_deterministic() {
+        let master = [0xAEu8; 32];
+        let info = b"test-info-v1";
+        let k1 = hkdf_expand_32(&master, info).unwrap();
+        let k2 = hkdf_expand_32(&master, info).unwrap();
+        assert_eq!(k1, k2, "HKDF 同输入应产生相同输出");
+    }
+
+    #[test]
+    fn test_hkdf_domain_separation() {
+        let master = [0xBEu8; 32];
+        let k_a = hkdf_expand_32(&master, b"domain-a").unwrap();
+        let k_b = hkdf_expand_32(&master, b"domain-b").unwrap();
+        assert_ne!(k_a, k_b, "不同 info 应产生不同密钥");
+    }
+
+    #[test]
+    fn test_transport_key_consistency() {
+        let ss = [0xCEu8; 32];
+        let k1 = derive_transport_key(&ss);
+        let k2 = derive_transport_key(&ss);
+        assert_eq!(k1, k2);
+    }
+
+    #[test]
+    fn test_peer_id_deterministic() {
+        let pk = [0xDEu8; 32];
+        let pid1 = peer_id_from_pk(&pk);
+        let pid2 = peer_id_from_pk(&pk);
+        assert_eq!(pid1, pid2);
+    }
 }

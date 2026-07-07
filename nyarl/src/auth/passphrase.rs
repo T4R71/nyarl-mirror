@@ -43,7 +43,7 @@ pub fn lock_duration(fail_count: u32) -> u64 {
         12 => 7200,
         n => {
             let n64 = u64::from(n);
-            7200_u64.checked_add(n64.saturating_sub(12).saturating_mul(3600)).expect("lock duration")
+            7200_u64.saturating_add(n64.saturating_sub(12).saturating_mul(3600))
         }
     }
 }
@@ -265,11 +265,29 @@ fn decrypt_lockout_data(data: &[u8]) -> Option<Vec<u8>> {
 /// 基于 `machine_uid` + hostname + OS 派生，同一机器同一用户总是得到相同密钥。
 /// 与 relay.rs 的 `machine_bind_key` 共享相同逻辑模式。
 pub fn derive_device_key() -> [u8; 32] {
-    let host = hostname::get()
+    let host_raw = hostname::get();
+    let host_result = host_raw.as_ref()
         .ok()
-        .and_then(|h| h.into_string().ok())
-        .unwrap_or_default();
-    let machine_id = machine_uid::get().unwrap_or_default();
+        .and_then(|h| h.to_str().map(|s| s.to_owned()));
+    let mid_result = machine_uid::get();
+
+    let host: String;
+    let machine_id: String;
+    match (&host_result, &mid_result) {
+        (Some(h), Ok(m)) => {
+            host = h.clone();
+            machine_id = m.clone();
+        }
+        _ => {
+            eprintln!("[WARN] derive_device_key 降级——hostname 或 machine_uid 不可用，设备绑定减弱");
+            // 降级时混入错误详情以区分不同故障原因
+            let fallback_host = format!("unknown-host-{:?}", host_raw.as_ref().err());
+            let fallback_mid = format!("unknown-mid-{:?}", mid_result.as_ref().err());
+            host = host_result.unwrap_or(fallback_host);
+            machine_id = mid_result.unwrap_or(fallback_mid);
+        }
+    }
+
     let mut hasher = blake2::Blake2b512::new();
     hasher.update(b"nyarl-device-lock-v1");
     hasher.update(host.as_bytes());
@@ -277,7 +295,7 @@ pub fn derive_device_key() -> [u8; 32] {
     hasher.update(std::env::consts::OS.as_bytes());
     let hash = hasher.finalize();
     let mut key = [0u8; 32];
-    key.copy_from_slice(hash.get(..32).expect("hash always 32"));
+    key.copy_from_slice(hash.get(..32).unwrap_or(&[0u8; 32]));
     key
 }
 
@@ -333,7 +351,7 @@ pub fn set_pin(db: &sled::Db, pin: &str) -> Result<(), PqcError> {
     hasher.update(b"nyarl-pin-v1");
     let hash = hasher.finalize();
     let mut pin_hash = [0u8; 32];
-    pin_hash.copy_from_slice(hash.get(..32).expect("hash always 32"));
+    pin_hash.copy_from_slice(hash.get(..32).unwrap_or(&[0u8; 32]));
     db.insert(b"auth:pin_hash", &pin_hash)?;
     db.flush()?;
     Ok(())
@@ -355,7 +373,7 @@ pub fn verify_pin(db: &sled::Db, pin: &str) -> Result<bool, PqcError> {
     hasher.update(b"nyarl-pin-v1");
     let hash = hasher.finalize();
     let mut computed = [0u8; 32];
-    computed.copy_from_slice(hash.get(..32).expect("hash always 32"));
+    computed.copy_from_slice(hash.get(..32).unwrap_or(&[0u8; 32]));
     Ok(computed.ct_eq(&stored).unwrap_u8() == 1)
 }
 
