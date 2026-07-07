@@ -181,7 +181,9 @@ impl App {
                     cfg.save();
                 }
                 let (storage, runtime, cmd_tx, event_rx, peer_id_hex, safety_code, identity_pk_hex, identity_pk_bytes, messages) =
-                    setup_identity_and_network(s, port, data_dir, r)?;
+                    setup_identity_and_network(s, port, data_dir.clone(), r)?;
+                // 清理上次崩溃残留的 .pending 文件
+                let _ = crate::crypto::file_integrity::scan_orphans(&data_dir);
                 let mut payload = SetupPayload::success((storage, runtime.clone(), cmd_tx, event_rx, peer_id_hex, safety_code, identity_pk_hex, identity_pk_bytes, messages));
                 payload.storage = storage_holder.lock().take().or(payload.storage);
                 payload.runtime = runtime_holder.lock().take().or(payload.runtime);

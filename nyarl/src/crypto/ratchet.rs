@@ -106,7 +106,9 @@ impl RatchetState {
         // P2-2: 在 plaintext 头部嵌入 8 字节 message_id（小端序）
         let id = self.send_msg_id;
         self.send_msg_id = self.send_msg_id.wrapping_add(1);
-        let mut msg_plain = Vec::with_capacity(8_usize.checked_add(plaintext.len()).expect("plaintext fits"));
+        let cap = 8_usize.checked_add(plaintext.len())
+            .ok_or_else(|| PqcError::Crypto("plaintext too large".into()))?;
+        let mut msg_plain = Vec::with_capacity(cap);
         msg_plain.extend_from_slice(&id.to_le_bytes());
         msg_plain.extend_from_slice(plaintext);
 
