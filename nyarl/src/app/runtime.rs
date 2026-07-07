@@ -106,7 +106,7 @@ impl App {
         }).map_err(|e| format!("read raw: {e:?}"))?
             .ok_or("no raw entropy")?;
         if raw.len() != 32 { return Err("bad raw entropy".into()); }
-        let entropy: [u8; 32] = raw.as_ref().try_into().map_err(|_e| "entropy convert")?;
+        let entropy: [u8; 32] = raw.as_slice().try_into().map_err(|_e| "entropy convert")?;
 
         let derived = crate::auth::recovery::derive_seed_from_mnemonic_raw(&entropy, passphrase)
             .map_err(|e| format!("derive: {e:?}"))?;

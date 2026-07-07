@@ -72,6 +72,7 @@ pub(crate) fn load_rooms_from_disk_raw(storage: &AppStorage) -> Vec<([u8; 32], M
     let mut rooms = Vec::new();
     let items: Vec<(Vec<u8>, Vec<u8>)> = match AppStorage::ks_read(&storage.db, &storage.rooms_ks, |s, ks| {
         Ok(s.iter(ks)
+            .filter_map(|item| item.ok())
             .filter(|item| item.key().starts_with(b"room:state:"))
             .map(|item| (item.key().to_vec(), item.value().to_vec()))
             .collect())
@@ -106,6 +107,7 @@ pub(crate) fn load_peer_kps_from_disk(storage: &AppStorage) -> HashMap<String, V
     let mut kps = HashMap::new();
     let items: Vec<(Vec<u8>, Vec<u8>)> = match AppStorage::ks_read(&storage.db, &storage.peers_ks, |s, ks| {
         Ok(s.iter(ks)
+            .filter_map(|item| item.ok())
             .filter(|item| item.key().starts_with(b"peer_kp:"))
             .map(|item| (item.key().to_vec(), item.value().to_vec()))
             .collect())
