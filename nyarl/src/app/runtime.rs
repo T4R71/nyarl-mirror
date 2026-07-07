@@ -1,6 +1,8 @@
 use crate::app::types::*;
 use crate::app::helpers::*;
 use crate::network::node::NetCmd;
+use crate::store::storage::AppStorage;
+use fjall::Readable;
 use std::sync::Arc;
 use parking_lot::Mutex as ParkingMutex;
 
@@ -32,7 +34,9 @@ impl App {
                 let is_first = {
                     let s_guard = s_ref.lock();
                     let s = s_guard.as_ref().ok_or("Storage lost")?;
-                    s.db.get(b"auth:default").ok().flatten().is_none()
+                    AppStorage::ks_read(&s.db, &s.auth_ks, |snap, ks| {
+                        Ok(snap.get(ks, b"auth:default").is_none())
+                    }).map_err(|e| format!("read auth:default: {e:?}"))?
                 };
 
                 if is_first {
@@ -46,9 +50,10 @@ impl App {
                     {
                         let s_guard = s_ref.lock();
                         let s = s_guard.as_ref().ok_or("Storage lost")?;
-                        s.db.insert(b"identity:raw_entropy", seed_arr.as_slice())
-                            .map_err(|e| format!("save raw entropy: {e:?}"))?;
-                        s.db.flush().map_err(|e| format!("flush: {e:?}"))?;
+                        AppStorage::ks_write(&s.db, &s.auth_ks, |tx, ks| {
+                            tx.insert(ks, b"identity:raw_entropy", seed_arr.as_slice());
+                            Ok(())
+                        }).map_err(|e| format!("save raw entropy: {e:?}"))?;
                     }
 
                     // 存储助记词短语供 UI 展示
@@ -92,22 +97,26 @@ impl App {
     /// 用户输入 passphrase 后调用：PBKDF2(原始熵, passphrase) → TPM seal
     pub fn finalize_setup(&mut self, passphrase: &str) -> Result<(), String> {
         let storage = self.storage.as_ref().ok_or("Storage lost")?;
-        let raw = storage.db.get(b"identity:raw_entropy")
-            .map_err(|e| format!("read raw: {e}"))?
+        let raw = AppStorage::ks_read(&storage.db, &storage.auth_ks, |snap, ks| {
+            Ok(snap.get(ks, b"identity:raw_entropy")
+                .map(|v| v.to_vec()))
+        }).map_err(|e| format!("read raw: {e:?}"))?
             .ok_or("no raw entropy")?;
         if raw.len() != 32 { return Err("bad raw entropy".into()); }
-        let entropy: [u8; 32] = raw.as_ref().try_into().map_err(|_| "entropy convert")?;
+        let entropy: [u8; 32] = raw.as_ref().try_into().map_err(|_e| "entropy convert")?;
 
         let derived = crate::auth::recovery::derive_seed_from_mnemonic_raw(&entropy, passphrase)
             .map_err(|e| format!("derive: {e:?}"))?;
 
-        storage.save_identity_seed(&*derived)
+        storage.save_identity_seed(&derived)
             .map_err(|e| format!("save seed: {e:?}"))?;
 
         // 清理临时熵 + 标记已初始化
-        storage.db.remove(b"identity:raw_entropy").map_err(|e| format!("rm raw: {e}"))?;
-        storage.db.insert(b"auth:default", b"1").map_err(|e| format!("auth:default: {e}"))?;
-        storage.db.flush().map_err(|e| format!("flush: {e}"))?;
+        AppStorage::ks_write(&storage.db, &storage.auth_ks, |tx, ks| {
+            tx.remove(ks, b"identity:raw_entropy");
+            tx.insert(ks, b"auth:default", b"1");
+            Ok(())
+        }).map_err(|e| format!("write auth: {e:?}"))?;
 
         self.auth.recovery_passphrase_set = !passphrase.is_empty();
         Ok(())
@@ -139,7 +148,7 @@ impl App {
             if let Some(cached) = self.room.message_cache.remove(&rid) {
                 self.ui.messages = cached;
             } else if let Some(ref storage) = self.storage {
-                if let Ok(msgs) = crate::store::history::load_room_messages(&storage.db, &rid) {
+                if let Ok(msgs) = crate::store::history::load_room_messages(storage, &rid) {
                     self.ui.messages = msgs;
                 }
             }

@@ -1,6 +1,8 @@
 use crate::app::types::{App, MsgDir, FileReceive};
 use crate::app::helpers::now_time;
 use crate::network::node::{NetEvent, UserMsg};
+use crate::store::storage::AppStorage;
+use fjall::Readable;
 
 
 /// Handle network events from the P2P node
@@ -29,16 +31,24 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
             let real_pk = match ed25519_dalek::VerifyingKey::from_bytes(&peer_pk) { Ok(k) => k, Err(_) => return, };
             let safety_code = crate::crypto::identity::Identity::safety_code(&real_pk);
             // 检查密钥是否变化（MITM 检测）
-            let db_for_check = app.storage.as_ref().map(|s| s.db.clone());
-            if let Some(db) = db_for_check {
-                let stored_pk = db.get(format!("peer_pk:{peer_id_hex}").as_bytes()).ok().flatten();
+            if let Some(ref storage) = app.storage {
+                let peer_pk_key = format!("peer_pk:{peer_id_hex}");
+                let stored_pk = AppStorage::ks_read(&storage.db, &storage.auth_ks, |snap, ks| {
+                    Ok(snap.get(ks, peer_pk_key.as_bytes()).map(|v| v.to_vec()))
+                }).ok().flatten();
                 match stored_pk {
-                    Some(ref spk) if spk.as_ref() != &peer_pk[..] => {
+                    Some(ref spk) if spk.as_slice() != &peer_pk[..] => {
                         app.add_msg(MsgDir::System, "", &format!("⚠️ WARNING: {}'s identity key has CHANGED! Possible MITM attack!", &peer_id_hex[..12]));
-                        _ = db.insert(format!("peer_pk:{peer_id_hex}").as_bytes(), &peer_pk);
+                        _ = AppStorage::ks_write(&storage.db, &storage.auth_ks, |tx, ks| {
+                            tx.insert(ks, peer_pk_key.as_bytes(), &peer_pk);
+                            Ok(())
+                        });
                     }
                     None => {
-                        _ = db.insert(format!("peer_pk:{peer_id_hex}").as_bytes(), &peer_pk);
+                        _ = AppStorage::ks_write(&storage.db, &storage.auth_ks, |tx, ks| {
+                            tx.insert(ks, peer_pk_key.as_bytes(), &peer_pk);
+                            Ok(())
+                        });
                         app.add_msg(MsgDir::System, "", &crate::ui::l10n::tr_fmt1("new_peer", &&peer_id_hex[..12]));
                         app.add_msg(MsgDir::System, "", &format!("Safety code: {safety_code}"));
                     }
@@ -92,11 +102,13 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
         NetEvent::FileResumeRx { received_chunks, .. } => { app.add_msg(MsgDir::System, "", &format!("Resume request: skipping {} chunks", received_chunks.len())); }
         NetEvent::KeyPackageRx { from, data } => {
             app.room.peer_key_packages.insert(from.clone(), data.clone());
-            // 持久化到 sled（KeyPackage 是公开数据，无需加密）
+            // 持久化（KeyPackage 是公开数据，无需加密）
             if let Some(ref storage) = app.storage {
                 let db_key = format!("peer_kp:{from}");
-                _ = storage.db.insert(db_key.as_bytes(), &data[..]);
-                _ = storage.db.flush();
+                _ = AppStorage::ks_write(&storage.db, &storage.peers_ks, |tx, ks| {
+                    tx.insert(ks, db_key.as_bytes(), &data[..]);
+                    Ok(())
+                });
             }
             // 上限保护：超过 256 条时淘汰字母序最小的
             if app.room.peer_key_packages.len() > 256 {
@@ -106,11 +118,14 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
                     while app.room.peer_key_packages.len() > 256 {
                         if let Some(oldest) = keys.first() {
                             app.room.peer_key_packages.remove(oldest);
-                            _ = storage.db.remove(format!("peer_kp:{oldest}").as_bytes());
+                            let old_key = format!("peer_kp:{oldest}");
+                            _ = AppStorage::ks_write(&storage.db, &storage.peers_ks, |tx, ks| {
+                                tx.remove(ks, old_key.as_bytes());
+                                Ok(())
+                            });
                             keys.remove(0);
                         } else { break; }
                     }
-                    _ = storage.db.flush();
                 }
             }
             let short = if from.len() > 12 { &from[..12] } else { &from };
@@ -127,7 +142,7 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
         }
         NetEvent::Info(msg) => { app.add_msg(MsgDir::System, "", &msg); }
         NetEvent::Error(msg) => { app.add_msg(MsgDir::System, "", &crate::ui::l10n::tr_fmt1("error", &msg)); }
-        NetEvent::RoomCreated { room_id, room_name, pq_key } => { let rid_hex = hex::encode(room_id); app.add_msg(MsgDir::System, "", &crate::ui::l10n::tr_fmt2("room_created", &room_name, &rid_hex)); app.add_msg(MsgDir::System, "", &crate::ui::l10n::tr_fmt1("share_room_id", &rid_hex)); if let Some(state) = app.room.room_keys.get_mut(&room_id) { state.set_pq_room_key(pq_key); if let Some(ref storage) = app.storage { _ = crate::crypto::mls_group::save_room_state(&storage.db, &room_id, state); } } }
+        NetEvent::RoomCreated { room_id, room_name, pq_key } => { let rid_hex = hex::encode(room_id); app.add_msg(MsgDir::System, "", &crate::ui::l10n::tr_fmt2("room_created", &room_name, &rid_hex)); app.add_msg(MsgDir::System, "", &crate::ui::l10n::tr_fmt1("share_room_id", &rid_hex)); if let Some(state) = app.room.room_keys.get_mut(&room_id) { state.set_pq_room_key(pq_key); if let Some(ref storage) = app.storage { let rid = room_id; let _ = (|| -> Result<(), crate::error::PqcError> { let enc_key = crate::crypto::mls_group::derive_room_key(&rid)?; let data = state.serialize_encrypted(&enc_key)?; let db_key = format!("room:state:{}", hex::encode(rid)); AppStorage::ks_write(&storage.db, &storage.rooms_ks, |tx, ks| { tx.insert(ks, db_key.as_bytes(), &data); Ok(()) })?; Ok(()) })(); } } }
         NetEvent::RoomJoined { room_id } => { app.add_msg(MsgDir::System, "", &format!("Joined room {}", hex::encode(room_id))); }
         NetEvent::RoomMessage { room_id, from, text } => {
             let short = if from.len() > 12 { &from[..12] } else { &from };
@@ -173,14 +188,23 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
 
                     // Persist all room messages
                     if let Some(ref storage) = app.storage {
-                        let db = storage.db.clone();
                         let rid = room_id;
-                        let m = msg;
-                        _ = crate::store::history::append_message(&db, &m, &rid);
+                        let m = msg.clone();
+                        _ = crate::store::history::append_message(storage, &m, &rid);
                     }
                     if let Some(ref storage) = app.storage {
                         if let Some(state) = app.room.room_keys.get(&room_id) {
-                            _ = crate::crypto::mls_group::save_room_state(&storage.db, &room_id, state);
+                            let rid = room_id;
+                            let _ = (|| -> Result<(), crate::error::PqcError> {
+                                let enc_key = crate::crypto::mls_group::derive_room_key(&rid)?;
+                                let data = state.serialize_encrypted(&enc_key)?;
+                                let db_key = format!("room:state:{}", hex::encode(rid));
+                                AppStorage::ks_write(&storage.db, &storage.rooms_ks, |tx, ks| {
+                                    tx.insert(ks, db_key.as_bytes(), &data);
+                                    Ok(())
+                                })?;
+                                Ok(())
+                            })();
                         }
                     }
                 }
@@ -206,7 +230,17 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
             if let Some(state) = app.room.room_keys.get_mut(&room_id) {
                 state.set_pq_room_key(new_key);
                 if let Some(ref storage) = app.storage {
-                    _ = crate::crypto::mls_group::save_room_state(&storage.db, &room_id, state);
+                    let rid = room_id;
+                    let _ = (|| -> Result<(), crate::error::PqcError> {
+                        let enc_key = crate::crypto::mls_group::derive_room_key(&rid)?;
+                        let data = state.serialize_encrypted(&enc_key)?;
+                        let db_key = format!("room:state:{}", hex::encode(rid));
+                        AppStorage::ks_write(&storage.db, &storage.rooms_ks, |tx, ks| {
+                            tx.insert(ks, db_key.as_bytes(), &data);
+                            Ok(())
+                        })?;
+                        Ok(())
+                    })();
                 }
                 app.add_msg(MsgDir::System, "", "房间密钥已更新");
             }

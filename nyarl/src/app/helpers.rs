@@ -4,6 +4,7 @@ use crate::crypto::prekey::PreKeyPool;
 use crate::crypto::mls_group::MlsGroupState;
 use crate::network::node::{NetCmd, P2PNode};
 use crate::app::types::Message;
+use fjall::Readable;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -66,11 +67,20 @@ pub(crate) fn default_room_id() -> [u8; 32] {
     rid
 }
 
-/// 从 sled 加载所有已持久化的 MLS 房间状态
-pub(crate) fn load_rooms_from_disk_raw(db: &sled::Db) -> Vec<([u8; 32], MlsGroupState)> {
+/// 从磁盘加载所有已持久化的 MLS 房间状态
+pub(crate) fn load_rooms_from_disk_raw(storage: &AppStorage) -> Vec<([u8; 32], MlsGroupState)> {
     let mut rooms = Vec::new();
-    for (key, val) in db.scan_prefix(b"room:state:").flatten() {
-        let hex_id = match std::str::from_utf8(key.get(b"room:state:".len()..).expect("key has prefix")) {
+    let items: Vec<(Vec<u8>, Vec<u8>)> = match AppStorage::ks_read(&storage.db, &storage.rooms_ks, |s, ks| {
+        Ok(s.iter(ks)
+            .filter(|item| item.key.starts_with(b"room:state:"))
+            .map(|item| (item.key.to_vec(), item.value.to_vec()))
+            .collect())
+    }) {
+        Ok(v) => v,
+        Err(_) => return rooms,
+    };
+    for (key, val) in items {
+        let hex_id = match std::str::from_utf8(key.get(b"room:state:".len()..).unwrap_or(&[])) {
             Ok(s) => s,
             Err(_) => continue,
         };
@@ -91,11 +101,20 @@ pub(crate) fn load_rooms_from_disk_raw(db: &sled::Db) -> Vec<([u8; 32], MlsGroup
     rooms
 }
 
-/// 从 sled 加载所有已持久化的对端 KeyPackage（公开数据，无需解密）
-pub(crate) fn load_peer_kps_from_disk(db: &sled::Db) -> HashMap<String, Vec<u8>> {
+/// 从磁盘加载所有已持久化的对端 KeyPackage（公开数据，无需解密）
+pub(crate) fn load_peer_kps_from_disk(storage: &AppStorage) -> HashMap<String, Vec<u8>> {
     let mut kps = HashMap::new();
-    for (key, val) in db.scan_prefix(b"peer_kp:").flatten() {
-        if let Ok(peer_id) = std::str::from_utf8(key.get(b"peer_kp:".len()..).expect("key has prefix")) {
+    let items: Vec<(Vec<u8>, Vec<u8>)> = match AppStorage::ks_read(&storage.db, &storage.peers_ks, |s, ks| {
+        Ok(s.iter(ks)
+            .filter(|item| item.key.starts_with(b"peer_kp:"))
+            .map(|item| (item.key.to_vec(), item.value.to_vec()))
+            .collect())
+    }) {
+        Ok(v) => v,
+        Err(_) => return kps,
+    };
+    for (key, val) in items {
+        if let Ok(peer_id) = std::str::from_utf8(key.get(b"peer_kp:".len()..).unwrap_or(&[])) {
             kps.insert(peer_id.to_owned(), val.to_vec());
         }
     }

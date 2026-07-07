@@ -5,6 +5,7 @@ use crate::store::config::AppConfig;
 use crate::store::storage::AppStorage;
 use crate::crypto::mls_group::MlsGroupState;
 use crate::network::node::NetCmd;
+use fjall::Readable;
 use tokio::sync::mpsc;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,7 +15,9 @@ use parking_lot::Mutex as ParkingMutex;
 impl App {
     pub fn new_minimal(port: u16, storage: AppStorage, data_dir: PathBuf, cmd_tx: mpsc::UnboundedSender<NetCmd>, runtime: tokio::runtime::Handle) -> Self {
         let cfg = AppConfig::load();
-        let is_first = storage.db.get(b"auth:default").ok().flatten().is_none();
+        let is_first = AppStorage::ks_read(&storage.db, &storage.auth_ks, |snap, ks| {
+            Ok(snap.get(ks, b"auth:default").is_none())
+        }).unwrap_or(true);
         let onboarding = is_first;
         Self {
             data_dir,
@@ -92,12 +95,12 @@ impl App {
         if self.setup_pending { return; }
         self.auth.passphrase_error.clear();
 
-        let db = match self.storage.as_ref() {
-            Some(s) => s.db.clone(),
+        let is_first = match self.storage.as_ref() {
+            Some(s) => AppStorage::ks_read(&s.db, &s.auth_ks, |snap, ks| {
+                Ok(snap.get(ks, b"auth:default").is_none())
+            }).unwrap_or(true),
             None => { self.auth.passphrase_error = "Storage not initialized".into(); return; }
         };
-
-        let is_first = db.get(b"auth:default").ok().flatten().is_none();
         self.auth.is_first = is_first;
 
         if password.len() < 10 {
@@ -107,7 +110,7 @@ impl App {
 
         if !is_first {
             if let Some(ref storage) = self.storage {
-                match crate::auth::passphrase::check_lockout(&storage.db, "default") {
+                match crate::auth::passphrase::check_lockout(storage, "default") {
                     Ok(remaining) if remaining > 0 => {
                         let mins = remaining / 60;
                         let secs = remaining % 60;
@@ -143,13 +146,17 @@ impl App {
 
             let result: Result<(), String> = (|| {
                 if is_first {
-                    db.insert(b"auth:default", b"1")
-                        .map_err(|e| format!("Store: {e:?}"))?;
-                    db.flush().map_err(|e| format!("flush: {e:?}"))?;
+                    let s_guard = s_ref.lock();
+                    let s = s_guard.as_ref().ok_or("Storage lost".to_owned())?;
+                    AppStorage::ks_write(&s.db, &s.auth_ks, |tx, ks| {
+                        tx.insert(ks, b"auth:default", b"1");
+                        Ok(())
+                    }).map_err(|e| format!("Store: {e:?}"))?;
+                    drop(s_guard);
                 } else {
                     let s_guard = s_ref.lock();
                     let s = s_guard.as_ref().ok_or("Storage lost".to_owned())?;
-                    if let Err(e) = crate::auth::passphrase::clear_failed_attempts(&s.db, "default") {
+                    if let Err(e) = crate::auth::passphrase::clear_failed_attempts(s, "default") {
                         eprintln!("[auth] 清除失败记录失败: {e}");
                     }
                     drop(s_guard);
@@ -217,11 +224,10 @@ impl App {
             self.net.identity_loaded = true;
 
             // 从磁盘恢复 MLS 房间状态和对端 KeyPackage
-            let db_for_rooms = self.storage.as_ref().map(|s| s.db.clone());
-            if let Some(ref db) = db_for_rooms {
+            if let Some(ref storage) = self.storage {
                 crate::dlog!("[room-load] loading rooms from disk...");
-                let rooms = load_rooms_from_disk_raw(db);
-                let peer_kps = load_peer_kps_from_disk(db);
+                let rooms = load_rooms_from_disk_raw(storage);
+                let peer_kps = load_peer_kps_from_disk(storage);
                 let room_count = rooms.len();
                 crate::dlog!("[room-load] loaded {} rooms from disk (keys: {})", rooms.len(), self.room.room_keys.len());
                 let kp_count = peer_kps.len();
@@ -246,7 +252,17 @@ impl App {
                     crate::dlog!("[room-load] creating default room...");
                     match MlsGroupState::create(default_rid.to_vec(), l10n::tr("room_local"), 0, false) {
                         Ok(state) => {
-                            match crate::crypto::mls_group::save_room_state(db, &default_rid, &state) {
+                            let save_result = (|| -> Result<(), crate::error::PqcError> {
+                                let enc_key = crate::crypto::mls_group::derive_room_key(&default_rid)?;
+                                let data = state.serialize_encrypted(&enc_key)?;
+                                let db_key = format!("room:state:{}", hex::encode(default_rid));
+                                AppStorage::ks_write(&storage.db, &storage.rooms_ks, |tx, ks| {
+                                    tx.insert(ks, db_key.as_bytes(), &data);
+                                    Ok(())
+                                })?;
+                                Ok(())
+                            })();
+                            match save_result {
                                 Ok(()) => crate::dlog!("[room-load] default room saved successfully"),
                                 Err(e) => crate::dlog!("[room-load] FAILED to save default room: {:?}", e),
                             }
@@ -261,7 +277,7 @@ impl App {
 
                 // Load room messages into cache for all rooms
                 for &(rid, _) in &self.room.rooms {
-                    if let Ok(msgs) = crate::store::history::load_room_messages(db, &rid) {
+                    if let Ok(msgs) = crate::store::history::load_room_messages(storage, &rid) {
                         if !msgs.is_empty() {
                             crate::dlog!("[room-load] loaded {} messages for room {}", msgs.len(), hex::encode(rid));
                             self.room.message_cache.insert(rid, msgs);
@@ -279,7 +295,7 @@ impl App {
 
             // 加载自我便签（永久保存，无上限）
             if let Some(ref storage) = self.storage {
-                match crate::store::history::load_notes(&storage.db) {
+                match crate::store::history::load_notes(storage) {
                     Ok(notes) if !notes.is_empty() => {
                         for note in notes {
                             self.ui.messages.push(note);
