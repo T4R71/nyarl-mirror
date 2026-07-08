@@ -2,6 +2,8 @@ use crate::store::storage::AppStorage;
 use crate::crypto::identity::Identity;
 use crate::crypto::prekey::PreKeyPool;
 use crate::crypto::mls_group::MlsGroupState;
+use crate::crypto::kdf;
+use crate::auth::passphrase;
 use crate::network::node::{NetCmd, P2PNode};
 use crate::app::types::Message;
 use fjall::Readable;
@@ -152,6 +154,12 @@ pub(crate) fn setup_identity_and_network(
             id
         }
     };
+
+    // 设置 data_key 到 CACHED_KEY（历史消息持久化依赖此密钥）
+    let seed = identity.to_seed();
+    let data_key = kdf::hkdf_expand_32(seed.as_ref(), b"nyarl-data-key-v3")
+        .map_err(|e| format!("data key derive: {e:?}"))?;
+    passphrase::set_cached_key_for_test(data_key);
 
     let peer_id_hex = identity.peer_id_hex();
     let safety_code = Identity::safety_code(&identity.verifying_key);
