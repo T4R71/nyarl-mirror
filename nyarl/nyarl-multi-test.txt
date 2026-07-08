@@ -1,0 +1,35 @@
+=== Multi Room Two Clients Test ===
+Alice peer_id: e335d5e5acad69418f5fc857f4132c95b2f53389ade5aac133db76ac47fb9e7b
+Bob peer_id:   d1cfa11039493e76c38898c5ec91cd669dcd612f87378d19b7225ea07ae6d8db
+Token A: 42424242424242424242424242424242  Token B: 43434343434343434343434343434343
+Room process started on port 39997
+--- Alice: create room A ---
+Alice A: create resp first=00 len=35
+--- Alice: create room B ---
+Alice B: create resp first=00 len=35
+--- Alice: invite for room A ---
+Alice: invite A=bf6adab65f7d16eb54c2f715189307d9
+--- Alice: invite for room B ---
+Alice: invite B=bece9f9748211966afb3448ceecfe2bc
+--- Bob: join room A ---
+Bob: joined room A
+--- Bob: join room B ---
+Bob: joined room B
+--- Alice sends 2 messages in room A ---
+Alice: A #1 sent OK
+Alice: A #2 sent OK
+--- Bob sends 2 messages in room B ---
+Bob: B #1 sent OK
+Bob: B #2 sent OK
+--- Bob receives 2 messages in room A ---
+Bob A recv #1: Alice in A #1
+Bob A recv #2: Alice in A #2
+--- Alice receives 2 messages in room B ---
+Alice B recv #1: Bob in B #1
+Alice B recv #2: Bob in B #2
+--- Verify isolation ---
+Isolation OK: Alice A RX has no stray data
+Isolation OK: Bob B RX has no stray data
+=== Multi-room multi-client test PASSED ===
+Multi-room two-client: ALL PASSED
+=== MULTI ROOM TWO CLIENTS TEST COMPLETE ===

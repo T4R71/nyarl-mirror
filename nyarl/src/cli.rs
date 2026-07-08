@@ -2,7 +2,7 @@
 //!
 //! `nyarl cli` 启动交互式 REPL，直接调后端函数
 
-#![allow(clippy::indexing_slicing, clippy::map_clone)]
+#![allow(clippy::indexing_slicing, clippy::map_clone, clippy::unused_unit)]
 
 use crate::store::storage::AppStorage;
 use crate::crypto::identity::Identity;
@@ -971,5 +971,373 @@ mod tests {
 
         std::thread::sleep(std::time::Duration::from_millis(300));
         tlog!("=== TWO CLIENTS RELAY CHAT TEST COMPLETE ===");
+    }
+
+    /// 多房间双客户端交互测试
+    ///
+    /// 一个房间子进程 + 两种 create_token，创建 2 个独立房间：
+    /// 1. Alice 创建房间 A + B
+    /// 2. Alice 生成两个邀请码
+    /// 3. Bob 加入房间 A + B
+    /// 4. Alice 在房间 A 发 2 条 → Bob 在 A 收 2 条
+    /// 5. Bob 在房间 B 发 2 条 → Alice 在 B 收 2 条
+    /// 6. 验证消息隔离
+    #[test]
+    fn test_multi_room_two_clients() {
+        use std::io::Write;
+        let mut log = std::fs::File::create("nyarl-multi-test.txt").unwrap();
+        macro_rules! tlog { ($($arg:tt)*) => { { let _ = writeln!(log, $($arg)*); () } }; }
+
+        tlog!("=== Multi Room Two Clients Test ===");
+
+        // ── 身份 ──
+        let alice_id = Identity::generate();
+        let alice_pk = *alice_id.verifying_key.as_bytes();
+        let alice_peer_id = {
+            let hash = blake2::Blake2b512::digest(alice_pk);
+            let mut pid = [0u8; 32];
+            pid.copy_from_slice(&hash[..32]);
+            pid
+        };
+        let bob_id = Identity::generate();
+        let bob_pk = *bob_id.verifying_key.as_bytes();
+        let bob_peer_id = {
+            let hash = blake2::Blake2b512::digest(bob_pk);
+            let mut pid = [0u8; 32];
+            pid.copy_from_slice(&hash[..32]);
+            pid
+        };
+        tlog!("Alice peer_id: {}", hex::encode(alice_peer_id));
+        tlog!("Bob peer_id:   {}", hex::encode(bob_peer_id));
+
+        // ── 房间 ID ──
+        let room_a = [0xB1u8; 32];
+        let room_b = [0xB2u8; 32];
+        let room_a_hex = hex::encode(room_a);
+        let _room_b_hex = hex::encode(room_b);
+
+        // ── 0. 预填充创建码 ──
+        let room_db_dir = format!("relay-room-{}", &room_a_hex[..8]);
+        let _ = std::fs::create_dir_all(&room_db_dir);
+        let relay_db = crate::network::relay::crypto::RelayDb::open(&room_db_dir).unwrap();
+        let token_a = [0x42u8; 16];
+        let token_b = [0x43u8; 16];
+        relay_db.insert(
+            format!("relay:create_token:{}", hex::encode(token_a)).as_bytes(),
+            &[0u8],
+        ).unwrap();
+        relay_db.insert(
+            format!("relay:create_token:{}", hex::encode(token_b)).as_bytes(),
+            &[0u8],
+        ).unwrap();
+        tlog!("Token A: {}  Token B: {}", hex::encode(token_a), hex::encode(token_b));
+        drop(relay_db);
+
+        // ── 1. 启动房间子进程 ──
+        let room_port: u16 = 39997;
+        let _room_handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                // 传递 room_a_hex 作为初始房间 ID，room_b 会通过 CMD_ROOM_CREATE 动态创建
+                crate::network::relay::room::run_room_process(
+                    room_port,
+                    &room_a_hex,
+                    "",
+                )
+                .await;
+            });
+        });
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        tlog!("Room process started on port {}", room_port);
+
+        // ── 2. 执行测试 ──
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let test_result: Result<(), String> = rt.block_on(async {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            use tokio::net::TcpStream;
+            use crate::network::transport;
+            use crate::network::relay::protocol::*;
+            use ed25519_dalek::{Signer as _, SigningKey};
+
+            async fn ecdh(stream: &mut TcpStream) -> Result<[u8; 32], String> {
+                let eph_sk = crate::crypto::random_x25519_scalar();
+                let eph_pk = crate::crypto::x25519_pk_from_sk(&eph_sk);
+                let mut peer = [0u8; 32];
+                stream.read_exact(&mut peer).await.map_err(|e| e.to_string())?;
+                stream.write_all(&eph_pk).await.map_err(|e| e.to_string())?;
+                let shared = x25519_dalek::x25519(*eph_sk, peer);
+                drop(eph_sk);
+                Ok(crate::crypto::kdf::derive_transport_key(&shared))
+            }
+
+            // ── Alice 创建房间 A（RX 连接） ──
+            tlog!("--- Alice: create room A ---");
+            let mut alice_a_rx = TcpStream::connect(("127.0.0.1", room_port)).await
+                .map_err(|e| format!("Alice A rx connect: {e}"))?;
+            let alice_a_rx_tk = ecdh(&mut alice_a_rx).await?;
+            {
+                let mut frame = vec![CMD_ROOM_CREATE];
+                frame.extend_from_slice(&alice_peer_id);
+                frame.extend_from_slice(&room_a);
+                frame.extend_from_slice(&alice_pk);
+                frame.extend_from_slice(&token_a);
+                transport::send(&mut alice_a_rx, &alice_a_rx_tk, &frame).await
+                    .map_err(|e| format!("Alice A send create: {e}"))?;
+            }
+            let create_a_resp = transport::recv(&mut alice_a_rx, &alice_a_rx_tk).await
+                .map_err(|e| format!("Alice A recv create resp: {e}"))?;
+            tlog!("Alice A: create resp first={:02x} len={}",
+                create_a_resp.first().copied().unwrap_or(0xff), create_a_resp.len());
+            assert_eq!(create_a_resp.first(), Some(&STATUS_OK), "Room A create must succeed");
+
+            // ── Alice 创建房间 B（RX 连接） ──
+            tlog!("--- Alice: create room B ---");
+            let mut alice_b_rx = TcpStream::connect(("127.0.0.1", room_port)).await
+                .map_err(|e| format!("Alice B rx connect: {e}"))?;
+            let alice_b_rx_tk = ecdh(&mut alice_b_rx).await?;
+            {
+                let mut frame = vec![CMD_ROOM_CREATE];
+                frame.extend_from_slice(&alice_peer_id);
+                frame.extend_from_slice(&room_b);
+                frame.extend_from_slice(&alice_pk);
+                frame.extend_from_slice(&token_b);
+                transport::send(&mut alice_b_rx, &alice_b_rx_tk, &frame).await
+                    .map_err(|e| format!("Alice B send create: {e}"))?;
+            }
+            let create_b_resp = transport::recv(&mut alice_b_rx, &alice_b_rx_tk).await
+                .map_err(|e| format!("Alice B recv create resp: {e}"))?;
+            tlog!("Alice B: create resp first={:02x} len={}",
+                create_b_resp.first().copied().unwrap_or(0xff), create_b_resp.len());
+            assert_eq!(create_b_resp.first(), Some(&STATUS_OK), "Room B create must succeed");
+
+            // ── Alice 生成房间 A 邀请码 ──
+            tlog!("--- Alice: invite for room A ---");
+            let mut alice_a_tx = TcpStream::connect(("127.0.0.1", room_port)).await
+                .map_err(|e| format!("Alice A tx connect: {e}"))?;
+            let alice_a_tx_tk = ecdh(&mut alice_a_tx).await?;
+            {
+                transport::send(&mut alice_a_tx, &alice_a_tx_tk, &[CMD_INVITE_GEN]).await
+                    .map_err(|e| format!("Alice A send CMD_INVITE_GEN: {e}"))?;
+                let mut payload = Vec::with_capacity(64);
+                payload.extend_from_slice(&alice_peer_id);
+                payload.extend_from_slice(&room_a);
+                transport::send(&mut alice_a_tx, &alice_a_tx_tk, &payload).await
+                    .map_err(|e| format!("Alice A send invite payload: {e}"))?;
+            }
+            let inv_a_resp = transport::recv(&mut alice_a_tx, &alice_a_tx_tk).await
+                .map_err(|e| format!("Alice A recv invite resp: {e}"))?;
+            assert_eq!(inv_a_resp.first(), Some(&STATUS_OK), "Room A invite must succeed");
+            let invite_a: [u8; 16] = inv_a_resp[1..17].try_into().unwrap();
+            tlog!("Alice: invite A={}", hex::encode(invite_a));
+
+            // ── Alice 生成房间 B 邀请码 ──
+            tlog!("--- Alice: invite for room B ---");
+            let mut alice_b_tx = TcpStream::connect(("127.0.0.1", room_port)).await
+                .map_err(|e| format!("Alice B tx connect: {e}"))?;
+            let alice_b_tx_tk = ecdh(&mut alice_b_tx).await?;
+            {
+                transport::send(&mut alice_b_tx, &alice_b_tx_tk, &[CMD_INVITE_GEN]).await
+                    .map_err(|e| format!("Alice B send CMD_INVITE_GEN: {e}"))?;
+                let mut payload = Vec::with_capacity(64);
+                payload.extend_from_slice(&alice_peer_id);
+                payload.extend_from_slice(&room_b);
+                transport::send(&mut alice_b_tx, &alice_b_tx_tk, &payload).await
+                    .map_err(|e| format!("Alice B send invite payload: {e}"))?;
+            }
+            let inv_b_resp = transport::recv(&mut alice_b_tx, &alice_b_tx_tk).await
+                .map_err(|e| format!("Alice B recv invite resp: {e}"))?;
+            assert_eq!(inv_b_resp.first(), Some(&STATUS_OK), "Room B invite must succeed");
+            let invite_b: [u8; 16] = inv_b_resp[1..17].try_into().unwrap();
+            tlog!("Alice: invite B={}", hex::encode(invite_b));
+
+            // ── Bob 加入房间 A（RX 连接） ──
+            tlog!("--- Bob: join room A ---");
+            let mut bob_a_rx = TcpStream::connect(("127.0.0.1", room_port)).await
+                .map_err(|e| format!("Bob A rx connect: {e}"))?;
+            let bob_a_rx_tk = ecdh(&mut bob_a_rx).await?;
+            {
+                let mut frame = vec![CMD_ROOM_JOIN];
+                frame.extend_from_slice(&bob_peer_id);
+                frame.extend_from_slice(&room_a);
+                frame.extend_from_slice(&bob_pk);
+                frame.extend_from_slice(&invite_a);
+                transport::send(&mut bob_a_rx, &bob_a_rx_tk, &frame).await
+                    .map_err(|e| format!("Bob A send join: {e}"))?;
+            }
+            let join_a_resp = transport::recv(&mut bob_a_rx, &bob_a_rx_tk).await
+                .map_err(|e| format!("Bob A recv join resp: {e}"))?;
+            assert_eq!(join_a_resp.first(), Some(&STATUS_OK), "Bob join A must succeed");
+            // 读取历史（空房间无历史）
+            if join_a_resp.len() >= 3 {
+                let hc = u16::from_le_bytes(join_a_resp[1..3].try_into().unwrap_or([0, 0]));
+                for _ in 0..hc {
+                    let _ = transport::recv(&mut bob_a_rx, &bob_a_rx_tk).await;
+                }
+            }
+            tlog!("Bob: joined room A");
+
+            // ── Bob 加入房间 B（RX 连接） ──
+            tlog!("--- Bob: join room B ---");
+            let mut bob_b_rx = TcpStream::connect(("127.0.0.1", room_port)).await
+                .map_err(|e| format!("Bob B rx connect: {e}"))?;
+            let bob_b_rx_tk = ecdh(&mut bob_b_rx).await?;
+            {
+                let mut frame = vec![CMD_ROOM_JOIN];
+                frame.extend_from_slice(&bob_peer_id);
+                frame.extend_from_slice(&room_b);
+                frame.extend_from_slice(&bob_pk);
+                frame.extend_from_slice(&invite_b);
+                transport::send(&mut bob_b_rx, &bob_b_rx_tk, &frame).await
+                    .map_err(|e| format!("Bob B send join: {e}"))?;
+            }
+            let join_b_resp = transport::recv(&mut bob_b_rx, &bob_b_rx_tk).await
+                .map_err(|e| format!("Bob B recv join resp: {e}"))?;
+            assert_eq!(join_b_resp.first(), Some(&STATUS_OK), "Bob join B must succeed");
+            if join_b_resp.len() >= 3 {
+                let hc = u16::from_le_bytes(join_b_resp[1..3].try_into().unwrap_or([0, 0]));
+                for _ in 0..hc {
+                    let _ = transport::recv(&mut bob_b_rx, &bob_b_rx_tk).await;
+                }
+            }
+            tlog!("Bob: joined room B");
+
+            // ── Bob 命令连接 ──
+            let mut bob_a_tx = TcpStream::connect(("127.0.0.1", room_port)).await
+                .map_err(|e| format!("Bob A tx connect: {e}"))?;
+            let _bob_a_tx_tk = ecdh(&mut bob_a_tx).await?;
+            let mut bob_b_tx = TcpStream::connect(("127.0.0.1", room_port)).await
+                .map_err(|e| format!("Bob B tx connect: {e}"))?;
+            let _bob_b_tx_tk = ecdh(&mut bob_b_tx).await?;
+
+            let alice_sk = SigningKey::from_bytes(&alice_id.to_seed());
+            let bob_sk = SigningKey::from_bytes(&bob_id.to_seed());
+
+            // ── Alice 在房间 A 发 2 条 ──
+            tlog!("--- Alice sends 2 messages in room A ---");
+            for i in 1..=2 {
+                let text = format!("Alice in A #{}", i);
+                let mut sig_data = Vec::new();
+                sig_data.extend_from_slice(&alice_peer_id);
+                sig_data.extend_from_slice(&room_a);
+                sig_data.extend_from_slice(text.as_bytes());
+                let sig = alice_sk.sign(&sig_data);
+
+                let mut conn = TcpStream::connect(("127.0.0.1", room_port)).await
+                    .map_err(|e| format!("Alice msg A{i} connect: {e}"))?;
+                let tk = ecdh(&mut conn).await?;
+                transport::send(&mut conn, &tk, &[CMD_ROOM_MSG]).await
+                    .map_err(|e| format!("Alice send CMD_ROOM_MSG A{i}: {e}"))?;
+                let mut payload = Vec::new();
+                payload.extend_from_slice(&alice_peer_id);
+                payload.extend_from_slice(&room_a);
+                payload.extend_from_slice(&sig.to_bytes());
+                let dl = u32::try_from(text.len()).unwrap();
+                payload.extend_from_slice(&dl.to_le_bytes());
+                payload.extend_from_slice(text.as_bytes());
+                transport::send(&mut conn, &tk, &payload).await
+                    .map_err(|e| format!("Alice send msg A{i} payload: {e}"))?;
+                let ack = transport::recv(&mut conn, &tk).await
+                    .map_err(|e| format!("Alice recv ack A{i}: {e}"))?;
+                assert_eq!(ack.first(), Some(&STATUS_OK), "Alice msg A{i} ack");
+                tlog!("Alice: A #{} sent OK", i);
+            }
+
+            // ── Bob 在房间 B 发 2 条 ──
+            tlog!("--- Bob sends 2 messages in room B ---");
+            for i in 1..=2 {
+                let text = format!("Bob in B #{}", i);
+                let mut sig_data = Vec::new();
+                sig_data.extend_from_slice(&bob_peer_id);
+                sig_data.extend_from_slice(&room_b);
+                sig_data.extend_from_slice(text.as_bytes());
+                let sig = bob_sk.sign(&sig_data);
+
+                let mut conn = TcpStream::connect(("127.0.0.1", room_port)).await
+                    .map_err(|e| format!("Bob msg B{i} connect: {e}"))?;
+                let tk = ecdh(&mut conn).await?;
+                transport::send(&mut conn, &tk, &[CMD_ROOM_MSG]).await
+                    .map_err(|e| format!("Bob send CMD_ROOM_MSG B{i}: {e}"))?;
+                let mut payload = Vec::new();
+                payload.extend_from_slice(&bob_peer_id);
+                payload.extend_from_slice(&room_b);
+                payload.extend_from_slice(&sig.to_bytes());
+                let dl = u32::try_from(text.len()).unwrap();
+                payload.extend_from_slice(&dl.to_le_bytes());
+                payload.extend_from_slice(text.as_bytes());
+                transport::send(&mut conn, &tk, &payload).await
+                    .map_err(|e| format!("Bob send msg B{i} payload: {e}"))?;
+                let ack = transport::recv(&mut conn, &tk).await
+                    .map_err(|e| format!("Bob recv ack B{i}: {e}"))?;
+                assert_eq!(ack.first(), Some(&STATUS_OK), "Bob msg B{i} ack");
+                tlog!("Bob: B #{} sent OK", i);
+            }
+
+            // ── Bob 在房间 A 收 2 条 ──
+            tlog!("--- Bob receives 2 messages in room A ---");
+            for i in 1..=2 {
+                let mut len_buf = [0u8; 4];
+                bob_a_rx.read_exact(&mut len_buf).await
+                    .map_err(|e| format!("Bob A read len {i}: {e}"))?;
+                let data_len = usize::try_from(u32::from_le_bytes(len_buf)).unwrap_or(0);
+                let mut data = vec![0u8; data_len];
+                bob_a_rx.read_exact(&mut data).await
+                    .map_err(|e| format!("Bob A read data {i}: {e}"))?;
+                let text = String::from_utf8_lossy(&data);
+                tlog!("Bob A recv #{}: {}", i, text);
+                assert_eq!(text, format!("Alice in A #{}", i), "Bob A msg {i} mismatch");
+            }
+
+            // ── Alice 在房间 B 收 2 条 ──
+            tlog!("--- Alice receives 2 messages in room B ---");
+            for i in 1..=2 {
+                let mut len_buf = [0u8; 4];
+                alice_b_rx.read_exact(&mut len_buf).await
+                    .map_err(|e| format!("Alice B read len {i}: {e}"))?;
+                let data_len = usize::try_from(u32::from_le_bytes(len_buf)).unwrap_or(0);
+                let mut data = vec![0u8; data_len];
+                alice_b_rx.read_exact(&mut data).await
+                    .map_err(|e| format!("Alice B read data {i}: {e}"))?;
+                let text = String::from_utf8_lossy(&data);
+                tlog!("Alice B recv #{}: {}", i, text);
+                assert_eq!(text, format!("Bob in B #{}", i), "Alice B msg {i} mismatch");
+            }
+
+            // ── 验证消息隔离 ──
+            // Alice 的房间 A RX 连接应无数据可读（超时短）
+            // Bob 的房间 B RX 连接应无数据可读
+            // 用 tokio::time::timeout 检查
+            tlog!("--- Verify isolation ---");
+            let mut dummy = [0u8; 4];
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                alice_a_rx.read_exact(&mut dummy),
+            ).await {
+                Err(_elapsed) => tlog!("Isolation OK: Alice A RX has no stray data"),
+                Ok(Ok(_)) => return Err("FAIL: Alice A RX got unexpected data (cross-room leak)".into()),
+                Ok(Err(e)) => return Err(format!("FAIL: Alice A RX error: {e}")),
+            }
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                bob_b_rx.read_exact(&mut dummy),
+            ).await {
+                Err(_elapsed) => tlog!("Isolation OK: Bob B RX has no stray data"),
+                Ok(Ok(_)) => return Err("FAIL: Bob B RX got unexpected data (cross-room leak)".into()),
+                Ok(Err(e)) => return Err(format!("FAIL: Bob B RX error: {e}")),
+            }
+
+            tlog!("=== Multi-room multi-client test PASSED ===");
+            Ok(())
+        });
+
+        match test_result {
+            Ok(()) => tlog!("Multi-room two-client: ALL PASSED"),
+            Err(e) => {
+                tlog!("Multi-room two-client ERROR: {e}");
+                panic!("Multi-room two-client failed: {e}");
+            }
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        tlog!("=== MULTI ROOM TWO CLIENTS TEST COMPLETE ===");
     }
 }
