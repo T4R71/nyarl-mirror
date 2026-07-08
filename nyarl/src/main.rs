@@ -91,6 +91,15 @@ fn main() {
     let config = AppConfig::load();
     let port = config.port;
 
+    // CLI 调试模式
+    if args.iter().any(|a| a == "cli") {
+        if let Err(e) = nyarl::cli::run(port) {
+            eprintln!("CLI error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     // 中继服务器模式（通过配置文件模式触发）
     if config.mode == "relay-server" {
         log!("启动中继服务端，端口 {}", port);
