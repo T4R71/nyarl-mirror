@@ -205,6 +205,8 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
                                 }
                             }
                         }
+                    } else {
+                        app.add_msg(MsgDir::System, "", "[HIST-WARN] storage None on recv");
                     }
                     if let Some(ref storage) = app.storage {
                         if let Some(state) = app.room.room_keys.get(&room_id) {

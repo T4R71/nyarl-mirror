@@ -106,6 +106,8 @@ pub fn send_room_msg(app: &mut App, content: &str) {
                                     }
                                 }
                             }
+                        } else {
+                            app.add_msg(MsgDir::System, "", "[HIST-WARN] storage is None, message not persisted");
                         }
 
                         if is_local {
