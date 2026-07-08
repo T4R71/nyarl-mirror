@@ -41,7 +41,7 @@ tor-rtcompat = "0.44"
 tor-guardmgr = "0.44"
 
 # 存储
-sled = "0.34"
+fjall = "3.1.6"
 
 # TUI
 ratatui = "0.29"
@@ -77,6 +77,10 @@ opt-level = "z"     # 最大化体积优化，省带宽
 lto = true          # 链接时优化
 codegen-units = 1   # 单代码生成单元
 strip = true        # 去除符号
+
+[[test]]
+name = "integration_full"
+path = "tests/integration_full.rs"
 
 [dev-dependencies]
 tempfile = "3.27.0"
