@@ -439,4 +439,153 @@ mod tests {
         writeln!(log, "CLEANUP: done").unwrap();
         writeln!(log, "=== ALL TESTS PASSED ===").unwrap();
     }
+
+    /// 多客户端本地测试：Alice + Bob 各自创建房间、发消息、读历史、跨会话验证
+    #[test]
+    fn test_multi_client_local() {
+        let mut log = std::fs::File::create("nyarl-multi-test.txt").unwrap();
+
+        // 场景：Alice 和 Bob 各有一个本地群组，各自发消息，各自读历史
+        writeln!(log, "=== Multi-client Local Test ===").unwrap();
+
+        // Alice
+        let a_dir = std::env::temp_dir().join(format!("nyarl_a_{}", rand::random::<u64>()));
+        let a_path = a_dir.to_string_lossy().to_string();
+        let a_storage = AppStorage::open(&a_path).unwrap();
+        let a_id = Identity::generate();
+        a_storage.save_identity_seed(&a_id.to_seed()).unwrap();
+        let a_key = crate::crypto::kdf::hkdf_expand_32(a_id.to_seed().as_ref(), b"nyarl-data-key-v3").unwrap();
+        passphrase::set_cached_key_for_test(a_key);
+
+        let a_rid = crate::app::helpers::default_room_id();
+        let mut a_mls = MlsGroupState::create(a_rid.to_vec(), "Alice本地", 0, false).unwrap();
+        let a_rk = crate::crypto::mls_group::derive_room_key(&a_rid).unwrap();
+        let a_data = a_mls.serialize_encrypted(&a_rk).unwrap();
+        AppStorage::ks_write(&a_storage.db, &a_storage.rooms_ks, |tx, ks| {
+            tx.insert(ks, format!("room:state:{}", hex::encode(a_rid)).as_bytes(), &a_data);
+            Ok(())
+        }).unwrap();
+        writeln!(log, "Alice: init OK, peer_id={}", &hex::encode(a_id.verifying_key.as_bytes())[..16]).unwrap();
+
+        // Alice 发消息
+        for i in 1..=5 {
+            let text = format!("Alice msg {}", i);
+            let _ct = a_mls.encrypt_message(text.as_bytes()).unwrap();
+            let mut msg = Message::from_parts(MsgDir::Sent, "Alice", &text, "now".to_string());
+            msg.room_id = Some(hex::encode(a_rid));
+            history::append_message(&a_storage, &msg, &a_rid).unwrap();
+            writeln!(log, "Alice: sent msg{} (ct={}b)", i, _ct.len()).unwrap();
+        }
+
+        // Alice 读历史
+        let a_msgs = history::load_room_messages(&a_storage, &a_rid).unwrap();
+        writeln!(log, "Alice: loaded {} messages", a_msgs.len()).unwrap();
+        assert_eq!(a_msgs.len(), 5);
+        for (i, m) in a_msgs.iter().enumerate() {
+            assert_eq!(m.text, format!("Alice msg {}", i + 1));
+        }
+        writeln!(log, "Alice: all 5 messages verified").unwrap();
+
+        // Bob（独立身份和数据目录）
+        let b_dir = std::env::temp_dir().join(format!("nyarl_b_{}", rand::random::<u64>()));
+        let b_path = b_dir.to_string_lossy().to_string();
+        let b_storage = AppStorage::open(&b_path).unwrap();
+        let b_id = Identity::generate();
+        b_storage.save_identity_seed(&b_id.to_seed()).unwrap();
+        let b_key = crate::crypto::kdf::hkdf_expand_32(b_id.to_seed().as_ref(), b"nyarl-data-key-v3").unwrap();
+        passphrase::set_cached_key_for_test(b_key);
+
+        let b_rid = crate::app::helpers::default_room_id();
+        let mut b_mls = MlsGroupState::create(b_rid.to_vec(), "Bob本地", 0, false).unwrap();
+        let b_rk = crate::crypto::mls_group::derive_room_key(&b_rid).unwrap();
+        let b_data = b_mls.serialize_encrypted(&b_rk).unwrap();
+        AppStorage::ks_write(&b_storage.db, &b_storage.rooms_ks, |tx, ks| {
+            tx.insert(ks, format!("room:state:{}", hex::encode(b_rid)).as_bytes(), &b_data);
+            Ok(())
+        }).unwrap();
+        writeln!(log, "Bob: init OK, peer_id={}", &hex::encode(b_id.verifying_key.as_bytes())[..16]).unwrap();
+
+        // Bob 发消息
+        for i in 1..=3 {
+            let text = format!("Bob msg {}", i);
+            let _ct = b_mls.encrypt_message(text.as_bytes()).unwrap();
+            let mut msg = Message::from_parts(MsgDir::Sent, "Bob", &text, "now".to_string());
+            msg.room_id = Some(hex::encode(b_rid));
+            history::append_message(&b_storage, &msg, &b_rid).unwrap();
+            writeln!(log, "Bob: sent msg{} (ct={}b)", i, _ct.len()).unwrap();
+        }
+
+        // Bob 读历史
+        let b_msgs = history::load_room_messages(&b_storage, &b_rid).unwrap();
+        writeln!(log, "Bob: loaded {} messages", b_msgs.len()).unwrap();
+        assert_eq!(b_msgs.len(), 3);
+        for (i, m) in b_msgs.iter().enumerate() {
+            assert_eq!(m.text, format!("Bob msg {}", i + 1));
+        }
+        writeln!(log, "Bob: all 3 messages verified").unwrap();
+
+        // Alice 再次读（确认未被 Bob 污染）
+        let a_msgs2 = history::load_room_messages(&a_storage, &a_rid).unwrap();
+        assert_eq!(a_msgs2.len(), 5, "Alice should still have 5 messages");
+        writeln!(log, "Alice re-read: still 5 messages (isolation OK)").unwrap();
+
+        // 跨会话：关闭再打开
+        drop(a_mls);
+        drop(a_storage);
+        let a_storage2 = AppStorage::open(&a_path).unwrap();
+        let a_msgs3 = history::load_room_messages(&a_storage2, &a_rid).unwrap();
+        assert_eq!(a_msgs3.len(), 5, "Alice: cross-session should still have 5");
+        writeln!(log, "Alice: cross-session verified (5 messages)").unwrap();
+
+        // 清理
+        drop(a_storage2);
+        drop(b_storage);
+        let _ = std::fs::remove_dir_all(&a_dir);
+        let _ = std::fs::remove_dir_all(&b_dir);
+
+        writeln!(log, "=== ALL MULTI-CLIENT TESTS PASSED ===").unwrap();
+    }
+
+    /// 加密层握手流程测试：Alice 生成预密钥 → Bob 发起握手 → 创建 RatchetState → 加密
+    #[test]
+    fn test_crypto_handshake_flow() {
+        let mut log = std::fs::File::create("nyarl-crypto-test.txt").unwrap();
+
+        writeln!(log, "=== Crypto Handshake Flow Test ===").unwrap();
+
+        // Alice 生成身份和预密钥
+        let alice = Identity::generate();
+        let alice_pk_hex = hex::encode(alice.verifying_key.as_bytes());
+        writeln!(log, "Alice: peer_id={}", &alice_pk_hex[..16]).unwrap();
+
+        let mut alice_pool = crate::crypto::prekey::PreKeyPool::new(1).unwrap();
+        let (bundle, _prekey) = alice_pool.take_bundle(&alice).unwrap();
+        writeln!(log, "Alice: prekey bundle created (id={})", bundle.prekey_id).unwrap();
+
+        // Bob 发起握手
+        let bob = Identity::generate();
+        let bob_pk_hex = hex::encode(bob.verifying_key.as_bytes());
+        writeln!(log, "Bob: peer_id={}", &bob_pk_hex[..16]).unwrap();
+
+        let result = crate::crypto::handshake::initiate_handshake(
+            &bob,
+            &alice.verifying_key,
+            &bundle,
+        ).unwrap();
+        writeln!(log, "Bob: handshake initiated, root_key OK").unwrap();
+
+        // 创建 RatchetState 并直接加密
+        let mut ratchet = crate::crypto::ratchet::RatchetState::new(
+            result.root_key,
+            result.chain_key,
+            result.our_ratchet_sk,
+            result.our_ratchet_pk,
+            result.peer_ratchet_pk,
+        ).unwrap();
+        writeln!(log, "Bob: RatchetState created").unwrap();
+        let output = ratchet.encrypt(b"hello alice").unwrap();
+        writeln!(log, "Bob: encrypt 'hello alice' -> {} bytes", output.ciphertext.len()).unwrap();
+
+        writeln!(log, "=== CRYPTO HANDSHAKE TEST PASSED ===").unwrap();
+    }
 }
