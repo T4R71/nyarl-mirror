@@ -9,9 +9,10 @@ use crate::error::PqcError;
 use crate::auth::passphrase;
 use crate::app::Message;
 use crate::crypto::sealed_box;
+use crate::store::storage::AppStorage;
+use fjall::Readable;
 use hkdf::Hkdf;
 use sha2::Sha256;
-use sled::Db;
 
 
 
@@ -40,6 +41,34 @@ fn derive_history_key(room_id: &[u8; 32]) -> Result<[u8; 32], PqcError> {
     Ok(key)
 }
 
+type KvResult = Result<Vec<(Vec<u8>, Vec<u8>)>, PqcError>;
+
+/// 读取 history keyspace 所有匹配前缀的条目
+fn scan_history_prefix(storage: &AppStorage, prefix: &[u8]) -> KvResult {
+    AppStorage::ks_read(&storage.db, &storage.history_ks, |s, ks| {
+        let items: Vec<(Vec<u8>, Vec<u8>)> = s.prefix(ks, prefix)
+            .map(|item| -> Result<_, PqcError> {
+                let (k, v) = item.into_inner().map_err(|e| PqcError::Storage(format!("iter: {e}")))?;
+                Ok((k.to_vec(), v.to_vec()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(items)
+    })
+}
+
+/// 读取 notes keyspace 所有匹配前缀的条目
+fn scan_notes_prefix(storage: &AppStorage, prefix: &[u8]) -> KvResult {
+    AppStorage::ks_read(&storage.db, &storage.notes_ks, |s, ks| {
+        let items: Vec<(Vec<u8>, Vec<u8>)> = s.prefix(ks, prefix)
+            .map(|item| -> Result<_, PqcError> {
+                let (k, v) = item.into_inner().map_err(|e| PqcError::Storage(format!("iter: {e}")))?;
+                Ok((k.to_vec(), v.to_vec()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(items)
+    })
+}
+
 /// 追加单条消息到指定群组（O(1)）
 ///
 /// # Errors
@@ -49,7 +78,7 @@ fn derive_history_key(room_id: &[u8; 32]) -> Result<[u8; 32], PqcError> {
 /// # Panics
 ///
 /// 当数据库返回的序列号长度不足 8 字节时 panic。
-pub fn append_message(db: &Db, msg: &Message, room_id: &[u8; 32]) -> Result<(), PqcError> {
+pub fn append_message(storage: &AppStorage, msg: &Message, room_id: &[u8; 32]) -> Result<(), PqcError> {
     let key = derive_history_key(room_id)?;
     let json = serde_json::to_string(msg)
         .map_err(|e| PqcError::Format(format!("JSON 序列化失败: {e}")))?;
@@ -59,26 +88,35 @@ pub fn append_message(db: &Db, msg: &Message, room_id: &[u8; 32]) -> Result<(), 
     let counter_key = format!("history:next_seq:{room_hex}");
     let prefix = format!("history:msg:{room_hex}:");
 
-    let current = db.get(counter_key.as_bytes())
-        .map_err(|e| PqcError::Storage(format!("seq read: {e}")))?;
+    let current = AppStorage::ks_read(&storage.db, &storage.history_ks, |s, ks| {
+        s.get(ks, counter_key.as_bytes())
+            .map_err(|e| PqcError::Storage(format!("seq read: {e}")))
+    })?;
     let seq: u64 = match current {
-        Some(v) if v.len() >= 8 => u64::from_le_bytes(v.get(..8).expect("seq slice fits 8 bytes").try_into().unwrap_or([0u8; 8])).checked_add(1).expect("seq overflow"),
+        Some(v) if v.len() >= 8 => u64::from_le_bytes(v.get(..8).ok_or(PqcError::Storage("seq conversion".into()))?.try_into().map_err(|e: std::array::TryFromSliceError| PqcError::Storage(format!("seq conversion: {e}")))?).checked_add(1).expect("seq overflow"),
         _ => 0,
     };
-    db.insert(counter_key.as_bytes(), &seq.to_le_bytes())
-        .map_err(|e| PqcError::Storage(format!("seq write: {e}")))?;
+    AppStorage::ks_write(&storage.db, &storage.history_ks, |tx, ks| {
+        tx.insert(ks, counter_key.as_bytes(), seq.to_le_bytes());
+        Ok(())
+    })?;
 
     let msg_key = format!("{prefix}:{seq}");
-    db.insert(msg_key.as_bytes(), encrypted)
-        .map_err(|e| PqcError::Storage(format!("msg insert: {e}")))?;
+    AppStorage::ks_write(&storage.db, &storage.history_ks, |tx, ks| {
+        tx.insert(ks, msg_key.as_bytes(), &encrypted);
+        Ok(())
+    })?;
 
     // 清理旧消息（保留最近 MAX_MESSAGES 条）
     if usize::try_from(seq).unwrap_or(0) >= MAX_MESSAGES {
         let oldest = seq.saturating_sub(u64::try_from(MAX_MESSAGES).unwrap());
-        _ = db.remove(format!("{prefix}:{oldest}").as_bytes());
+        let old_key = format!("{prefix}:{oldest}");
+        AppStorage::ks_write(&storage.db, &storage.history_ks, |tx, ks| {
+            tx.remove(ks, old_key.as_bytes());
+            Ok(())
+        })?;
     }
 
-    db.flush()?;
     Ok(())
 }
 
@@ -103,26 +141,31 @@ fn derive_note_key() -> Result<[u8; 32], PqcError> {
 /// # Panics
 ///
 /// 当数据库返回的序列号长度不足 8 字节或序列号溢出时 panic。
-pub fn append_note(db: &Db, msg: &Message) -> Result<(), PqcError> {
+pub fn append_note(storage: &AppStorage, msg: &Message) -> Result<(), PqcError> {
     let key = derive_note_key()?;
     let json = serde_json::to_string(msg)
         .map_err(|e| PqcError::Format(format!("JSON serialize: {e}")))?;
     let encrypted = sealed_box::seal(&key, json.as_bytes());
 
-    let current = db.get(NOTE_COUNTER)
-        .map_err(|e| PqcError::Storage(format!("note seq: {e}")))?;
+    let current = AppStorage::ks_read(&storage.db, &storage.notes_ks, |s, ks| {
+        s.get(ks, NOTE_COUNTER)
+            .map_err(|e| PqcError::Storage(format!("note seq: {e}")))
+    })?;
     let seq: u64 = match current {
-        Some(v) if v.len() >= 8 => u64::from_le_bytes(v.get(..8).expect("seq fits 8 bytes").try_into().unwrap_or([0u8; 8])).checked_add(1).expect("seq not max"),
+        Some(v) if v.len() >= 8 => u64::from_le_bytes(v.get(..8).ok_or(PqcError::Storage("note seq conversion".into()))?.try_into().map_err(|e: std::array::TryFromSliceError| PqcError::Storage(format!("note seq conversion: {e}")))?).checked_add(1).expect("seq not max"),
         _ => 0,
     };
-    db.insert(NOTE_COUNTER, &seq.to_le_bytes())
-        .map_err(|e| PqcError::Storage(format!("note seq write: {e}")))?;
+    AppStorage::ks_write(&storage.db, &storage.notes_ks, |tx, ks| {
+        tx.insert(ks, NOTE_COUNTER, seq.to_le_bytes());
+        Ok(())
+    })?;
 
     let msg_key = format!("note:msg:{seq}");
-    db.insert(msg_key.as_bytes(), encrypted)
-        .map_err(|e| PqcError::Storage(format!("note insert: {e}")))?;
+    AppStorage::ks_write(&storage.db, &storage.notes_ks, |tx, ks| {
+        tx.insert(ks, msg_key.as_bytes(), &encrypted);
+        Ok(())
+    })?;
 
-    db.flush()?;
     Ok(())
 }
 
@@ -133,12 +176,13 @@ pub fn append_note(db: &Db, msg: &Message) -> Result<(), PqcError> {
 /// # Panics
 ///
 /// 当前缀切割失败时 panic。
-pub fn load_notes(db: &Db) -> Result<Vec<Message>, PqcError> {
+pub fn load_notes(storage: &AppStorage) -> Result<Vec<Message>, PqcError> {
+    let items = scan_notes_prefix(storage, NOTE_PREFIX)?;
     let mut entries: Vec<(u64, Vec<u8>)> = Vec::new();
-    for (k, v) in db.scan_prefix(NOTE_PREFIX).flatten() {
-        if let Ok(seq_str) = String::from_utf8(k.get(NOTE_PREFIX.len()..).expect("note prefix").to_vec()) {
+    for (k, v) in &items {
+        if let Ok(seq_str) = String::from_utf8(k.get(NOTE_PREFIX.len()..).ok_or(PqcError::Storage("note prefix cut".into()))?.to_vec()) {
             if let Ok(seq) = seq_str.parse::<u64>() {
-                entries.push((seq, v.to_vec()));
+                entries.push((seq, v.clone()));
             }
         }
     }
@@ -168,17 +212,18 @@ pub fn load_notes(db: &Db) -> Result<Vec<Message>, PqcError> {
 /// # Panics
 ///
 /// 当前缀切割失败时 panic。
-pub fn load_room_messages(db: &Db, room_id: &[u8; 32]) -> Result<Vec<Message>, PqcError> {
+pub fn load_room_messages(storage: &AppStorage, room_id: &[u8; 32]) -> Result<Vec<Message>, PqcError> {
     let room_hex = hex::encode(room_id);
     let prefix = format!("history:msg:{room_hex}:");
-    let prefix_bytes = prefix.as_bytes();
+    let prefix_bytes = prefix.as_bytes().to_vec();
 
+    let items = scan_history_prefix(storage, &prefix_bytes)?;
     let mut entries: Vec<(u64, Vec<u8>)> = Vec::new();
-    for (k, v) in db.scan_prefix(prefix_bytes).flatten() {
-        let seq_part = k.get(prefix_bytes.len()..).expect("history prefix");
+    for (k, v) in &items {
+        let seq_part = k.get(prefix_bytes.len()..).ok_or_else(|| PqcError::Storage("history key truncated".into()))?;
         if let Ok(seq_str) = String::from_utf8(seq_part.to_vec()) {
             if let Ok(seq) = seq_str.parse::<u64>() {
-                entries.push((seq, v.to_vec()));
+                entries.push((seq, v.clone()));
             }
         }
     }

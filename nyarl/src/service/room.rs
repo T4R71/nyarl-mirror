@@ -9,14 +9,23 @@ pub fn create_room(app: &mut App, relay_addr: &str, room_name: &str, policy: u8,
     match crate::crypto::mls_group::MlsGroupState::create(rid.to_vec(), room_name, policy, approval) {
         Ok(state) => {
             if let Some(ref storage) = app.storage {
-                _ = crate::crypto::mls_group::save_room_state(&storage.db, &rid, &state);
+                let _ = (|| -> Result<(), crate::error::PqcError> {
+                    let enc_key = crate::crypto::mls_group::derive_room_key(&rid)?;
+                    let data = state.serialize_encrypted(&enc_key)?;
+                    let db_key = format!("room:state:{}", hex::encode(rid));
+                    crate::store::storage::AppStorage::ks_write(&storage.db, &storage.rooms_ks, |tx, ks| {
+                        tx.insert(ks, db_key.as_bytes(), &data);
+                        Ok(())
+                    })?;
+                    Ok(())
+                })();
             }
             app.room.room_keys.insert(rid, state);
             app.room.rooms.push((rid, room_name.to_owned()));
             app.room.room_relays.insert(rid, relay_addr.to_owned());
             app.send_cmd(NetCmd::CreateRoom { relay: relay_addr.to_owned(), room_name: room_name.to_owned(), room_id: rid, create_token: *create_token, use_tor });
             if let Some(ref storage) = app.storage {
-                crate::store::config::set_room_use_tor(&storage.db, &rid, use_tor);
+                crate::store::config::set_room_use_tor(storage, &rid, use_tor);
             }
             app.add_msg(MsgDir::System, "", l10n::tr("msg_room_created"));
             app.add_msg(MsgDir::System, "", &l10n::tr_fmt1("room_id_share", &hex::encode(rid)));
@@ -33,7 +42,16 @@ pub fn join_room(app: &mut App, relay_addr: &str, rid: [u8; 32], use_tor: bool, 
     match crate::crypto::mls_group::MlsGroupState::prepare_joiner("User") {
         Ok(state) => {
             if let Some(ref storage) = app.storage {
-                _ = crate::crypto::mls_group::save_room_state(&storage.db, &rid, &state);
+                let _ = (|| -> Result<(), crate::error::PqcError> {
+                    let enc_key = crate::crypto::mls_group::derive_room_key(&rid)?;
+                    let data = state.serialize_encrypted(&enc_key)?;
+                    let db_key = format!("room:state:{}", hex::encode(rid));
+                    crate::store::storage::AppStorage::ks_write(&storage.db, &storage.rooms_ks, |tx, ks| {
+                        tx.insert(ks, db_key.as_bytes(), &data);
+                        Ok(())
+                    })?;
+                    Ok(())
+                })();
             }
             let kp_bytes = state.export_key_package().unwrap_or_default();
             let kp_hex = hex::encode(&kp_bytes);
@@ -42,7 +60,7 @@ pub fn join_room(app: &mut App, relay_addr: &str, rid: [u8; 32], use_tor: bool, 
             app.room.room_relays.insert(rid, relay_addr.to_owned());
             app.send_cmd(NetCmd::JoinRoom { relay: relay_addr.to_owned(), room_id: rid, invite_token: *invite_token, use_tor });
             if let Some(ref storage) = app.storage {
-                crate::store::config::set_room_use_tor(&storage.db, &rid, use_tor);
+                crate::store::config::set_room_use_tor(storage, &rid, use_tor);
             }
             app.add_msg(MsgDir::System, "", &l10n::tr_fmt1("msg_joined_room_id", &rid_hex));
             app.add_msg(MsgDir::System, "", l10n::tr("msg_send_kp_hint"));
@@ -77,10 +95,9 @@ pub fn send_room_msg(app: &mut App, content: &str) {
 
                         // All room messages are persisted
                         if let Some(ref storage) = app.storage {
-                            let db = storage.db.clone();
                             let rid_copy = rid;
                             let msg_copy = msg.clone();
-                            _ = crate::store::history::append_message(&db, &msg_copy, &rid_copy);
+                            _ = crate::store::history::append_message(storage, &msg_copy, &rid_copy);
                         }
 
                         if is_local {
@@ -88,7 +105,7 @@ pub fn send_room_msg(app: &mut App, content: &str) {
                         } else {
                             // Online room: send via relay
                             let relay = app.room.room_relays.get(&rid).cloned().unwrap_or_default();
-                            let use_tor = app.storage.as_ref().is_some_and(|storage| crate::store::config::room_use_tor(&storage.db, &rid));
+                            let use_tor = app.storage.as_ref().is_some_and(|storage| crate::store::config::room_use_tor(storage, &rid));
                             app.send_cmd(NetCmd::RoomMsg {
                                 relay,
                                 room_id: rid,
@@ -97,7 +114,16 @@ pub fn send_room_msg(app: &mut App, content: &str) {
                             });
                             if let Some(ref storage) = app.storage {
                                 if let Some(state) = app.room.room_keys.get(&rid) {
-                                    _ = crate::crypto::mls_group::save_room_state(&storage.db, &rid, state);
+                                    let _ = (|| -> Result<(), crate::error::PqcError> {
+                                        let enc_key = crate::crypto::mls_group::derive_room_key(&rid)?;
+                                        let data = state.serialize_encrypted(&enc_key)?;
+                                        let db_key = format!("room:state:{}", hex::encode(rid));
+                                        crate::store::storage::AppStorage::ks_write(&storage.db, &storage.rooms_ks, |tx, ks| {
+                                            tx.insert(ks, db_key.as_bytes(), &data);
+                                            Ok(())
+                                        })?;
+                                        Ok(())
+                                    })();
                                 }
                             }
                         }
@@ -122,7 +148,17 @@ pub fn set_room_key(app: &mut App, key_hex: &str) {
                     if let Some(state) = app.room.room_keys.get_mut(rid) {
                         state.set_pq_room_key(pq_key);
                         if let Some(ref storage) = app.storage {
-                            _ = crate::crypto::mls_group::save_room_state(&storage.db, rid, state);
+                            let rid = *rid;
+                            let _ = (|| -> Result<(), crate::error::PqcError> {
+                                let enc_key = crate::crypto::mls_group::derive_room_key(&rid)?;
+                                let data = state.serialize_encrypted(&enc_key)?;
+                                let db_key = format!("room:state:{}", hex::encode(rid));
+                                crate::store::storage::AppStorage::ks_write(&storage.db, &storage.rooms_ks, |tx, ks| {
+                                    tx.insert(ks, db_key.as_bytes(), &data);
+                                    Ok(())
+                                })?;
+                                Ok(())
+                            })();
                         }
                         app.add_msg(MsgDir::System, "", l10n::tr("msg_pq_key_set"));
                         return;
