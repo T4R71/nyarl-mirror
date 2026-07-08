@@ -196,10 +196,13 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
                     if let Some(ref storage) = app.storage {
                         let rid = room_id;
                         let m = msg.clone();
-                        if let Err(e) = crate::store::history::append_message(storage, &m, &rid) {
-                            crate::dlog!("[history] append failed: {:?}", e);
-                            if matches!(e, crate::error::PqcError::Locked) {
-                                app.add_msg(MsgDir::System, "", crate::ui::l10n::tr("msg_history_locked"));
+                        match crate::store::history::append_message(storage, &m, &rid) {
+                            Ok(()) => app.add_msg(MsgDir::System, "", "[HIST-OK] saved"),
+                            Err(e) => {
+                                app.add_msg(MsgDir::System, "", &format!("[HIST-FAIL] {:?}", e));
+                                if matches!(e, crate::error::PqcError::Locked) {
+                                    app.add_msg(MsgDir::System, "", crate::ui::l10n::tr("msg_history_locked"));
+                                }
                             }
                         }
                     }
