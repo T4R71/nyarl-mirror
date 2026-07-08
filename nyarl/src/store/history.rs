@@ -224,7 +224,9 @@ pub fn load_room_messages(storage: &AppStorage, room_id: &[u8; 32]) -> Result<Ve
     let mut entries: Vec<(u64, Vec<u8>)> = Vec::new();
     for (k, v) in &items {
         let seq_part = k.get(prefix_bytes.len()..).ok_or_else(|| PqcError::Storage("history key truncated".into()))?;
-        if let Ok(seq_str) = String::from_utf8(seq_part.to_vec()) {
+        // 去掉前导的 ':'，因为 msg_key = "{prefix}:{seq}"，prefix 本身已带 ':'
+        let seq_trimmed = if seq_part.first() == Some(&b':') { seq_part.get(1..).unwrap_or(seq_part) } else { seq_part };
+        if let Ok(seq_str) = String::from_utf8(seq_trimmed.to_vec()) {
             if let Ok(seq) = seq_str.parse::<u64>() {
                 entries.push((seq, v.clone()));
             } else {
@@ -246,4 +248,181 @@ pub fn load_room_messages(storage: &AppStorage, room_id: &[u8; 32]) -> Result<Ve
         }
     }
     Ok(msgs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::types::MsgDir;
+    use crate::auth::passphrase;
+
+    fn setup_test_storage() -> AppStorage {
+        let dir = std::env::temp_dir().join(format!("nyarl_hist_test_{}", rand::random::<u64>()));
+        let path = dir.to_string_lossy().to_string();
+        AppStorage::open(&path).unwrap()
+    }
+
+    #[allow(clippy::indexing_slicing)]
+    #[test]
+    fn test_append_and_load() {
+        // 设置 CACHED_KEY（绕过 Argon2id）
+        let test_key = [0x42u8; 32];
+        passphrase::set_cached_key_for_test(test_key);
+
+        // 验证 get_data_key 可工作
+        let dk = passphrase::get_data_key().expect("data_key should be available");
+        assert_eq!(dk, test_key, "data_key should match test key");
+
+        // 验证 derive_history_key 可工作
+        let room_id = [0xAAu8; 32];
+        let hk = derive_history_key(&room_id).expect("history key should derive");
+        eprintln!("derive_history_key OK, len={}", hk.len());
+
+        // 创建测试存储
+        let storage = setup_test_storage();
+        eprintln!("storage created");
+
+        // 写入消息
+        let msg = Message::from_parts(MsgDir::Sent, "Me", "hello world", "2024-01-01 00:00:00".to_string());
+        append_message(&storage, &msg, &room_id).expect("append should succeed");
+        eprintln!("append OK");
+
+        // 读取回来
+        let loaded = load_room_messages(&storage, &room_id).expect("load should succeed");
+        assert_eq!(loaded.len(), 1, "should have 1 message after first append");
+        assert_eq!(loaded[0].text, "hello world");
+
+        // 再写一条
+        let msg2 = Message::from_parts(MsgDir::Sent, "Me", "second message", "2024-01-01 00:00:01".to_string());
+        append_message(&storage, &msg2, &room_id).expect("append 2 should succeed");
+        eprintln!("append 2 OK");
+
+        let loaded2 = load_room_messages(&storage, &room_id).expect("load 2 should succeed");
+        eprintln!("loaded2 {} messages", loaded2.len());
+        assert_eq!(loaded2.len(), 2, "should have 2 messages after second append");
+        assert_eq!(loaded2[0].text, "hello world");
+        assert_eq!(loaded2[1].text, "second message");
+    }
+
+    #[test]
+    fn test_prefix_scan_after_append() {
+        use std::io::Write;
+        let mut log = std::fs::File::create("nyarl-test-output.txt").unwrap();
+
+        let test_key = [0x42u8; 32];
+        passphrase::set_cached_key_for_test(test_key);
+
+        let storage = setup_test_storage();
+        let room_id = [0xBBu8; 32];
+        let room_hex = hex::encode(room_id);
+
+        writeln!(log, "room_hex={}", room_hex).unwrap();
+
+        // 写 3 条消息
+        for i in 0..3 {
+            let msg = Message::from_parts(MsgDir::Sent, "Me", &format!("msg{}", i), "time".to_string());
+            append_message(&storage, &msg, &room_id).unwrap();
+            writeln!(log, "appended msg{}", i).unwrap();
+        }
+
+        // 直接用 scan_history_prefix 检查
+        let prefix = format!("history:msg:{room_hex}:");
+        writeln!(log, "scan prefix='{}'", prefix).unwrap();
+
+        match scan_history_prefix(&storage, prefix.as_bytes()) {
+            Ok(items) => {
+                writeln!(log, "scan found {} items", items.len()).unwrap();
+                for (k, _) in &items {
+                    writeln!(log, "  key_bytes={:?}", k).unwrap();
+                    writeln!(log, "  key_str={:?}", std::str::from_utf8(k)).unwrap();
+                }
+                assert_eq!(items.len(), 3, "should find 3 messages");
+            }
+            Err(e) => {
+                writeln!(log, "scan ERROR: {:?}", e).unwrap();
+                panic!("scan failed: {:?}", e);
+            }
+        }
+
+        // 用 load_room_messages 验证
+        match load_room_messages(&storage, &room_id) {
+            Ok(loaded) => {
+                writeln!(log, "load_room_messages returned {} messages", loaded.len()).unwrap();
+                for m in &loaded {
+                    writeln!(log, "  msg: {:?}", m.text).unwrap();
+                }
+                assert_eq!(loaded.len(), 3, "load should return 3");
+            }
+            Err(e) => {
+                writeln!(log, "load ERROR: {:?}", e).unwrap();
+                panic!("load failed: {:?}", e);
+            }
+        }
+    }
+
+    // ---- 跨进程持久化测试 ----
+
+    #[test]
+    fn test_cross_open_persistence() {
+        let test_key = [0x42u8; 32];
+        passphrase::set_cached_key_for_test(test_key);
+
+        let dir = std::env::temp_dir().join(format!("nyarl_persist_test_{}", rand::random::<u64>()));
+        let path = dir.to_string_lossy().to_string();
+        let room_id = [0xCCu8; 32];
+
+        // 第1阶段：打开、写入、关闭
+        {
+            let storage = AppStorage::open(&path).unwrap();
+            let msg = Message::from_parts(MsgDir::Sent, "Me", "persistent hello", "time".to_string());
+            append_message(&storage, &msg, &room_id).unwrap();
+            // storage 在此 drop，数据库关闭
+        }
+
+        // 第2阶段：重新打开、读取
+        {
+            // CACHED_KEY 在 OnceLock 中仍有效
+            let storage = AppStorage::open(&path).unwrap();
+            let loaded = load_room_messages(&storage, &room_id).unwrap();
+            assert_eq!(loaded.len(), 1, "should persist across open/close");
+            assert_eq!(loaded.first().unwrap().text, "persistent hello");
+        }
+
+        // 清理
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_different_key_cannot_read() {
+        // 注意：CACHED_HKDF 是 OnceLock，首次初始化后不会因 CACHED_KEY 改变而重新派生。
+        // 因此本测试不依赖全局 HKDF 缓存，而是直接验证 sealed_box::open 在不同 key 下的行为。
+        let dir = std::env::temp_dir().join(format!("nyarl_key_test_{}", rand::random::<u64>()));
+        let path = dir.to_string_lossy().to_string();
+        let room_id = [0xDDu8; 32];
+
+        // 写入用 key A
+        {
+            passphrase::set_cached_key_for_test([0x11u8; 32]);
+            let storage = AppStorage::open(&path).unwrap();
+            let msg = Message::from_parts(MsgDir::Sent, "Me", "secret", "time".to_string());
+            append_message(&storage, &msg, &room_id).unwrap();
+        }
+
+        // 用完全不相关的 key 直接解密密封数据，验证 open 返回 Err
+        {
+            let storage = AppStorage::open(&path).unwrap();
+            let room_hex = hex::encode(room_id);
+            let prefix = format!("history:msg:{room_hex}:");
+            let items = scan_history_prefix(&storage, prefix.as_bytes()).unwrap();
+
+            // 手动用错误的 key 尝试解密
+            let wrong_key = [0xFFu8; 32];
+            for (_k, encrypted) in &items {
+                let result = sealed_box::open(&wrong_key, encrypted);
+                assert!(result.is_err(), "wrong key should fail decryption");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
