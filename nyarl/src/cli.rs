@@ -336,3 +336,107 @@ fn chrono_now() -> String {
     let s = secs % 60;
     format!("{:02}:{:02}:{:02}", hours, mins, s)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::storage::AppStorage;
+    use crate::auth::passphrase;
+    use crate::crypto::mls_group::MlsGroupState;
+    use crate::store::history;
+    use crate::app::Message;
+    use crate::app::types::MsgDir;
+    use std::io::Write;
+
+    /// 完整的 CLI 后端流程测试
+    /// 模拟：初始化 → 创建房间 → 发消息 → 读历史 → 退出 → 重新打开 → 读历史
+    #[test]
+    fn test_full_cli_flow() {
+        let mut log = std::fs::File::create("nyarl-e2e-test.txt").unwrap();
+
+        // Phase 1: 初始化
+        let dir = std::env::temp_dir().join(format!("nyarl_e2e_{}", rand::random::<u64>()));
+        let path = dir.to_string_lossy().to_string();
+        writeln!(log, "DATA_DIR={}", path).unwrap();
+
+        let storage = AppStorage::open(&path).unwrap();
+        writeln!(log, "Phase1: storage opened").unwrap();
+
+        // 生成身份
+        let identity = Identity::generate();
+        let seed = identity.to_seed();
+        storage.save_identity_seed(&seed).unwrap();
+        writeln!(log, "Phase1: identity generated, peer_id={}", &hex::encode(identity.verifying_key.as_bytes())[..16]).unwrap();
+
+        // 设置 data_key
+        let data_key = crate::crypto::kdf::hkdf_expand_32(seed.as_ref(), b"nyarl-data-key-v3").unwrap();
+        passphrase::set_cached_key_for_test(data_key);
+        writeln!(log, "Phase1: data_key set, hash={}", &hex::encode(&blake2::Blake2b512::digest(data_key)[..4])).unwrap();
+
+        // 创建默认房间
+        let default_rid = crate::app::helpers::default_room_id();
+        let mut mls_state = MlsGroupState::create(default_rid.to_vec(), "本地群组", 0, false).unwrap();
+        writeln!(log, "Phase1: default room created, rid={}", &hex::encode(default_rid)[..16]).unwrap();
+
+        let room_key = crate::crypto::mls_group::derive_room_key(&default_rid).unwrap();
+        let data = mls_state.serialize_encrypted(&room_key).unwrap();
+        let db_key = format!("room:state:{}", hex::encode(default_rid));
+        AppStorage::ks_write(&storage.db, &storage.rooms_ks, |tx, ks| {
+            tx.insert(ks, db_key.as_bytes(), &data);
+            Ok(())
+        }).unwrap();
+        writeln!(log, "Phase1: room persisted").unwrap();
+
+        // Phase 2: 发消息
+        for i in 0..3 {
+            let text = format!("测试消息 {}", i + 1);
+            let ct = mls_state.encrypt_message(text.as_bytes()).unwrap();
+            writeln!(log, "Phase2: encrypted msg{} ({} bytes)", i, ct.len()).unwrap();
+
+            let mut msg = Message::from_parts(MsgDir::Sent, "Me", &text, "now".to_string());
+            msg.room_id = Some(hex::encode(default_rid));
+
+            history::append_message(&storage, &msg, &default_rid).unwrap();
+            writeln!(log, "Phase2: msg{} persisted", i).unwrap();
+        }
+
+        // Phase 3: 读历史（同一会话）
+        let msgs = history::load_room_messages(&storage, &default_rid).unwrap();
+        writeln!(log, "Phase3: loaded {} messages (same session)", msgs.len()).unwrap();
+        for m in &msgs {
+            writeln!(log, "  - {}", m.text).unwrap();
+        }
+        assert_eq!(msgs.len(), 3, "Phase3: should have 3 messages");
+        assert_eq!(msgs[0].text, "测试消息 1");
+        assert_eq!(msgs[1].text, "测试消息 2");
+        assert_eq!(msgs[2].text, "测试消息 3");
+        writeln!(log, "Phase3: PASS").unwrap();
+
+        // 释放 storage（关闭数据库）
+        drop(storage);
+        drop(mls_state);
+        writeln!(log, "Phase3: storage closed").unwrap();
+
+        // Phase 4: 重新打开 + 读历史（跨会话）
+        let storage2 = AppStorage::open(&path).unwrap();
+        writeln!(log, "Phase4: storage reopened").unwrap();
+
+        // CACHED_KEY 仍在 OnceLock 中
+        let msgs2 = history::load_room_messages(&storage2, &default_rid).unwrap();
+        writeln!(log, "Phase4: loaded {} messages (new session)", msgs2.len()).unwrap();
+        for m in &msgs2 {
+            writeln!(log, "  - {}", m.text).unwrap();
+        }
+        assert_eq!(msgs2.len(), 3, "Phase4: should still have 3 messages after reopen");
+        assert_eq!(msgs2[0].text, "测试消息 1");
+        assert_eq!(msgs2[1].text, "测试消息 2");
+        assert_eq!(msgs2[2].text, "测试消息 3");
+        writeln!(log, "Phase4: PASS").unwrap();
+
+        // 清理
+        drop(storage2);
+        let _ = std::fs::remove_dir_all(&dir);
+        writeln!(log, "CLEANUP: done").unwrap();
+        writeln!(log, "=== ALL TESTS PASSED ===").unwrap();
+    }
+}
