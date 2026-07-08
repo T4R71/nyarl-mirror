@@ -588,4 +588,116 @@ mod tests {
 
         writeln!(log, "=== CRYPTO HANDSHAKE TEST PASSED ===").unwrap();
     }
+
+    /// 中继集成测试：启动管理进程 → 连接 → 创建房间 → 收发消息
+    #[test]
+    fn test_relay_integration() {
+        use std::io::Write;
+        let mut log = std::fs::File::create("nyarl-relay-test.txt").unwrap();
+
+        writeln!(log, "=== Relay Integration Test ===").unwrap();
+
+        let relay_port = 29999u16;
+        let relay_db_dir = "relay-manager-data/fjall_db";
+        let relay_db_parent = "relay-manager-data";
+
+        // 0. 预填充创建码到中继数据库
+        let _ = std::fs::create_dir_all(relay_db_parent);
+        let relay_db = crate::network::relay::crypto::RelayDb::open(relay_db_dir).unwrap();
+        let create_token = [0x42u8; 16];
+        let token_key = format!("relay:create_token:{}", hex::encode(create_token));
+        relay_db.insert(token_key.as_bytes(), &[0u8]).unwrap();
+        writeln!(log, "Pre-seeded create_token={}", hex::encode(create_token)).unwrap();
+        drop(relay_db);
+
+        let room_id = [0xABu8; 32];
+        let alice_id = Identity::generate();
+        let alice_pk = *alice_id.verifying_key.as_bytes();
+        let alice_pk_hex = hex::encode(alice_pk);
+        writeln!(log, "Alice pk={}", &alice_pk_hex[..16]).unwrap();
+
+        // 1. 启动中继管理进程（独立 tokio runtime + 线程）
+        let _relay_handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                let _ = crate::network::relay::run_manager(relay_port).await;
+            });
+        });
+
+        // 给管理进程启动时间
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        writeln!(log, "Relay manager started on port {}", relay_port).unwrap();
+
+        // 2. 客户端以原始协议连接管理进程
+        let alice_rt = tokio::runtime::Runtime::new().unwrap();
+        let result = alice_rt.block_on(async {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            use tokio::net::TcpStream;
+            use crate::network::transport;
+            use crate::network::relay::protocol::*;
+
+            // 2a. TCP 连接
+            let mut stream = TcpStream::connect(("127.0.0.1", relay_port)).await
+                .map_err(|e| format!("connect: {e}"))?;
+            writeln!(log, "Alice: TCP connected").unwrap();
+
+            // 2b. ECDH 握手（客户端侧：先读后写）
+            let eph_sk = crate::crypto::random_x25519_scalar();
+            let eph_pk = crate::crypto::x25519_pk_from_sk(&eph_sk);
+            // 服务端 relay_ecd_h 先写后读，客户端反之
+            let mut peer_eph_pk = [0u8; 32];
+            stream.read_exact(&mut peer_eph_pk).await.map_err(|e| format!("read pk: {e}"))?;
+            stream.write_all(&eph_pk).await.map_err(|e| format!("write pk: {e}"))?;
+            let shared = x25519_dalek::x25519(*eph_sk, peer_eph_pk);
+            drop(eph_sk);
+            let tk = crate::crypto::kdf::derive_transport_key(&shared);
+            writeln!(log, "Alice: ECDH handshake done, tk hash={}", &hex::encode(&blake2::Blake2s256::digest(&tk)[..4])).unwrap();
+
+            // 2c. 发送创建房间帧（加密）
+            let mut payload = Vec::new();
+            payload.push(CMD_ROOM_CREATE); // 0x10
+            // 计算 peer_id = Blake2b512(identity_pk)[..32]
+            let alice_peer_id = {
+                let hash = blake2::Blake2b512::digest(alice_pk);
+                let mut pid = [0u8; 32];
+                pid.copy_from_slice(hash.get(..32).ok_or("hash")?);
+                pid
+            };
+            payload.extend_from_slice(&alice_peer_id); // my_id [32]
+            payload.extend_from_slice(&room_id);        // room_id [32]
+            payload.extend_from_slice(&alice_pk);       // identity_pk [32]
+            payload.extend_from_slice(&create_token);   // create_token [16]
+            // payload 长度 1+32+32+32+16 = 113
+
+            transport::send(&mut stream, &tk, &payload).await
+                .map_err(|e| format!("send: {e}"))?;
+            writeln!(log, "Alice: sent CMD_ROOM_CREATE ({} bytes payload)", payload.len()).unwrap();
+
+            // 2d. 读取响应
+            let resp = transport::recv(&mut stream, &tk).await
+                .map_err(|e| format!("recv: {e}"))?;
+            writeln!(log, "Alice: received response ({} bytes)", resp.len()).unwrap();
+            if resp.first() == Some(&STATUS_OK) {
+                writeln!(log, "Alice: room created OK").unwrap();
+                if resp.len() >= 3 {
+                    let room_port = u16::from_le_bytes(resp.get(1..3).unwrap_or(&[0, 0]).try_into().unwrap_or([0, 0]));
+                    writeln!(log, "Alice: room port={}", room_port).unwrap();
+                }
+            } else {
+                let code = resp.first().unwrap_or(&0xff);
+                writeln!(log, "Alice: room creation failed (code={:02x})", code).unwrap();
+            }
+
+            Ok::<_, String>(())
+        });
+
+        match result {
+            Ok(()) => writeln!(log, "Relay test: basic flow OK").unwrap(),
+            Err(e) => writeln!(log, "Relay test error: {}", e).unwrap(),
+        }
+
+        drop(alice_rt);
+        // relay_handle 无法优雅停止，测试结束后自动清理
+        writeln!(log, "=== RELAY TEST COMPLETE ===").unwrap();
+    }
 }

@@ -1,0 +1,12 @@
+=== Relay Integration Test ===
+Pre-seeded create_token=42424242424242424242424242424242
+Alice pk=cd03dd7192bce262
+Relay manager started on port 29999
+Alice: TCP connected
+Alice: ECDH handshake done, tk hash=268b6b4e
+Alice: sent CMD_ROOM_CREATE (113 bytes payload)
+Alice: received response (3 bytes)
+Alice: room created OK
+Alice: room port=9001
+Relay test: basic flow OK
+=== RELAY TEST COMPLETE ===
