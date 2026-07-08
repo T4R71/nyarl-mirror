@@ -700,4 +700,276 @@ mod tests {
         // relay_handle 无法优雅停止，测试结束后自动清理
         writeln!(log, "=== RELAY TEST COMPLETE ===").unwrap();
     }
+
+    /// 中继 + 双客户端交互测试
+    ///
+    /// 启动房间子进程，两个客户端通过 TCP 连接：
+    /// 1. Alice 连接并创建房间（CMD_ROOM_CREATE）
+    /// 2. Alice 在第二个连接上生成邀请码（CMD_INVITE_GEN）
+    /// 3. Bob 连接并加入房间（CMD_ROOM_JOIN + 邀请码）
+    /// 4. Alice 发消息（CMD_ROOM_MSG），Bob 接收
+    /// 5. 验证消息内容
+    #[test]
+    fn test_two_clients_relay_chat() {
+        use std::io::Write;
+        let mut log = std::fs::File::create("nyarl-two-clients.txt").unwrap();
+        macro_rules! tlog { ($($arg:tt)*) => { { let _ = writeln!(log, $($arg)*); () } }; }
+
+        tlog!("=== Two Clients Relay Chat Test ===");
+
+        // 身份
+        let alice_id = Identity::generate();
+        let alice_pk = *alice_id.verifying_key.as_bytes();
+        let alice_peer_id = {
+            let hash = blake2::Blake2b512::digest(alice_pk);
+            let mut pid = [0u8; 32];
+            pid.copy_from_slice(&hash[..32]);
+            pid
+        };
+        let bob_id = Identity::generate();
+        let bob_pk = *bob_id.verifying_key.as_bytes();
+        let bob_peer_id = {
+            let hash = blake2::Blake2b512::digest(bob_pk);
+            let mut pid = [0u8; 32];
+            pid.copy_from_slice(&hash[..32]);
+            pid
+        };
+        tlog!("Alice peer_id: {}", hex::encode(alice_peer_id));
+        tlog!("Bob peer_id:   {}", hex::encode(bob_peer_id));
+
+        let room_id = [0xA1u8; 32];
+
+        // ── 0. 预填充创建码 ──
+        // 房间子进程使用 relay-room-{room_id_hex[..8]} 作为数据库路径
+        let room_id_hex_pre = hex::encode(room_id);
+        let room_db_dir = format!("relay-room-{}", &room_id_hex_pre[..8]);
+        let _ = std::fs::create_dir_all(&room_db_dir);
+        let relay_db = crate::network::relay::crypto::RelayDb::open(&room_db_dir).unwrap();
+        let create_token = [0x42u8; 16];
+        let token_key = format!("relay:create_token:{}", hex::encode(create_token));
+        relay_db.insert(token_key.as_bytes(), &[0u8]).unwrap();
+        tlog!("Create token: {} (db={})", hex::encode(create_token), room_db_dir);
+        drop(relay_db);
+
+        // ── 1. 启动房间子进程 ──
+        let room_port: u16 = 39998;
+        let room_id_hex = hex::encode(room_id);
+        let _room_handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            rt.block_on(async {
+                crate::network::relay::room::run_room_process(
+                    room_port,
+                    &room_id_hex,
+                    "",
+                )
+                .await;
+            });
+        });
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        tlog!("Room process started on port {}", room_port);
+
+        // ── 2. 执行测试 ──
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let test_result: Result<(), String> = rt.block_on(async {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            use tokio::net::TcpStream;
+            use crate::network::transport;
+            use crate::network::relay::protocol::*;
+            use ed25519_dalek::{Signer as _, SigningKey};
+
+            async fn ecdh(stream: &mut TcpStream) -> Result<[u8; 32], String> {
+                let eph_sk = crate::crypto::random_x25519_scalar();
+                let eph_pk = crate::crypto::x25519_pk_from_sk(&eph_sk);
+                let mut peer = [0u8; 32];
+                stream.read_exact(&mut peer).await.map_err(|e| e.to_string())?;
+                stream.write_all(&eph_pk).await.map_err(|e| e.to_string())?;
+                let shared = x25519_dalek::x25519(*eph_sk, peer);
+                drop(eph_sk);
+                Ok(crate::crypto::kdf::derive_transport_key(&shared))
+            }
+
+            // Alice 连接 1：创建房间并进入 serve_room_member（收消息用）
+            // dispatch_room 读一帧 [CMD...], 路由到 handle_room_create_with_payload,
+            // 后者返回响应后进入 serve_room_member → 这个连接被用于收消息
+            tlog!("--- Alice conn1: create room ---");
+            let mut alice_rx = TcpStream::connect(("127.0.0.1", room_port)).await
+                .map_err(|e| format!("Alice rx connect: {e}"))?;
+            let alice_rx_tk = ecdh(&mut alice_rx).await?;
+            // 发送 CMD_ROOM_CREATE 帧
+            {
+                let mut frame = vec![CMD_ROOM_CREATE];
+                frame.extend_from_slice(&alice_peer_id);
+                frame.extend_from_slice(&room_id);
+                frame.extend_from_slice(&alice_pk);
+                frame.extend_from_slice(&create_token);
+                transport::send(&mut alice_rx, &alice_rx_tk, &frame).await
+                    .map_err(|e| format!("Alice send create: {e}"))?;
+            }
+            // 读取创建响应（handle_room_create_with_payload 先 send 后 serve）
+            let create_resp = transport::recv(&mut alice_rx, &alice_rx_tk).await
+                .map_err(|e| format!("Alice recv create resp: {e}"))?;
+            tlog!("Alice: create resp first byte={:02x} len={}",
+                create_resp.first().copied().unwrap_or(0xff), create_resp.len());
+            // 响应: [STATUS_OK][0,0 (port dummy)][pq_room_key:32]
+            // 之后 alice_rx 被 serve_room_member 接管，持续收转发的消息
+            assert_eq!(create_resp.first(), Some(&STATUS_OK), "Room create must succeed");
+            let _pq_room_key = &create_resp[3..35];
+            tlog!("Alice: room created, pq_room_key hash={}",
+                hex::encode(blake2::Blake2s256::digest(_pq_room_key))[..8].to_string());
+
+            // Alice 连接 2：用于发命令（发消息、生成邀请码）
+            tlog!("--- Alice conn2: command connection ---");
+            let mut alice_tx = TcpStream::connect(("127.0.0.1", room_port)).await
+                .map_err(|e| format!("Alice tx connect: {e}"))?;
+            let alice_tx_tk = ecdh(&mut alice_tx).await?;
+
+            // ── 生成邀请码 ──
+            // dispatch_room 消费第一帧 [CMD_INVITE_GEN, ...]
+            // handle_invite_gen 内部 recv 第二帧 [sender:32, room_id:32]
+            // 所以发两帧
+            tlog!("--- Alice: generate invite code ---");
+            {
+                let frame = vec![CMD_INVITE_GEN];
+                transport::send(&mut alice_tx, &alice_tx_tk, &frame).await
+                    .map_err(|e| format!("Alice send CMD_INVITE_GEN: {e}"))?;
+                // 第二帧: [sender:32][room_id:32]
+                let mut payload = Vec::with_capacity(64);
+                payload.extend_from_slice(&alice_peer_id);
+                payload.extend_from_slice(&room_id);
+                transport::send(&mut alice_tx, &alice_tx_tk, &payload).await
+                    .map_err(|e| format!("Alice send invite payload: {e}"))?;
+            }
+            // 读邀请码响应: [STATUS_OK][token:16]
+            let invite_resp = transport::recv(&mut alice_tx, &alice_tx_tk).await
+                .map_err(|e| format!("Alice recv invite resp: {e}"))?;
+            tlog!("Alice: invite resp first byte={:02x} len={}",
+                invite_resp.first().copied().unwrap_or(0xff), invite_resp.len());
+            assert_eq!(invite_resp.first(), Some(&STATUS_OK), "Invite gen must succeed");
+            assert!(invite_resp.len() >= 17, "Invite resp must have token");
+            let invite_token: [u8; 16] = invite_resp[1..17].try_into().unwrap();
+            tlog!("Alice: invite token={}", hex::encode(invite_token));
+
+            // ── Bob 连接并加入房间 ──
+            tlog!("--- Bob: join room ---");
+            let mut bob_rx = TcpStream::connect(("127.0.0.1", room_port)).await
+                .map_err(|e| format!("Bob rx connect: {e}"))?;
+            let bob_rx_tk = ecdh(&mut bob_rx).await?;
+
+            // dispatch 读一帧 [CMD_ROOM_JOIN, payload...]
+            // handle_room_join_with_payload 使用 payload（不额外 recv）
+            {
+                let mut frame = vec![CMD_ROOM_JOIN];
+                frame.extend_from_slice(&bob_peer_id);       // my_id [32]
+                frame.extend_from_slice(&room_id);           // room_id [32]
+                frame.extend_from_slice(&bob_pk);            // identity_pk [32]
+                frame.extend_from_slice(&invite_token);      // invite_token [16]
+                transport::send(&mut bob_rx, &bob_rx_tk, &frame).await
+                    .map_err(|e| format!("Bob send join: {e}"))?;
+            }
+            // 读加入响应: [STATUS_OK][history_count:2][pq_room_key:32]
+            let join_resp = transport::recv(&mut bob_rx, &bob_rx_tk).await
+                .map_err(|e| format!("Bob recv join resp: {e}"))?;
+            tlog!("Bob: join resp first byte={:02x} len={}",
+                join_resp.first().copied().unwrap_or(0xff), join_resp.len());
+            assert_eq!(join_resp.first(), Some(&STATUS_OK), "Bob join must succeed");
+            tlog!("Bob: joined room successfully");
+
+            // 读取历史消息（如果有，新房间没有历史）
+            if join_resp.len() >= 3 {
+                let history_count = u16::from_le_bytes(
+                    join_resp[1..3].try_into().unwrap_or([0, 0])
+                );
+                tlog!("Bob: history_count={}", history_count);
+                for i in 0..history_count {
+                    let _hist = transport::recv(&mut bob_rx, &bob_rx_tk).await
+                        .map_err(|e| format!("Bob recv history {i}: {e}"))?;
+                }
+            }
+
+            // Bob 也建一个发消息连接
+            tlog!("--- Bob: command connection ---");
+            let mut bob_tx = TcpStream::connect(("127.0.0.1", room_port)).await
+                .map_err(|e| format!("Bob tx connect: {e}"))?;
+            let _bob_tx_tk = ecdh(&mut bob_tx).await?;
+
+            // ── Alice 发 3 条消息 ──
+            // dispatch_room 对每个 CMD_ROOM_MSG 连接只处理一条消息就关闭连接
+            // 因此每条消息需要独立连接
+            tlog!("--- Alice sends 3 messages ---");
+            let alice_sk = SigningKey::from_bytes(&alice_id.to_seed());
+            for i in 1..=3 {
+                let msg_text = format!("Hello from Alice #{}", i);
+                let msg_bytes = msg_text.as_bytes();
+
+                // 构造签名载荷: sender || room_id || data
+                let mut sig_data = Vec::new();
+                sig_data.extend_from_slice(&alice_peer_id);
+                sig_data.extend_from_slice(&room_id);
+                sig_data.extend_from_slice(msg_bytes);
+                let sig = alice_sk.sign(&sig_data);
+
+                // 每条消息新建连接
+                let mut msg_conn = TcpStream::connect(("127.0.0.1", room_port)).await
+                    .map_err(|e| format!("Alice msg {i} connect: {e}"))?;
+                let msg_tk = ecdh(&mut msg_conn).await?;
+
+                // 发第一帧: CMD_ROOM_MSG
+                transport::send(&mut msg_conn, &msg_tk, &[CMD_ROOM_MSG]).await
+                    .map_err(|e| format!("Alice send CMD_ROOM_MSG {i}: {e}"))?;
+
+                // 发第二帧: sender[32] + room_id[32] + sig[64] + len[4] + data
+                let mut payload = Vec::new();
+                payload.extend_from_slice(&alice_peer_id);
+                payload.extend_from_slice(&room_id);
+                payload.extend_from_slice(&sig.to_bytes());
+                let data_len = u32::try_from(msg_bytes.len()).unwrap();
+                payload.extend_from_slice(&data_len.to_le_bytes());
+                payload.extend_from_slice(msg_bytes);
+                transport::send(&mut msg_conn, &msg_tk, &payload).await
+                    .map_err(|e| format!("Alice send msg payload {i}: {e}"))?;
+
+                // 读 ACK
+                let ack = transport::recv(&mut msg_conn, &msg_tk).await
+                    .map_err(|e| format!("Alice recv ack {i}: {e}"))?;
+                tlog!("Alice: msg {} ack={:02x}", i, ack.first().copied().unwrap_or(0xff));
+                assert_eq!(ack.first(), Some(&STATUS_OK), "Alice msg {i} ack must be OK");
+            }
+            tlog!("Alice: all 3 messages sent");
+
+            // ── Bob 收 3 条消息（通过 serve_room_member 的 raw 帧）──
+            // serve_room_member 通过 raw TCP 发 [len:4][data]
+            tlog!("--- Bob receives 3 messages ---");
+            for i in 1..=3 {
+                let mut len_buf = [0u8; 4];
+                bob_rx.read_exact(&mut len_buf).await
+                    .map_err(|e| format!("Bob read len {i}: {e}"))?;
+                let data_len = u32::from_le_bytes(len_buf) as usize;
+                let mut data = vec![0u8; data_len];
+                bob_rx.read_exact(&mut data).await
+                    .map_err(|e| format!("Bob read data {i}: {e}"))?;
+                let text = String::from_utf8_lossy(&data);
+                tlog!("Bob: received msg {}: {}", i, text);
+                assert_eq!(text, format!("Hello from Alice #{}", i), "Bob msg {i} content mismatch");
+            }
+            tlog!("Bob: all 3 messages received and verified");
+
+            // ── Alice 也建第二个房间 ──
+            // 但 run_room_process 只管理一个 room_id，要实现多房间需要用两个进程
+            // 这里简化：只测试一个房间的完整流程
+            tlog!("=== Single room multi-client test PASSED ===");
+
+            Ok(())
+        });
+
+        match test_result {
+            Ok(()) => tlog!("Two-client relay chat: ALL PASSED"),
+            Err(e) => {
+                tlog!("Two-client relay chat ERROR: {e}");
+                panic!("Two-client relay chat failed: {e}");
+            }
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        tlog!("=== TWO CLIENTS RELAY CHAT TEST COMPLETE ===");
+    }
 }

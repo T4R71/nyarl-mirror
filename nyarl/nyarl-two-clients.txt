@@ -1,0 +1,30 @@
+=== Two Clients Relay Chat Test ===
+Alice peer_id: 349e1203a4889084066f5d13453c96b2e51a8793832edfc594e52f7d4ef8d45e
+Bob peer_id:   fcdd7ce43a7d62e5d09590d91724d028f1bcbf118616c6187075c2800d53014f
+Create token: 42424242424242424242424242424242 (db=relay-room-a1a1a1a1)
+Room process started on port 39998
+--- Alice conn1: create room ---
+Alice: create resp first byte=00 len=35
+Alice: room created, pq_room_key hash=eebd90d9
+--- Alice conn2: command connection ---
+--- Alice: generate invite code ---
+Alice: invite resp first byte=00 len=17
+Alice: invite token=fbbbb56af61be26885dbabbaffd9e591
+--- Bob: join room ---
+Bob: join resp first byte=00 len=35
+Bob: joined room successfully
+Bob: history_count=0
+--- Bob: command connection ---
+--- Alice sends 3 messages ---
+Alice: msg 1 ack=00
+Alice: msg 2 ack=00
+Alice: msg 3 ack=00
+Alice: all 3 messages sent
+--- Bob receives 3 messages ---
+Bob: received msg 1: Hello from Alice #1
+Bob: received msg 2: Hello from Alice #2
+Bob: received msg 3: Hello from Alice #3
+Bob: all 3 messages received and verified
+=== Single room multi-client test PASSED ===
+Two-client relay chat: ALL PASSED
+=== TWO CLIENTS RELAY CHAT TEST COMPLETE ===
