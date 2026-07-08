@@ -114,7 +114,7 @@ fn main() {
     log!("Tokio 运行时已就绪");
 
     log!("进入异步初始化...");
-    let mut gui_app = rt.block_on(async {
+    let gui_app = rt.block_on(async {
         log!("[init] 加载配置...");
 
         // 始终后台启动 Tor（不阻塞，失败不报错）
@@ -139,42 +139,46 @@ fn main() {
             Err(_e) => { log!("[init] 无法打开存储"); std::process::exit(1); }
         };
         log!("[init] 存储已打开");
-        nyarl::store::config::init_db(storage.db.clone());
+        let storage_arc = std::sync::Arc::new(storage);
+        let ipc_storage = storage_arc.clone();
+        nyarl::store::config::init_db(storage_arc.clone());
 
         let (_dummy_tx, _dummy_rx) = tokio::sync::mpsc::unbounded_channel();
         let rt_handle = tokio::runtime::Handle::current();
-        let app = App::new_minimal(port, storage, std::path::PathBuf::from(&data_dir), _dummy_tx, rt_handle);
+        let app = App::new_minimal(port, storage_arc, std::path::PathBuf::from(&data_dir), _dummy_tx, rt_handle);
         log!("[init] 状态已创建");
-        app
+        (app, ipc_storage)
     });
 
+    let (mut gui_app, ipc_storage) = gui_app;
+
     // 启动 IPC 服务端（聊天子进程通信）
-    let db_for_ipc = gui_app.storage.as_ref().map(|s| s.db.clone());
-    let room_names: Vec<(String, String)> = gui_app.room.rooms.iter()
-        .map(|(rid, name)| (hex::encode(rid), name.clone()))
-        .collect();
-    match rt.block_on(nyarl::ipc::server::IpcServer::start_with_handler(
-        move |target: &str| -> (String, Vec<nyarl::app::Message>) {
-            let title = room_names.iter()
-                .find(|(rid_hex, _)| rid_hex == target).map_or_else(|| {
-                    let short = if target.len() > 12 { &target[..12] } else { target };
-                    format!("Nyarl - {short}")
-                }, |(_, name)| format!("Nyarl - {name}"));
-            let msgs = if let Some(ref db) = db_for_ipc {
-                if target.len() == 64 {
+    let ipc_result = {
+        let room_names: Vec<(String, String)> = gui_app.room.rooms.iter()
+            .map(|(rid, name)| (hex::encode(rid), name.clone()))
+            .collect();
+        rt.block_on(nyarl::ipc::server::IpcServer::start_with_handler(
+            move |target: &str| -> (String, Vec<nyarl::app::Message>) {
+                let title = room_names.iter()
+                    .find(|(rid_hex, _)| rid_hex == target).map_or_else(|| {
+                        let short = if target.len() > 12 { &target[..12] } else { target };
+                        format!("Nyarl - {short}")
+                    }, |(_, name)| format!("Nyarl - {name}"));
+                let msgs = if target.len() == 64 {
                     if let Ok(bytes) = hex::decode(target) {
                         if bytes.len() == 32 {
                             let mut arr = [0u8; 32];
                             arr.copy_from_slice(&bytes);
-                            nyarl::store::history::load_room_messages(db, &arr).unwrap_or_default()
+                            nyarl::store::history::load_room_messages(&ipc_storage, &arr).unwrap_or_default()
                         } else { vec![] }
                     } else { vec![] }
-                } else { vec![] }
-            } else { vec![] };
-            nyarl::dlog!("[IPC] on_hello target={} title={} msgs_count={}", target, title, msgs.len());
-            (title, msgs)
-        }
-    )) {
+                } else { vec![] };
+                nyarl::dlog!("[IPC] on_hello target={} title={} msgs_count={}", target, title, msgs.len());
+                (title, msgs)
+            }
+        ))
+    };
+    match ipc_result {
         Ok(ipc_server) => {
             log!("[IPC] 服务端已启动，端口: {}, token: {}", ipc_server.port, ipc_server.auth_token);
             gui_app.ipc_server = Some(ipc_server);
@@ -193,15 +197,15 @@ fn main() {
     let _rt_guard = rt;
 
     // 启动 OS 锁屏监听（后台线程）
-    if let Some(ref storage) = gui_app.storage {
-        let db = storage.db.clone();
+    {
         let on_lock = std::sync::Arc::new(move || {
             nyarl::auth::passphrase::screen_lock_wipe();
         });
-        let db_for_unlock = db.clone();
         let on_unlock = std::sync::Arc::new(move || {
-            if let Err(e) = nyarl::auth::passphrase::screen_unlock_restore(&db_for_unlock) {
-                nyarl::dlog!("[lock] restore failed: {e:?}");
+            if let Some(storage) = nyarl::store::config::get_db() {
+                if let Err(e) = nyarl::auth::passphrase::screen_unlock_restore(storage.as_ref()) {
+                    nyarl::dlog!("[lock] restore failed: {e:?}");
+                }
             }
         });
         nyarl::app::lock::start_lock_monitor(on_lock, on_unlock);
@@ -239,15 +243,15 @@ fn main() {
             tui_state.login.show_login = false;
             // 检查是否设置了 PIN
             if let Some(ref storage) = gui_app.storage {
-                if nyarl::auth::passphrase::has_pin(&storage.db) {
+                if nyarl::auth::passphrase::has_pin(storage) {
                     // 检查永久锁定
-                    if nyarl::auth::passphrase::is_pin_permanently_locked(&storage.db) {
+                    if nyarl::auth::passphrase::is_pin_permanently_locked(storage) {
                         gui_app.auth.pin_locked_permanent = true;
                         tui_state.login.show_login = true;
                         log!("[main] PIN 永久锁定，需要恢复");
                     } else {
                         // 检查临时锁定
-                        match nyarl::auth::passphrase::check_lockout(&storage.db, "pin") {
+                        match nyarl::auth::passphrase::check_lockout(storage, "pin") {
                             Ok(0) => {
                                 tui_state.dialogs.show_pin = true;
                             }

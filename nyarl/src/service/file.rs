@@ -62,7 +62,7 @@ pub fn send_file(app: &mut App, path: &str) {
         app.add_msg(MsgDir::System, "", "未配置中继服务器");
         return;
     }
-    let use_tor = app.storage.as_ref().is_some_and(|storage| crate::store::config::room_use_tor(&storage.db, &rid));
+    let use_tor = app.storage.as_ref().is_some_and(|storage| crate::store::config::room_use_tor(storage, &rid));
 
     // 获取当前 pq_room_key
     let Some(state) = app.room.room_keys.get(&rid) else { app.add_msg(MsgDir::System, "", "未加入该群组"); return; };
@@ -197,7 +197,7 @@ fn send_file_local(app: &mut App, path: &str, file_name: &str) {
     // 用 LocalFileStorage 存储
     let storage = LocalFileStorage::new(
         storage_dir(),
-        app.storage.as_ref().map(|s| s.db.clone()),
+        app.storage.as_ref().map(|s| &**s),
         data_key,
     );
 
@@ -307,7 +307,7 @@ pub fn list_room_files(app: &mut App) {
         };
         let storage = LocalFileStorage::new(
             storage_dir(),
-            app.storage.as_ref().map(|s| s.db.clone()),
+            app.storage.as_ref().map(|s| &**s),
             data_key,
         );
         let metas = storage.list_metas().unwrap_or_default();
@@ -324,7 +324,7 @@ pub fn list_room_files(app: &mut App) {
         app.add_msg(MsgDir::System, "", "未配置中继服务器");
         return;
     }
-    let use_tor = app.storage.as_ref().is_some_and(|storage| crate::store::config::room_use_tor(&storage.db, &rid));
+    let use_tor = app.storage.as_ref().is_some_and(|storage| crate::store::config::room_use_tor(storage, &rid));
     if let Some(ref tx) = app.net.cmd_tx {
         _ = tx.send(NetCmd::RoomFileList {
             relay,
@@ -351,7 +351,7 @@ pub fn download_file_chunk(app: &mut App, file_id_hex: &str, chunk_idx: u32) {
         app.add_msg(MsgDir::System, "", "未配置中继服务器");
         return;
     }
-    let use_tor = app.storage.as_ref().is_some_and(|storage| crate::store::config::room_use_tor(&storage.db, &rid));
+    let use_tor = app.storage.as_ref().is_some_and(|storage| crate::store::config::room_use_tor(storage, &rid));
     let file_id_bytes = match hex::decode(file_id_hex) {
         Ok(b) if b.len() == 16 => {
             let mut fid = [0u8; 16];
@@ -393,7 +393,7 @@ pub fn download_local_file(app: &mut App, file_id_hex: &str, name: &str) {
     // 用 LocalFileStorage 读取
     let storage = LocalFileStorage::new(
         storage_dir(),
-        app.storage.as_ref().map(|s| s.db.clone()),
+        app.storage.as_ref().map(|s| &**s),
         data_key,
     );
 
@@ -491,7 +491,7 @@ pub fn update_room_config(app: &mut App, config_json: &str) {
         app.add_msg(MsgDir::System, "", "未配置中继服务器");
         return;
     }
-    let use_tor = app.storage.as_ref().is_some_and(|storage| crate::store::config::room_use_tor(&storage.db, &rid));
+    let use_tor = app.storage.as_ref().is_some_and(|storage| crate::store::config::room_use_tor(storage, &rid));
     if let Some(ref tx) = app.net.cmd_tx {
         _ = tx.send(NetCmd::RoomConfigUpdate {
             relay,

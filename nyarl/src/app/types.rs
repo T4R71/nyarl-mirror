@@ -118,7 +118,7 @@ pub struct AppCfg {
 pub struct App {
     // 生命周期
     pub data_dir: PathBuf,
-    pub storage: Option<AppStorage>,
+    pub storage: Option<Arc<AppStorage>>,
     pub runtime: Option<tokio::runtime::Handle>,
     pub setup_pending: bool,
     pub(crate) setup_shared: Option<Arc<ParkingMutex<Option<SetupPayload>>>>,
@@ -134,7 +134,7 @@ pub struct App {
 }
 
 pub(crate) struct SetupPayload {
-    pub(crate) storage: Option<AppStorage>,
+    pub(crate) storage: Option<Arc<AppStorage>>,
     pub(crate) runtime: Option<tokio::runtime::Handle>,
     pub(crate) cmd_tx: Option<mpsc::UnboundedSender<NetCmd>>,
     pub(crate) event_rx: Option<mpsc::UnboundedReceiver<NetEvent>>,
@@ -151,7 +151,7 @@ pub(crate) struct SetupPayload {
 impl SetupPayload {
     pub(crate) fn success(tuple: AppInitResult) -> Self {
         Self {
-            storage: Some(tuple.0), runtime: tuple.1, cmd_tx: Some(tuple.2), event_rx: Some(tuple.3),
+            storage: Some(Arc::new(tuple.0)), runtime: tuple.1, cmd_tx: Some(tuple.2), event_rx: Some(tuple.3),
             peer_id_hex: tuple.4, safety_code: tuple.5, identity_pk_hex: tuple.6,
             identity_pk_bytes: tuple.7, messages: tuple.8,
             error: None,
@@ -159,7 +159,7 @@ impl SetupPayload {
             is_first: false,
         }
     }
-    pub(crate) fn error_with(storage: Option<AppStorage>, runtime: Option<tokio::runtime::Handle>, e: String) -> Self {
+    pub(crate) fn error_with(storage: Option<Arc<AppStorage>>, runtime: Option<tokio::runtime::Handle>, e: String) -> Self {
         Self {
             storage, runtime, cmd_tx: None, event_rx: None,
             peer_id_hex: String::new(), safety_code: String::new(),

@@ -7,6 +7,7 @@ use crate::app::types::Message;
 use fjall::Readable;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 pub(crate) fn now_time() -> String {
     let t = std::time::SystemTime::now()
@@ -72,9 +73,14 @@ pub(crate) fn load_rooms_from_disk_raw(storage: &AppStorage) -> Vec<([u8; 32], M
     let mut rooms = Vec::new();
     let items: Vec<(Vec<u8>, Vec<u8>)> = match AppStorage::ks_read(&storage.db, &storage.rooms_ks, |s, ks| {
         Ok(s.iter(ks)
-            .filter_map(|item| item.ok())
-            .filter(|item| item.key().starts_with(b"room:state:"))
-            .map(|item| (item.key().to_vec(), item.value().to_vec()))
+            .filter_map(|item| {
+                if let Ok((k, v)) = item.into_inner() {
+                    if k.starts_with(b"room:state:") {
+                        return Some((k.to_vec(), v.to_vec()));
+                    }
+                }
+                None
+            })
             .collect())
     }) {
         Ok(v) => v,
@@ -107,9 +113,14 @@ pub(crate) fn load_peer_kps_from_disk(storage: &AppStorage) -> HashMap<String, V
     let mut kps = HashMap::new();
     let items: Vec<(Vec<u8>, Vec<u8>)> = match AppStorage::ks_read(&storage.db, &storage.peers_ks, |s, ks| {
         Ok(s.iter(ks)
-            .filter_map(|item| item.ok())
-            .filter(|item| item.key().starts_with(b"peer_kp:"))
-            .map(|item| (item.key().to_vec(), item.value().to_vec()))
+            .filter_map(|item| {
+                if let Ok((k, v)) = item.into_inner() {
+                    if k.starts_with(b"peer_kp:") {
+                        return Some((k.to_vec(), v.to_vec()));
+                    }
+                }
+                None
+            })
             .collect())
     }) {
         Ok(v) => v,
@@ -128,7 +139,7 @@ fn load_history_from_disk(_storage: &AppStorage) -> Vec<Message> {
 }
 
 pub(crate) fn setup_identity_and_network(
-    storage: AppStorage,
+    storage: Arc<AppStorage>,
     port: u16,
     _data_dir: PathBuf,
     runtime: Option<tokio::runtime::Handle>,
@@ -147,8 +158,8 @@ pub(crate) fn setup_identity_and_network(
     let identity_pk_hex = hex::encode(identity.verifying_key.as_bytes());
     let identity_pk_bytes = *identity.verifying_key.as_bytes();
 
-    let db_arc = std::sync::Arc::new(storage.db.clone());
-    let prekey_pool = PreKeyPool::with_db(5, Some(db_arc)).map_err(|e| format!("Prekey: {e:?}"))?;
+    let storage_arc = storage.clone();
+    let prekey_pool = PreKeyPool::with_db(5, Some(storage_arc)).map_err(|e| format!("Prekey: {e:?}"))?;
 
     let _guard = runtime.as_ref().ok_or("Runtime unavailable")?.enter();
     let (cmd_tx, event_rx) = P2PNode::spawn(identity, prekey_pool);
@@ -156,5 +167,5 @@ pub(crate) fn setup_identity_and_network(
 
     let messages = load_history_from_disk(&storage);
 
-    Ok((storage, runtime, cmd_tx, event_rx, peer_id_hex, safety_code, identity_pk_hex, identity_pk_bytes, messages))
+    Ok(((*storage).clone(), runtime, cmd_tx, event_rx, peer_id_hex, safety_code, identity_pk_hex, identity_pk_bytes, messages))
 }
