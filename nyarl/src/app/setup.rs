@@ -228,7 +228,7 @@ impl App {
             self.net.identity_loaded = true;
 
             // 从磁盘恢复 MLS 房间状态和对端 KeyPackage
-            if let Some(ref storage) = self.storage {
+            let (room_count, kp_count, has_default, default_room_error) = if let Some(ref storage) = self.storage {
                 crate::dlog!("[room-load] loading rooms from disk...");
                 let rooms = load_rooms_from_disk_raw(storage);
                 let peer_kps = load_peer_kps_from_disk(storage);
@@ -252,6 +252,7 @@ impl App {
                 // 确保默认群组存在
                 let has_default = self.room.rooms.iter().any(|(rid, _)| *rid == default_rid);
                 crate::dlog!("[room-load] has_default_room={}, room_count={}", has_default, self.room.rooms.len());
+                let mut default_room_error = None;
                 if !has_default {
                     crate::dlog!("[room-load] creating default room...");
                     match MlsGroupState::create(default_rid.to_vec(), l10n::tr("room_local"), 0, false) {
@@ -274,28 +275,39 @@ impl App {
                             self.room.rooms.push((default_rid, l10n::tr("room_local").to_owned()));
                         }
                         Err(e) => {
-                            self.add_msg(MsgDir::System, "", &l10n::tr_fmt1("msg_default_room_failed", &format!("{e:?}")));
+                            default_room_error = Some(l10n::tr_fmt1("msg_default_room_failed", &format!("{e:?}")));
                         }
                     }
                 }
 
                 // Load room messages into cache for all rooms
+                let mut loaded_msgs: Vec<([u8; 32], Vec<Message>)> = Vec::new();
                 for &(rid, _) in &self.room.rooms {
                     if let Ok(msgs) = crate::store::history::load_room_messages(storage, &rid) {
                         if !msgs.is_empty() {
                             crate::dlog!("[room-load] loaded {} messages for room {}", msgs.len(), hex::encode(rid));
-                            self.room.message_cache.insert(rid, msgs);
+                            loaded_msgs.push((rid, msgs));
                         }
                     }
                 }
-
-                if room_count > 0 || has_default {
-                    self.add_msg(MsgDir::System, "", &l10n::tr_fmt1("msg_restored_rooms", &self.room.rooms.len()));
+                for (rid, msgs) in loaded_msgs {
+                    self.room.message_cache.insert(rid, msgs);
                 }
-                if kp_count > 0 {
-                    self.add_msg(MsgDir::System, "", &l10n::tr_fmt1("msg_restored_kp", &kp_count));
+
+                (room_count, kp_count, has_default, default_room_error)
+            } else {
+                (0usize, 0usize, false, None)
+            };
+
+            if let Some(err_msg) = default_room_error {
+                self.add_msg(MsgDir::System, "", &err_msg);
             }
-        }
+            if room_count > 0 || has_default {
+                self.add_msg(MsgDir::System, "", &l10n::tr_fmt1("msg_restored_rooms", &room_count));
+            }
+            if kp_count > 0 {
+                self.add_msg(MsgDir::System, "", &l10n::tr_fmt1("msg_restored_kp", &kp_count));
+            }
 
             // 加载自我便签（永久保存，无上限）
             if let Some(ref storage) = self.storage {

@@ -31,6 +31,7 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
             let real_pk = match ed25519_dalek::VerifyingKey::from_bytes(&peer_pk) { Ok(k) => k, Err(_) => return, };
             let safety_code = crate::crypto::identity::Identity::safety_code(&real_pk);
             // 检查密钥是否变化（MITM 检测）
+            let mut mitm_warnings: Vec<String> = Vec::new();
             if let Some(ref storage) = app.storage {
                 let peer_pk_key = format!("peer_pk:{peer_id_hex}");
                 let stored_pk = AppStorage::ks_read(&storage.db, &storage.auth_ks, |snap, ks| {
@@ -40,7 +41,7 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
                 }).ok().flatten();
                 match stored_pk {
                     Some(ref spk) if spk.as_slice() != &peer_pk[..] => {
-                        app.add_msg(MsgDir::System, "", &format!("⚠️ WARNING: {}'s identity key has CHANGED! Possible MITM attack!", &peer_id_hex[..12]));
+                        mitm_warnings.push(format!("⚠️ WARNING: {}'s identity key has CHANGED! Possible MITM attack!", &peer_id_hex[..12]));
                         _ = AppStorage::ks_write(&storage.db, &storage.auth_ks, |tx, ks| {
                             tx.insert(ks, peer_pk_key.as_bytes(), &peer_pk);
                             Ok(())
@@ -51,11 +52,14 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
                             tx.insert(ks, peer_pk_key.as_bytes(), &peer_pk);
                             Ok(())
                         });
-                        app.add_msg(MsgDir::System, "", &crate::ui::l10n::tr_fmt1("new_peer", &&peer_id_hex[..12]));
-                        app.add_msg(MsgDir::System, "", &format!("Safety code: {safety_code}"));
+                        mitm_warnings.push(crate::ui::l10n::tr_fmt1("new_peer", &&peer_id_hex[..12]));
+                        mitm_warnings.push(format!("Safety code: {safety_code}"));
                     }
                     _ => {}
                 }
+            }
+            for w in mitm_warnings {
+                app.add_msg(MsgDir::System, "", &w);
             }
             // 自动发送 MLS KeyPackage（确定性选择：取 room_id 最小的房间的 KP）
             let kp_to_send = app.room.room_keys.iter()
