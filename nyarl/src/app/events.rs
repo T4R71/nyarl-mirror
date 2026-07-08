@@ -43,13 +43,13 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
                     Some(ref spk) if spk.as_slice() != &peer_pk[..] => {
                         mitm_warnings.push(format!("⚠️ WARNING: {}'s identity key has CHANGED! Possible MITM attack!", &peer_id_hex[..12]));
                         _ = AppStorage::ks_write(&storage.db, &storage.auth_ks, |tx, ks| {
-                            tx.insert(ks, peer_pk_key.as_bytes(), &peer_pk);
+                            tx.insert(ks, peer_pk_key.as_bytes(), peer_pk);
                             Ok(())
                         });
                     }
                     None => {
                         _ = AppStorage::ks_write(&storage.db, &storage.auth_ks, |tx, ks| {
-                            tx.insert(ks, peer_pk_key.as_bytes(), &peer_pk);
+                            tx.insert(ks, peer_pk_key.as_bytes(), peer_pk);
                             Ok(())
                         });
                         mitm_warnings.push(crate::ui::l10n::tr_fmt1("new_peer", &&peer_id_hex[..12]));
@@ -196,7 +196,12 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
                     if let Some(ref storage) = app.storage {
                         let rid = room_id;
                         let m = msg.clone();
-                        _ = crate::store::history::append_message(storage, &m, &rid);
+                        if let Err(e) = crate::store::history::append_message(storage, &m, &rid) {
+                            crate::dlog!("[history] append failed: {:?}", e);
+                            if matches!(e, crate::error::PqcError::Locked) {
+                                app.add_msg(MsgDir::System, "", crate::ui::l10n::tr("msg_history_locked"));
+                            }
+                        }
                     }
                     if let Some(ref storage) = app.storage {
                         if let Some(state) = app.room.room_keys.get(&room_id) {

@@ -97,7 +97,12 @@ pub fn send_room_msg(app: &mut App, content: &str) {
                         if let Some(ref storage) = app.storage {
                             let rid_copy = rid;
                             let msg_copy = msg.clone();
-                            _ = crate::store::history::append_message(storage, &msg_copy, &rid_copy);
+                            if let Err(e) = crate::store::history::append_message(storage, &msg_copy, &rid_copy) {
+                                crate::dlog!("[history] room append failed: {:?}", e);
+                                if matches!(e, crate::error::PqcError::Locked) {
+                                    app.add_msg(MsgDir::System, "", crate::ui::l10n::tr("msg_history_locked"));
+                                }
+                            }
                         }
 
                         if is_local {

@@ -425,6 +425,7 @@ static TRANSLATIONS_ZH: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "msg_local_room_keep" => "本地群组不可删除",
     "msg_left_room" => "已退出房间: {}",
     "msg_download_start" => "开始下载: {}",
+    "msg_history_locked" => "消息未加密存储：密钥未解锁",
 
     // ── 命令用法 ──
     "cmd_usage_connect" => "用法: /connect <邀请码>",
@@ -882,6 +883,7 @@ static TRANSLATIONS_EN: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "msg_local_room_keep" => "Local room cannot be deleted",
     "msg_left_room" => "Left room: {}",
     "msg_download_start" => "Downloading: {}",
+    "msg_history_locked" => "Messages not encrypted: key locked",
 
     // ── 命令用法 ──
     "cmd_usage_connect" => "Usage: /connect <invite-code>",

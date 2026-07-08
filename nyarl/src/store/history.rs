@@ -14,8 +14,6 @@ use fjall::Readable;
 use hkdf::Hkdf;
 use sha2::Sha256;
 
-
-
 static CACHED_HKDF: OnceLock<Hkdf<Sha256>> = OnceLock::new();
 
 /// 获取缓存的 HKDF 实例（从 `data_key` 提取，只做一次）
@@ -49,7 +47,7 @@ fn scan_history_prefix(storage: &AppStorage, prefix: &[u8]) -> KvResult {
         let items: Vec<(Vec<u8>, Vec<u8>)> = s.prefix(ks, prefix)
             .map(|item| -> Result<_, PqcError> {
                 let (k, v) = item.into_inner().map_err(|e| PqcError::Storage(format!("iter: {e}")))?;
-                Ok((k.to_vec(), v.to_vec()))
+                Ok((k.as_ref().to_vec(), v.as_ref().to_vec()))
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(items)
@@ -62,7 +60,7 @@ fn scan_notes_prefix(storage: &AppStorage, prefix: &[u8]) -> KvResult {
         let items: Vec<(Vec<u8>, Vec<u8>)> = s.prefix(ks, prefix)
             .map(|item| -> Result<_, PqcError> {
                 let (k, v) = item.into_inner().map_err(|e| PqcError::Storage(format!("iter: {e}")))?;
-                Ok((k.to_vec(), v.to_vec()))
+                Ok((k.as_ref().to_vec(), v.as_ref().to_vec()))
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(items)
@@ -79,12 +77,14 @@ fn scan_notes_prefix(storage: &AppStorage, prefix: &[u8]) -> KvResult {
 ///
 /// 当数据库返回的序列号长度不足 8 字节时 panic。
 pub fn append_message(storage: &AppStorage, msg: &Message, room_id: &[u8; 32]) -> Result<(), PqcError> {
+    let room_hex = hex::encode(room_id);
+
     let key = derive_history_key(room_id)?;
+
     let json = serde_json::to_string(msg)
         .map_err(|e| PqcError::Format(format!("JSON 序列化失败: {e}")))?;
     let encrypted = sealed_box::seal(&key, json.as_bytes());
 
-    let room_hex = hex::encode(room_id);
     let counter_key = format!("history:next_seq:{room_hex}");
     let prefix = format!("history:msg:{room_hex}:");
 
@@ -96,12 +96,14 @@ pub fn append_message(storage: &AppStorage, msg: &Message, room_id: &[u8; 32]) -
         Some(v) if v.len() >= 8 => u64::from_le_bytes(v.get(..8).ok_or(PqcError::Storage("seq conversion".into()))?.try_into().map_err(|e: std::array::TryFromSliceError| PqcError::Storage(format!("seq conversion: {e}")))?).checked_add(1).expect("seq overflow"),
         _ => 0,
     };
+
     AppStorage::ks_write(&storage.db, &storage.history_ks, |tx, ks| {
         tx.insert(ks, counter_key.as_bytes(), seq.to_le_bytes());
         Ok(())
     })?;
 
     let msg_key = format!("{prefix}:{seq}");
+
     AppStorage::ks_write(&storage.db, &storage.history_ks, |tx, ks| {
         tx.insert(ks, msg_key.as_bytes(), &encrypted);
         Ok(())
@@ -214,6 +216,7 @@ pub fn load_notes(storage: &AppStorage) -> Result<Vec<Message>, PqcError> {
 /// 当前缀切割失败时 panic。
 pub fn load_room_messages(storage: &AppStorage, room_id: &[u8; 32]) -> Result<Vec<Message>, PqcError> {
     let room_hex = hex::encode(room_id);
+
     let prefix = format!("history:msg:{room_hex}:");
     let prefix_bytes = prefix.as_bytes().to_vec();
 
@@ -224,7 +227,11 @@ pub fn load_room_messages(storage: &AppStorage, room_id: &[u8; 32]) -> Result<Ve
         if let Ok(seq_str) = String::from_utf8(seq_part.to_vec()) {
             if let Ok(seq) = seq_str.parse::<u64>() {
                 entries.push((seq, v.clone()));
+            } else {
+                crate::dlog!("[history] parse seq failed for key {:?}", seq_part);
             }
+        } else {
+            crate::dlog!("[history] utf8 parse failed for seq_part");
         }
     }
     entries.sort_by_key(|(seq, _)| *seq);
