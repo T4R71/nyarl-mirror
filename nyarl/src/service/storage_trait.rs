@@ -2,10 +2,16 @@
 //!
 //! 定义 `FileStorage` trait + `FileMeta` 共享类型 + `LocalFileStorage` 本地实现。
 
-use std::path::{Path, PathBuf};
-use serde::{Serialize, Deserialize};
 use crate::crypto::sealed_box;
 use crate::error::PqcError;
+use crate::store::storage::AppStorage;
+use fjall::Readable;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+const fn default_file_meta_completed() -> bool {
+    true
+}
 
 /// 文件元数据（已添加 `chunk_size` 字段）
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -17,9 +23,11 @@ pub struct FileMeta {
     pub chunk_size: u32,
     pub ts: u64,
     pub uploader: String,
-    pub wrapped_key: String,  // base64 编码的 sealed_box(file_key)
+    pub wrapped_key: String, // base64 编码的 sealed_box(file_key)
     #[serde(default)]
-    pub root_hash: Option<String>,  // hex(BLAKE2b-512→32)，可选（向后兼容）
+    pub root_hash: Option<String>, // hex(BLAKE2b-512→32)
+    #[serde(default = "default_file_meta_completed")]
+    pub completed: bool,
 }
 
 /// 统一文件存储 trait（同步，因为本地磁盘 I/O 不需要 async）
@@ -66,7 +74,12 @@ pub trait FileStorage: Send + Sync {
     /// # Errors
     ///
     /// 存储操作失败时返回 `PqcError`。
-    fn begin_write(&self, file_id: &[u8; 16], total_chunks: u32, root_hash: &[u8; 32]) -> Result<(), PqcError> {
+    fn begin_write(
+        &self,
+        file_id: &[u8; 16],
+        total_chunks: u32,
+        root_hash: &[u8; 32],
+    ) -> Result<(), PqcError> {
         let dir = self.root_dir().join(hex::encode(file_id));
         crate::crypto::file_integrity::begin_write(&dir, total_chunks, root_hash)
     }
@@ -91,24 +104,27 @@ pub trait FileStorage: Send + Sync {
 }
 
 /// 本地文件存储：`{root_dir}/{file_id_hex}/chunk_NNNN`
-pub struct LocalFileStorage {
+pub struct LocalFileStorage<'a> {
     root_dir: PathBuf,
-    /// 元数据存储方式（由构造时决定：sled 或加密 JSON）
-    /// 简化：使用传入的 sled Db 引用（可选）
-    db: Option<sled::Db>,
+    /// 元数据存储方式（使用 AppStorage 统一管理，可选）
+    storage: Option<&'a AppStorage>,
     /// 加密密钥（用于元数据加密）
     encryption_key: [u8; 32],
 }
 
-impl LocalFileStorage {
+impl<'a> LocalFileStorage<'a> {
     /// 创建本地文件存储
     /// - `root_dir`: 下载根目录（用户可配置）
-    /// - db: sled 数据库引用（用于存储元数据）
+    /// - storage: AppStorage 引用（用于存储元数据）
     /// - `encryption_key`: 元数据加密密钥（来自 `data_key`）
-    pub fn new<P: Into<PathBuf>>(root_dir: P, db: Option<sled::Db>, encryption_key: [u8; 32]) -> Self {
+    pub fn new<P: Into<PathBuf>>(
+        root_dir: P,
+        storage: Option<&'a AppStorage>,
+        encryption_key: [u8; 32],
+    ) -> Self {
         Self {
             root_dir: root_dir.into(),
-            db,
+            storage,
             encryption_key,
         }
     }
@@ -119,20 +135,21 @@ impl LocalFileStorage {
     }
 }
 
-impl FileStorage for LocalFileStorage {
+impl<'a> FileStorage for LocalFileStorage<'a> {
     /// 保存文件元数据
     /// # Errors
     ///
     /// 存储操作失败时返回 `PqcError`。
     fn save_meta(&self, meta: &FileMeta) -> Result<(), PqcError> {
-        if let Some(ref db) = self.db {
+        if let Some(storage) = self.storage {
             let json = serde_json::to_string(meta)
                 .map_err(|e| PqcError::Format(format!("序列化 FileMeta: {e}")))?;
             let encrypted = sealed_box::seal(&self.encryption_key, json.as_bytes());
             let key = format!("local_file:{}", meta.file_id_hex);
-            db.insert(key.as_bytes(), encrypted)
-                .map_err(|e| PqcError::Storage(format!("sled insert: {e}")))?;
-            db.flush()?;
+            AppStorage::ks_write(&storage.db, &storage.config_ks, |tx, ks| {
+                tx.insert(ks, key.as_bytes(), &encrypted);
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -143,11 +160,23 @@ impl FileStorage for LocalFileStorage {
     /// 存储操作失败时返回 `PqcError`。
     fn list_metas(&self) -> Result<Vec<FileMeta>, PqcError> {
         let mut metas = Vec::new();
-        if let Some(ref db) = self.db {
-            for (_key, val) in db.scan_prefix(b"local_file:").flatten() {
-                if let Ok(plain) = sealed_box::open(&self.encryption_key, &val) {
+        if let Some(storage) = self.storage {
+            let items = AppStorage::ks_read(&storage.db, &storage.config_ks, |s, ks| {
+                s.prefix(ks, b"local_file:")
+                    .map(|item| -> Result<_, PqcError> {
+                        let (_k, v) = item
+                            .into_inner()
+                            .map_err(|e| PqcError::Storage(format!("iter: {e}")))?;
+                        Ok(v.to_vec())
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })?;
+            for val in &items {
+                if let Ok(plain) = sealed_box::open(&self.encryption_key, val) {
                     if let Ok(meta) = serde_json::from_slice::<FileMeta>(&plain) {
-                        metas.push(meta);
+                        if meta.completed {
+                            metas.push(meta);
+                        }
                     }
                 }
             }
@@ -162,11 +191,14 @@ impl FileStorage for LocalFileStorage {
     /// 存储操作失败时返回 `PqcError`。
     fn get_meta(&self, file_id: &[u8; 16]) -> Result<Option<FileMeta>, PqcError> {
         let id_hex = hex::encode(file_id);
-        if let Some(ref db) = self.db {
+        if let Some(storage) = self.storage {
             let key = format!("local_file:{id_hex}");
-            if let Some(val) = db.get(key.as_bytes())
-                .map_err(|e| PqcError::Storage(format!("sled get: {e}")))?
-            {
+            let val = AppStorage::ks_read(&storage.db, &storage.config_ks, |s, ks| {
+                Ok(s.get(ks, key.as_bytes())
+                    .map_err(|e| PqcError::Storage(format!("get: {e}")))?
+                    .map(|v| v.to_vec()))
+            })?;
+            if let Some(val) = val {
                 let plain = sealed_box::open(&self.encryption_key, &val)?;
                 let meta = serde_json::from_slice::<FileMeta>(&plain)
                     .map_err(|e| PqcError::Format(format!("解析 FileMeta: {e}")))?;
@@ -182,11 +214,11 @@ impl FileStorage for LocalFileStorage {
     /// 存储操作失败时返回 `PqcError`。
     fn write_chunk(&self, file_id: &[u8; 16], chunk_idx: u32, data: &[u8]) -> Result<(), PqcError> {
         let dir = self.file_dir(file_id);
-        std::fs::create_dir_all(&dir)
-            .map_err(PqcError::Io)?;
+        std::fs::create_dir_all(&dir).map_err(PqcError::Io)?;
         let path = dir.join(format!("chunk_{chunk_idx:04}"));
-        std::fs::write(&path, data)
-            .map_err(PqcError::Io)?;
+        let tmp_path = dir.join(format!("chunk_{chunk_idx:04}.tmp"));
+        std::fs::write(&tmp_path, data).map_err(PqcError::Io)?;
+        std::fs::rename(&tmp_path, &path).map_err(PqcError::Io)?;
         Ok(())
     }
 
@@ -196,8 +228,7 @@ impl FileStorage for LocalFileStorage {
     /// 存储操作失败时返回 `PqcError`。
     fn read_chunk(&self, file_id: &[u8; 16], chunk_idx: u32) -> Result<Vec<u8>, PqcError> {
         let path = self.file_dir(file_id).join(format!("chunk_{chunk_idx:04}"));
-        std::fs::read(&path)
-            .map_err(PqcError::Io)
+        std::fs::read(&path).map_err(PqcError::Io)
     }
 
     /// 列出已接收的分块索引（断点续传用）
@@ -210,9 +241,7 @@ impl FileStorage for LocalFileStorage {
             return Ok(Vec::new());
         }
         let mut chunks = Vec::new();
-        for entry in std::fs::read_dir(&dir)
-            .map_err(PqcError::Io)?.flatten()
-        {
+        for entry in std::fs::read_dir(&dir).map_err(PqcError::Io)?.flatten() {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
             if let Some(stripped) = name_str.strip_prefix("chunk_") {
@@ -231,16 +260,17 @@ impl FileStorage for LocalFileStorage {
     /// 存储操作失败时返回 `PqcError`。
     fn delete_file(&self, file_id: &[u8; 16]) -> Result<(), PqcError> {
         // 删除元数据
-        if let Some(ref db) = self.db {
+        if let Some(storage) = self.storage {
             let key = format!("local_file:{}", hex::encode(file_id));
-            _ = db.remove(key.as_bytes());
-            _ = db.flush();
+            AppStorage::ks_write(&storage.db, &storage.config_ks, |tx, ks| {
+                tx.remove(ks, key.as_bytes());
+                Ok(())
+            })?;
         }
         // 删除分块目录
         let dir = self.file_dir(file_id);
         if dir.exists() {
-            std::fs::remove_dir_all(&dir)
-                .map_err(PqcError::Io)?;
+            std::fs::remove_dir_all(&dir).map_err(PqcError::Io)?;
         }
         Ok(())
     }

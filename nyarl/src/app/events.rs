@@ -3,6 +3,7 @@ use crate::app::types::{App, FileReceive, MsgDir};
 use crate::network::node::{NetEvent, UserMsg};
 use crate::store::storage::AppStorage;
 use fjall::Readable;
+use subtle::ConstantTimeEq as _;
 
 /// Handle network events from the P2P node
 pub fn handle_net_event(app: &mut App, evt: NetEvent) {
@@ -141,17 +142,10 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
                 std::fs::read_to_string(out_dir.join(format!("{name}.nyarl.manifest")))
             {
                 if let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&manifest_json) {
-                    if manifest
-                        .get("merkle_root")
-                        .expect("manifest has merkle_root")
-                        .as_str()
+                    if manifest.get("merkle_root").and_then(|v| v.as_str())
                         == Some(&hex::encode(merkle_root))
                     {
-                        if let Some(chunks) = manifest
-                            .get("received")
-                            .expect("manifest has received")
-                            .as_array()
-                        {
+                        if let Some(chunks) = manifest.get("received").and_then(|v| v.as_array()) {
                             for c in chunks {
                                 if let Some(idx) = c.as_u64() {
                                     received_chunks.push(u32::try_from(idx).unwrap_or(u32::MAX));
@@ -212,8 +206,18 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
             ..
         } => {
             if let Some(ref mut fr) = app.ui.file_rx {
+                let computed_leaf = crate::crypto::file_integrity::leaf_hash(&data);
+                if !bool::from(computed_leaf.ct_eq(&leaf_hash)) {
+                    app.ui.file_rx = None;
+                    app.add_msg(
+                        MsgDir::System,
+                        "",
+                        &format!("❌ Chunk {chunk_idx} leaf hash mismatch!"),
+                    );
+                    return;
+                }
                 if !crate::crypto::file_integrity::verify_merkle_chunk(
-                    &leaf_hash,
+                    &computed_leaf,
                     &proof,
                     chunk_idx,
                     &fr.merkle_root,

@@ -972,6 +972,7 @@ async fn dispatch_room(
                 tk,
                 payload,
                 &rooms,
+                db,
                 rk,
             )
             .await?
@@ -992,11 +993,11 @@ async fn dispatch_room(
                 .await?
         }
         CMD_FILE_DOWNLOAD => {
-            crate::network::relay::file::handle_file_download(&mut stream, tk, payload, &rooms, rk)
+            crate::network::relay::file::handle_file_download(&mut stream, tk, payload, &rooms, db, rk)
                 .await?
         }
         CMD_FILE_RESUME => {
-            crate::network::relay::file::handle_file_resume(&mut stream, tk, payload, &rooms)
+            crate::network::relay::file::handle_file_resume(&mut stream, tk, payload, &rooms, db, rk)
                 .await?
         }
         CMD_FILE_DELETE => {
