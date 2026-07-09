@@ -1,16 +1,22 @@
 //! 所有测试场景实现
 
 use std::sync::Arc;
+use std::sync::{Mutex as StdMutex, OnceLock};
 use tokio::sync::Mutex;
 
 #[derive(Debug, Clone, serde::Serialize)]
-pub struct TestResult {
+pub(crate) struct TestResult {
     pub name: String,
     pub passed: bool,
     pub detail: String,
 }
 
-pub type Results = Arc<Mutex<Vec<TestResult>>>;
+pub(crate) type Results = Arc<Mutex<Vec<TestResult>>>;
+
+const ROOM_PORT_REGISTRY_SIZE: u16 = 16;
+
+static RELAY_FINGERPRINTS: OnceLock<StdMutex<std::collections::HashMap<u16, Fingerprint>>> =
+    OnceLock::new();
 
 macro_rules! test {
     ($results:expr, $name:expr, $block:expr) => {{
@@ -34,15 +40,20 @@ macro_rules! test {
 
 // ── 测试辅助 ──
 
-use crate::process::{nyarl_bin_path, open_relay_db, CMD_ROOM_JOIN, STATUS_ERR, STATUS_OK};
+use crate::process::{
+    nyarl_bin_path, open_relay_db, CMD_ROOM_JOIN, STATUS_ERR, STATUS_OK,
+};
 use crate::relay::{
     ecdh_handshake, file_delete, file_download, file_list, file_resume, file_upload_data,
     file_upload_done, file_upload_init, generate_identity, invite_gen, recv_frame, recv_raw_msg,
     relay_create_room, relay_create_room_with_config, relay_query_room, room_join, room_send_msg,
-    send_frame, sign, sign_relay_command,
+    send_frame, sign, sign_relay_command, AnyStream, DriverStream,
 };
 use blake2::Digest;
+use nyarl::format::{format_room_create_code, format_room_invite_code, parse_room_invite};
+use nyarl::network::tls::{connect_tls_pinned, format_fingerprint_hex, Fingerprint, TlsCertIdentity};
 use rand::RngCore;
+use sha2::{Digest as Sha2Digest, Sha256};
 
 /// 管理一个中继测试实例的声明周期
 struct RelayInstance {
@@ -66,6 +77,66 @@ impl Drop for RelayInstance {
 
 fn room_port_base(manager_port: u16) -> u16 {
     10_000u16.saturating_add((manager_port % 3000).saturating_mul(16))
+}
+
+fn relay_fingerprint_registry() -> &'static StdMutex<std::collections::HashMap<u16, Fingerprint>> {
+    RELAY_FINGERPRINTS.get_or_init(|| StdMutex::new(std::collections::HashMap::new()))
+}
+
+fn register_relay_fingerprint(manager_port: u16, fingerprint: Fingerprint) -> Result<(), String> {
+    let room_base = room_port_base(manager_port);
+    let mut registry = relay_fingerprint_registry()
+        .lock()
+        .map_err(|_| "relay fingerprint registry poisoned".to_string())?;
+    registry.insert(manager_port, fingerprint);
+    for room_port in room_base..room_base.saturating_add(ROOM_PORT_REGISTRY_SIZE) {
+        registry.insert(room_port, fingerprint);
+    }
+    Ok(())
+}
+
+fn relay_fingerprint_for_port(port: u16) -> Result<Fingerprint, String> {
+    relay_fingerprint_registry()
+        .lock()
+        .map_err(|_| "relay fingerprint registry poisoned".to_string())?
+        .get(&port)
+        .copied()
+        .ok_or_else(|| format!("missing relay fingerprint for port {port}"))
+}
+
+fn read_relay_fingerprint(dir: &str) -> Result<Fingerprint, String> {
+    let cert_path = std::path::Path::new(dir)
+        .join("relay-manager-data")
+        .join("tls-cert.der");
+    let cert = std::fs::read(&cert_path)
+        .map_err(|e| format!("read {}: {e}", cert_path.display()))?;
+    let digest = Sha256::digest(cert);
+    let mut fp = [0u8; 32];
+    fp.copy_from_slice(&digest[..32]);
+    Ok(fp)
+}
+
+fn ensure_relay_tls_identity(dir: &str) -> Result<(), String> {
+    let relay_dir = std::path::Path::new(dir).join("relay-manager-data");
+    std::fs::create_dir_all(&relay_dir).map_err(|e| format!("mkdir relay tls dir: {e}"))?;
+
+    let cert_path = relay_dir.join("tls-cert.der");
+    let key_path = relay_dir.join("tls-key.der");
+    if cert_path.is_file() && key_path.is_file() {
+        return Ok(());
+    }
+
+    let identity = TlsCertIdentity::generate_self_signed(vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+        "::1".to_string(),
+    ])
+    .map_err(|e| format!("generate relay tls identity: {e}"))?;
+    std::fs::write(&cert_path, identity.certificate_der())
+        .map_err(|e| format!("write {}: {e}", cert_path.display()))?;
+    std::fs::write(&key_path, identity.private_key_der())
+        .map_err(|e| format!("write {}: {e}", key_path.display()))?;
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -152,6 +223,7 @@ async fn start_relay_with_token_values(
     let dir = format!("tmp_r{port}");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
+    ensure_relay_tls_identity(&dir)?;
 
     let conf_path = write_test_config(&dir, port, "relay-server")?;
 
@@ -164,9 +236,11 @@ async fn start_relay_with_token_values(
     drop(db);
 
     let bin = nyarl_bin_path();
-    let stdout = std::fs::File::create(format!("{dir}/relay.stdout.log"))
+    let stdout_path = format!("{dir}/relay.stdout.log");
+    let stderr_path = format!("{dir}/relay.stderr.log");
+    let stdout = std::fs::File::create(&stdout_path)
         .map_err(|e| format!("relay stdout log: {e}"))?;
-    let stderr = std::fs::File::create(format!("{dir}/relay.stderr.log"))
+    let stderr = std::fs::File::create(&stderr_path)
         .map_err(|e| format!("relay stderr log: {e}"))?;
     let mut child = std::process::Command::new(&bin)
         .current_dir(&dir)
@@ -176,8 +250,11 @@ async fn start_relay_with_token_values(
         .spawn()
         .map_err(|e| format!("spawn: {e}"))?;
 
+    wait_for_tls_fingerprint(&mut child, &dir, &stderr_path, port).await?;
+
     use tokio::time::{sleep, Duration};
-    for _ in 0..40 {
+    let mut last_connect_err = String::from("<none>");
+    for _ in 0..30 {
         if let Some(status) = child
             .try_wait()
             .map_err(|e| format!("relay try_wait: {e}"))?
@@ -185,28 +262,109 @@ async fn start_relay_with_token_values(
             let _ = child.wait();
             return Err(format!("relay exited before ready: {status}"));
         }
-        if tokio::time::timeout(Duration::from_millis(600), relay_connect(port))
-            .await
-            .is_ok_and(|result| result.is_ok())
-        {
-            return Ok(RelayInstance {
-                child: Some(child),
-                _temp_dir: dir,
-                room_port_base: room_port_base(port),
-            });
+        match tokio::time::timeout(Duration::from_secs(2), relay_connect(port)).await {
+            Ok(Ok(_)) => {
+                return Ok(RelayInstance {
+                    child: Some(child),
+                    _temp_dir: dir,
+                    room_port_base: room_port_base(port),
+                });
+            }
+            Ok(Err(e)) => last_connect_err = e,
+            Err(_) => last_connect_err = "timeout".to_string(),
         }
         sleep(Duration::from_millis(200)).await;
     }
     let _ = child.kill();
     let _ = child.wait();
-    Err(format!("port {port} not ready"))
+    let log_tail = read_log_tail(&stderr_path);
+    let stdout_tail = read_log_tail(&stdout_path);
+    Err(format!(
+        "port {port} not ready after TLS fingerprint became available; last connect error: {last_connect_err}; stderr tail: {log_tail}; stdout tail: {stdout_tail}"
+    ))
+}
+
+async fn wait_for_tls_fingerprint(
+    child: &mut std::process::Child,
+    dir: &str,
+    stderr_path: &str,
+    port: u16,
+) -> Result<(), String> {
+    use tokio::time::{sleep, Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let cert_path = std::path::Path::new(dir)
+        .join("relay-manager-data")
+        .join("tls-cert.der");
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| format!("relay try_wait before fingerprint: {e}"))?
+        {
+            let _ = child.wait();
+            return Err(format!(
+                "relay exited before TLS fingerprint was logged on port {port}: {status}; stderr tail: {}",
+                read_log_tail(stderr_path)
+            ));
+        }
+
+        let stderr = std::fs::read_to_string(stderr_path).unwrap_or_default();
+
+        if stderr.contains("[Manager] TLS fingerprint") {
+            let fingerprint = read_relay_fingerprint(dir).map_err(|e| {
+                format!(
+                    "manager logged TLS fingerprint on port {port} but cert read failed: {e}; stderr tail: {}; cert path: {}",
+                    read_log_tail(stderr_path),
+                    cert_path.display()
+                )
+            })?;
+            register_relay_fingerprint(port, fingerprint)?;
+            return Ok(());
+        }
+
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "timeout waiting for TLS fingerprint on port {port} after 10s; stderr tail: {}; cert path: {}",
+                read_log_tail(stderr_path),
+                cert_path.display()
+            ));
+        }
+
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn read_log_tail(path: &str) -> String {
+    let data = std::fs::read_to_string(path).unwrap_or_default();
+    let mut lines = data.lines().rev().take(8).collect::<Vec<_>>();
+    lines.reverse();
+    if lines.is_empty() {
+        "<empty>".to_string()
+    } else {
+        lines.join(" | ")
+    }
+}
+
+fn require_status_err(resp: &[u8], context: &str) -> Result<(), String> {
+    match resp.first().copied() {
+        Some(STATUS_ERR) => Ok(()),
+        Some(other) => Err(format!("{context}: expected STATUS_ERR got {other:02x}")),
+        None => Err(format!("{context}: empty response")),
+    }
 }
 
 /// 连接中继管理进程 + ECDH 握手
-async fn relay_connect(port: u16) -> Result<(tokio::net::TcpStream, [u8; 32]), String> {
-    let mut stream = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+async fn relay_connect(port: u16) -> Result<(AnyStream, [u8; 32]), String> {
+    let fingerprint = relay_fingerprint_for_port(port)?;
+    let tcp = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
         .map_err(|e| format!("connect: {e}"))?;
+    let tls = connect_tls_pinned(tcp, "127.0.0.1", Some(fingerprint))
+        .await
+        .map_err(|e| format!("tls connect pinned: {e}"))?;
+    let mut stream: AnyStream = Box::new(tls);
     let key = ecdh_handshake(&mut stream).await?;
     Ok((stream, key))
 }
@@ -241,7 +399,7 @@ fn sign_room_text(seed: &[u8; 32], peer_id: &[u8; 32], rid: &[u8; 32], text: &[u
 }
 
 async fn expect_rejected_or_closed(
-    stream: &mut tokio::net::TcpStream,
+    stream: &mut dyn DriverStream,
     key: &[u8; 32],
     context: &str,
 ) -> Result<(), String> {
@@ -865,12 +1023,9 @@ pub mod d_room_process {
 
             // 用 invite 加入
             let (mut s3, k3) = relay_connect(rp).await?;
-            let (hcount, pqkey) = room_join(&mut s3, &k3, &pid, &rid, &pk, &inv).await?;
-            if pqkey.len() != 32 {
-                return Err(format!("pq_key wrong len {}", pqkey.len()));
-            }
-            if pqkey.iter().all(|&b| b == 0) {
-                return Err("pq_key all zeros".into());
+            let hcount = room_join(&mut s3, &k3, &pid, &rid, &pk, &inv).await?;
+            if hcount != 0 {
+                return Err(format!("expected empty history got {hcount}"));
             }
             Ok::<_, String>(())
         });
@@ -984,10 +1139,10 @@ pub mod d_room_process {
             b_pid.copy_from_slice(&b_id[..32]);
 
             let (mut sb, kb) = relay_connect(rp).await?;
-            let (hcount, pqkey) = room_join(&mut sb, &kb, &b_pid, &rid, &bob_pk, &inv).await?;
+            let hcount = room_join(&mut sb, &kb, &b_pid, &rid, &bob_pk, &inv).await?;
             drop((sb, kb));
-            if pqkey.len() != 32 {
-                return Err("pq_key wrong len".into());
+            if hcount != 0 {
+                return Err(format!("expected empty history got {hcount}"));
             }
             Ok::<_, String>(())
         });
@@ -1314,9 +1469,9 @@ pub mod d_room_process {
             let (mut sa, ka) = relay_connect(rp).await?;
             let inv = invite_gen(&mut sa, &ka, &pid, &rid).await?;
             drop((sa, ka));
-            let (hcnt, pqk) = room_join(&mut s3, &k3, &pid, &rid, &pk, &inv).await?;
-            if pqk.len() != 32 {
-                return Err("pq_key wrong len".into());
+            let hcnt = room_join(&mut s3, &k3, &pid, &rid, &pk, &inv).await?;
+            if hcnt != 0 {
+                return Err(format!("expected empty history got {hcnt}"));
             }
             Ok::<_, String>(())
         });
@@ -2227,9 +2382,9 @@ pub mod f_network {
             let mut c_pid = [0u8; 32];
             c_pid.copy_from_slice(&c_id[..32]);
             let (mut sc, kc) = relay_connect(rp).await?;
-            let (hcnt, pqk) = room_join(&mut sc, &kc, &c_pid, &rid, &charlie_pk, &inv_bc).await?;
-            if pqk.len() != 32 {
-                return Err(format!("pq_key len {}", pqk.len()));
+            let hcnt = room_join(&mut sc, &kc, &c_pid, &rid, &charlie_pk, &inv_bc).await?;
+            if hcnt != 1 {
+                return Err(format!("expected history_count=1 got {hcnt}"));
             }
             Ok(())
         });
@@ -2807,7 +2962,7 @@ pub mod h_persistence {
             drop((sa, ka));
 
             let (mut sb, kb) = relay_connect(rp).await?;
-            let (hcnt, _pq) = room_join(&mut sb, &kb, &pid, &rid, &pk, &inv).await?;
+            let hcnt = room_join(&mut sb, &kb, &pid, &rid, &pk, &inv).await?;
             if hcnt != 0 {
                 return Err(format!("expected 0 got {hcnt}"));
             }
@@ -2863,8 +3018,7 @@ pub mod h_persistence {
             let mut c_pid = [0u8; 32];
             c_pid.copy_from_slice(&c_id[..32]);
             let (mut sc, kc) = relay_connect(rp).await?;
-            let (hcnt, _pq) =
-                room_join(&mut sc, &kc, &c_pid, &rid, &charlie_pk, &inv_charlie).await?;
+            let hcnt = room_join(&mut sc, &kc, &c_pid, &rid, &charlie_pk, &inv_charlie).await?;
             if hcnt != 1 {
                 return Err(format!("expected 1 got {hcnt}"));
             }
@@ -2911,7 +3065,7 @@ pub mod h_persistence {
             drop((sa, ka));
 
             let (mut sb, kb) = relay_connect(rp).await?;
-            let (hcnt, _pq) = room_join(&mut sb, &kb, &b_pid, &rid, &bob_pk, &inv).await?;
+            let hcnt = room_join(&mut sb, &kb, &b_pid, &rid, &bob_pk, &inv).await?;
             if hcnt != 5 {
                 return Err(format!("expected 5 got {hcnt}"));
             }
@@ -2955,7 +3109,7 @@ pub mod h_persistence {
             let mut b_pid = [0u8; 32];
             b_pid.copy_from_slice(&b_id[..32]);
             let (mut sb, kb) = relay_connect(rp).await?;
-            let (hcnt, _pq) = room_join(&mut sb, &kb, &b_pid, &rid, &bob_pk, &inv).await?;
+            let hcnt = room_join(&mut sb, &kb, &b_pid, &rid, &bob_pk, &inv).await?;
             if hcnt != 2 {
                 return Err(format!("expected 2 got {hcnt}"));
             }
@@ -3017,14 +3171,14 @@ pub mod h_persistence {
             b_pid.copy_from_slice(&b_id[..32]);
             {
                 let (mut sb, kb) = relay_connect(rp).await?;
-                let (h1, _) = room_join(&mut sb, &kb, &b_pid, &rid, &bob_pk, &inv_first).await?;
+                let h1 = room_join(&mut sb, &kb, &b_pid, &rid, &bob_pk, &inv_first).await?;
                 if h1 != 3 {
                     return Err(format!("first join: {h1}"));
                 }
             } // disconnect
             {
                 let (mut sb, kb) = relay_connect(rp).await?;
-                let (h2, _) = room_join(&mut sb, &kb, &b_pid, &rid, &bob_pk, &inv_second).await?;
+                let h2 = room_join(&mut sb, &kb, &b_pid, &rid, &bob_pk, &inv_second).await?;
                 if h2 != 3 {
                     return Err(format!("rejoin: {h2}"));
                 }
@@ -3070,7 +3224,7 @@ pub mod h_persistence {
             let mut b_pid = [0u8; 32];
             b_pid.copy_from_slice(&b_id[..32]);
             let (mut sb, kb) = relay_connect(rp).await?;
-            let (hcnt, _pq) = room_join(&mut sb, &kb, &b_pid, &rid, &bob_pk, &inv).await?;
+            let hcnt = room_join(&mut sb, &kb, &b_pid, &rid, &bob_pk, &inv).await?;
             if hcnt != 2 {
                 return Err(format!("expected 2 got {hcnt}"));
             }
@@ -3115,7 +3269,7 @@ pub mod h_persistence {
             let mut b_pid = [0u8; 32];
             b_pid.copy_from_slice(&b_id[..32]);
             let (mut sb, kb) = relay_connect(rp).await?;
-            let (hcnt, _pq) = room_join(&mut sb, &kb, &b_pid, &rid, &bob_pk, &inv).await?;
+            let hcnt = room_join(&mut sb, &kb, &b_pid, &rid, &bob_pk, &inv).await?;
             if hcnt != 4 {
                 return Err(format!("expected 4 got {hcnt}"));
             }
@@ -3157,7 +3311,7 @@ pub mod h_persistence {
             let mut b_pid = [0u8; 32];
             b_pid.copy_from_slice(&b_id[..32]);
             let (mut sb, kb) = relay_connect(rp).await?;
-            let (hcnt, _pq) = room_join(&mut sb, &kb, &b_pid, &rid, &bob_pk, &inv).await?;
+            let hcnt = room_join(&mut sb, &kb, &b_pid, &rid, &bob_pk, &inv).await?;
             if hcnt != 1 {
                 return Err(format!("expected 1 got {hcnt}"));
             }
@@ -3205,7 +3359,7 @@ pub mod h_persistence {
             let mut b_pid = [0u8; 32];
             b_pid.copy_from_slice(&b_id[..32]);
             let (mut sb, kb) = relay_connect(rp).await?;
-            let (hcnt, _pq) = room_join(&mut sb, &kb, &b_pid, &rid, &bob_pk, &inv).await?;
+            let hcnt = room_join(&mut sb, &kb, &b_pid, &rid, &bob_pk, &inv).await?;
             if hcnt != 6 {
                 return Err(format!("expected 6 got {hcnt}"));
             }
@@ -3249,7 +3403,7 @@ pub mod h_persistence {
             let mut b_pid = [0u8; 32];
             b_pid.copy_from_slice(&b_id[..32]);
             let (mut sb, kb) = relay_connect(rp).await?;
-            let (hcnt, _) = room_join(&mut sb, &kb, &b_pid, &rid, &bob_pk, &inv).await?;
+            let hcnt = room_join(&mut sb, &kb, &b_pid, &rid, &bob_pk, &inv).await?;
             // 接收历史推送并检查顺序
             if hcnt > 0 {
                 let r = recv_frame(&mut sb, &kb)
@@ -3326,7 +3480,7 @@ pub mod h_persistence {
             b_pid.copy_from_slice(&b_id[..32]);
 
             let (mut s_1, k_1) = relay_connect(rp1).await?;
-            let (h1, _) = room_join(&mut s_1, &k_1, &b_pid, &rid1, &bob_pk, &inv1).await?;
+            let h1 = room_join(&mut s_1, &k_1, &b_pid, &rid1, &bob_pk, &inv1).await?;
 
             let (mut sa2, ka2) = relay_connect(rp2).await?;
             let inv2 = invite_gen(&mut sa2, &ka2, &pid2, &rid2).await?;
@@ -3336,7 +3490,7 @@ pub mod h_persistence {
             let mut c_pid = [0u8; 32];
             c_pid.copy_from_slice(&c_id[..32]);
             let (mut s_2, k_2) = relay_connect(rp2).await?;
-            let (h2, _) = room_join(&mut s_2, &k_2, &c_pid, &rid2, &charlie_pk, &inv2).await?;
+            let h2 = room_join(&mut s_2, &k_2, &c_pid, &rid2, &charlie_pk, &inv2).await?;
 
             if h1 != 3 {
                 return Err(format!("room1 expected 3 got {h1}"));
@@ -3379,7 +3533,7 @@ pub mod h_persistence {
 
             {
                 let (mut sb, kb) = relay_connect(rp).await?;
-                let (h0, _) = room_join(&mut sb, &kb, &b_pid, &rid, &bob_pk, &inv_first).await?;
+                let h0 = room_join(&mut sb, &kb, &b_pid, &rid, &bob_pk, &inv_first).await?;
                 if h0 != 0 {
                     return Err(format!("expected 0 got {h0}"));
                 }
@@ -3401,7 +3555,7 @@ pub mod h_persistence {
             // Bob 再入
             {
                 let (mut sb, kb) = relay_connect(rp).await?;
-                let (h1, _) = room_join(&mut sb, &kb, &b_pid, &rid, &bob_pk, &inv_second).await?;
+                let h1 = room_join(&mut sb, &kb, &b_pid, &rid, &bob_pk, &inv_second).await?;
                 if h1 != 3 {
                     return Err(format!("rejoin expected 3 got {h1}"));
                 }
@@ -3523,8 +3677,7 @@ pub mod p_performance {
 
             let start = std::time::Instant::now();
             let (mut sb, kb) = relay_connect(room.room_port).await?;
-            let (history_count, _) =
-                room_join(&mut sb, &kb, &b_pid, &room.rid, &bob_pk, &inv).await?;
+            let history_count = room_join(&mut sb, &kb, &b_pid, &room.rid, &bob_pk, &inv).await?;
             if history_count != 0 {
                 return Err(format!("expected empty history, got {history_count}"));
             }
@@ -3569,8 +3722,7 @@ pub mod p_performance {
 
             let start = std::time::Instant::now();
             let (mut sb, kb) = relay_connect(room.room_port).await?;
-            let (history_count, _) =
-                room_join(&mut sb, &kb, &b_pid, &room.rid, &bob_pk, &inv).await?;
+            let history_count = room_join(&mut sb, &kb, &b_pid, &room.rid, &bob_pk, &inv).await?;
             if history_count != 30 {
                 return Err(format!("expected 30 history items, got {history_count}"));
             }
@@ -4124,6 +4276,382 @@ pub mod j_robustness {
             if std::path::Path::new(&temp_dir).exists() {
                 let _ = std::fs::remove_dir_all(&temp_dir);
                 return Err(format!("temp dir still exists after drop: {temp_dir}"));
+            }
+            Ok::<_, String>(())
+        });
+    }
+}
+
+pub mod k_security_codes_tls {
+    use super::*;
+
+    fn sample_fp(byte: u8) -> Fingerprint {
+        [byte; 32]
+    }
+
+    pub async fn run(results: Results) {
+        println!("\n=== 十一、房间码/TLS 钉扎安全 ===");
+
+        test!(results, "K1 创建码包含 tls 前缀", async {
+            let token = [0x11u8; 16];
+            let fp = sample_fp(0x22);
+            let code = format_room_create_code("127.0.0.1", 9000, &fp, &token);
+            if !code.contains(&format!("tls-{}", format_fingerprint_hex(&fp))) {
+                return Err(format!("missing tls fingerprint in create code: {code}"));
+            }
+            Ok::<_, String>(())
+        });
+
+        test!(results, "K2 邀请码解析保留 TLS 指纹与 room_id", async {
+            let token = [0x33u8; 16];
+            let fp = sample_fp(0x44);
+            let rid = [0x55u8; 32];
+            let code = format_room_invite_code("relay.example.com", 9443, &fp, &rid, &token);
+            let parsed = parse_room_invite(&code)?;
+            if parsed.tls_fingerprint != fp {
+                return Err("fingerprint mismatch".into());
+            }
+            if parsed.room_id != Some(rid) {
+                return Err("room id mismatch".into());
+            }
+            if parsed.is_create_token {
+                return Err("invite parsed as create token".into());
+            }
+            Ok::<_, String>(())
+        });
+
+        test!(results, "K3 旧版创建码被拒绝", async {
+            let err = parse_room_invite("127.0.0.1:9000/deadbeef01020304deadbeef01020304")
+                .unwrap_err();
+            if !err.contains("TLS 指纹") {
+                return Err(format!("unexpected error: {err}"));
+            }
+            Ok::<_, String>(())
+        });
+
+        test!(results, "K4 无 tls 前缀邀请码被拒绝", async {
+            let err = parse_room_invite(
+                "127.0.0.1:9000/2222222222222222222222222222222222222222222222222222222222222222/aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344/deadbeef01020304deadbeef01020304",
+            )
+            .unwrap_err();
+            if !err.contains("前缀") {
+                return Err(format!("unexpected error: {err}"));
+            }
+            Ok::<_, String>(())
+        });
+
+        test!(results, "K5 relay 启动后 TLS 管理端握手成功", async {
+            let port = alloc_port();
+            let token = gen_token();
+            let _relay = start_relay(port, &[token]).await?;
+            let (_stream, key) = relay_connect(port).await?;
+            if key.iter().all(|&b| b == 0) {
+                return Err("transport key all zeros".into());
+            }
+            Ok::<_, String>(())
+        });
+
+        test!(results, "K6 relay 生成 TLS 指纹文件", async {
+            let port = alloc_port();
+            let token = gen_token();
+            let relay = start_relay(port, &[token]).await?;
+            let fp = read_relay_fingerprint(&relay._temp_dir)?;
+            if relay_fingerprint_for_port(port)? != fp {
+                return Err("fingerprint registry mismatch".into());
+            }
+            Ok::<_, String>(())
+        });
+    }
+}
+
+pub mod l_legacy_opcode_rejection {
+    use super::*;
+
+    async fn assert_manager_rejects_opcode(
+        port: u16,
+        opcode: u8,
+        name: &str,
+    ) -> Result<(), String> {
+        let (mut s, k) = relay_connect(port).await?;
+        send_frame(&mut s, &k, &[opcode]).await?;
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(2), recv_frame(&mut s, &k))
+            .await
+            .map_err(|_| format!("{name}: timeout waiting STATUS_ERR"))?
+            .map_err(|e| format!("{name}: recv error {e}"))?;
+        require_status_err(&resp, name)
+    }
+
+    pub async fn run(results: Results) {
+        println!("\n=== 十二、旧协议拒绝 ===");
+
+        test!(results, "L1 manager 显式拒绝旧 0x18 opcode", async {
+            let port = alloc_port();
+            let token = gen_token();
+            let _relay = start_relay(port, &[token]).await?;
+            assert_manager_rejects_opcode(port, 0x18, "legacy opcode 0x18").await
+        });
+
+        test!(results, "L2 manager 显式拒绝旧 0x19 opcode", async {
+            let port = alloc_port();
+            let token = gen_token();
+            let _relay = start_relay(port, &[token]).await?;
+            assert_manager_rejects_opcode(port, 0x19, "legacy opcode 0x19").await
+        });
+    }
+}
+
+pub mod m_file_security {
+    use super::*;
+
+    struct FileRoom {
+        room_port: u16,
+        seed: [u8; 32],
+        pid: [u8; 32],
+        rid: [u8; 32],
+    }
+
+    async fn setup_file_room(label: u8) -> Result<(RelayInstance, FileRoom), String> {
+        let port = alloc_port();
+        let token = gen_token();
+        let relay = start_relay(port, &[token]).await?;
+        let (seed, pk) = generate_identity();
+        let pid = peer_id_from_pk(&pk);
+        let rid = room_id(label);
+        let (mut s, k) = relay_connect(port).await?;
+        let room_port = relay_create_room(&mut s, &k, &pid, &rid, &pk, &token).await?;
+        drop((s, k));
+        if !wait_port(room_port, 5).await {
+            return Err(format!("room port {room_port} not ready"));
+        }
+        Ok((
+            relay,
+            FileRoom {
+                room_port,
+                seed,
+                pid,
+                rid,
+            },
+        ))
+    }
+
+    fn root_hash(data: &[u8]) -> [u8; 32] {
+        let hash = blake2::Blake2b512::digest(data);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&hash[..32]);
+        out
+    }
+
+    pub async fn run(results: Results) {
+        println!("\n=== 十三、文件上传安全边界 ===");
+
+        test!(results, "M1 pending 上传在 upload_done 前 file_list 不可见", async {
+            let (_relay, room) = setup_file_room(b'M').await?;
+            let fid = [0x11u8; 16];
+            let (mut s_init, k_init) = relay_connect(room.room_port).await?;
+            let ack = file_upload_init(
+                &mut s_init,
+                &k_init,
+                &room.seed,
+                &room.pid,
+                &room.rid,
+                &fid,
+                "pending.bin",
+                4,
+                4,
+                1,
+                &[0xAA; 32],
+                &root_hash(b"temp"),
+            )
+            .await?;
+            if ack != STATUS_OK {
+                return Err(format!("upload_init ack={ack:02x}"));
+            }
+            drop((s_init, k_init));
+
+            let (mut s_list, k_list) = relay_connect(room.room_port).await?;
+            let list = file_list(&mut s_list, &k_list, &room.seed, &room.pid, &room.rid).await?;
+            if list != b"[]" {
+                return Err(format!("pending file leaked in list: {} bytes", list.len()));
+            }
+            Ok::<_, String>(())
+        });
+
+        test!(results, "M2 缺块时 upload_done 被拒绝", async {
+            let (_relay, room) = setup_file_room(b'N').await?;
+            let fid = [0x22u8; 16];
+            let (mut s_init, k_init) = relay_connect(room.room_port).await?;
+            let ack = file_upload_init(
+                &mut s_init,
+                &k_init,
+                &room.seed,
+                &room.pid,
+                &room.rid,
+                &fid,
+                "missing-chunk.bin",
+                8,
+                4,
+                2,
+                &[0xBB; 32],
+                &root_hash(b"abcdefgh"),
+            )
+            .await?;
+            if ack != STATUS_OK {
+                return Err(format!("upload_init ack={ack:02x}"));
+            }
+            drop((s_init, k_init));
+
+            let (mut s_data, k_data) = relay_connect(room.room_port).await?;
+            let ack = file_upload_data(
+                &mut s_data,
+                &k_data,
+                &room.seed,
+                &room.pid,
+                &room.rid,
+                &fid,
+                0,
+                b"abcd",
+            )
+            .await?;
+            if ack != STATUS_OK {
+                return Err(format!("upload_data ack={ack:02x}"));
+            }
+            drop((s_data, k_data));
+
+            let (mut s_done, k_done) = relay_connect(room.room_port).await?;
+            let done = file_upload_done(
+                &mut s_done,
+                &k_done,
+                &room.seed,
+                &room.pid,
+                &room.rid,
+                &fid,
+            )
+            .await;
+            if matches!(done, Ok(code) if code == STATUS_OK) {
+                return Err("upload_done unexpectedly accepted incomplete upload".into());
+            }
+            drop((s_done, k_done));
+
+            let (mut s_list, k_list) = relay_connect(room.room_port).await?;
+            let list = file_list(&mut s_list, &k_list, &room.seed, &room.pid, &room.rid).await?;
+            if list != b"[]" {
+                return Err("incomplete upload became visible".into());
+            }
+            Ok::<_, String>(())
+        });
+
+        test!(results, "M3 pending 文件 download 被拒绝", async {
+            let (_relay, room) = setup_file_room(b'O').await?;
+            let fid = [0x33u8; 16];
+            let (mut s_init, k_init) = relay_connect(room.room_port).await?;
+            let ack = file_upload_init(
+                &mut s_init,
+                &k_init,
+                &room.seed,
+                &room.pid,
+                &room.rid,
+                &fid,
+                "pending-download.bin",
+                4,
+                4,
+                1,
+                &[0xCC; 32],
+                &root_hash(b"hold"),
+            )
+            .await?;
+            if ack != STATUS_OK {
+                return Err(format!("upload_init ack={ack:02x}"));
+            }
+            drop((s_init, k_init));
+
+            let (mut s_download, k_download) = relay_connect(room.room_port).await?;
+            let err = file_download(&mut s_download, &k_download, &room.seed, &room.pid, &room.rid, &fid, 0)
+                .await
+                .unwrap_err();
+            if !err.contains("download failed") {
+                return Err(format!("unexpected download error: {err}"));
+            }
+            Ok::<_, String>(())
+        });
+
+        test!(results, "M4 upload_done 后文件可见且可下载", async {
+            let (_relay, room) = setup_file_room(b'P').await?;
+            let fid = [0x44u8; 16];
+            let payload = b"done";
+            let payload_hash = root_hash(payload);
+            let (mut s_init, k_init) = relay_connect(room.room_port).await?;
+            let ack = file_upload_init(
+                &mut s_init,
+                &k_init,
+                &room.seed,
+                &room.pid,
+                &room.rid,
+                &fid,
+                "completed.bin",
+                payload.len() as u64,
+                payload.len() as u32,
+                1,
+                &[0xDD; 32],
+                &payload_hash,
+            )
+            .await?;
+            if ack != STATUS_OK {
+                return Err(format!("upload_init ack={ack:02x}"));
+            }
+            drop((s_init, k_init));
+
+            let (mut s_data, k_data) = relay_connect(room.room_port).await?;
+            let ack = file_upload_data(
+                &mut s_data,
+                &k_data,
+                &room.seed,
+                &room.pid,
+                &room.rid,
+                &fid,
+                0,
+                payload,
+            )
+            .await?;
+            if ack != STATUS_OK {
+                return Err(format!("upload_data ack={ack:02x}"));
+            }
+            drop((s_data, k_data));
+
+            let (mut s_done, k_done) = relay_connect(room.room_port).await?;
+            let ack = file_upload_done(
+                &mut s_done,
+                &k_done,
+                &room.seed,
+                &room.pid,
+                &room.rid,
+                &fid,
+            )
+            .await?;
+            if ack != STATUS_OK {
+                return Err(format!("upload_done ack={ack:02x}"));
+            }
+            drop((s_done, k_done));
+
+            let (mut s_list, k_list) = relay_connect(room.room_port).await?;
+            let list = file_list(&mut s_list, &k_list, &room.seed, &room.pid, &room.rid).await?;
+            if list.is_empty() {
+                return Err("completed upload missing from list".into());
+            }
+            drop((s_list, k_list));
+
+            let (mut s_download, k_download) = relay_connect(room.room_port).await?;
+            let got = file_download(
+                &mut s_download,
+                &k_download,
+                &room.seed,
+                &room.pid,
+                &room.rid,
+                &fid,
+                0,
+            )
+            .await?;
+            if got != payload {
+                return Err(format!("download mismatch: expected {:?} got {:?}", payload, got));
             }
             Ok::<_, String>(())
         });
