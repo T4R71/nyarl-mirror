@@ -67,6 +67,9 @@ parking_lot = "0.12"
 machine-uid = "0.4"
 libc = "0.2"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+rustls = "0.23"
+tokio-rustls = "0.26"
+rcgen = "0.14"
 
 # Windows API（时区获取）
 [target.'cfg(windows)'.dependencies]
@@ -81,6 +84,10 @@ strip = true        # 去除符号
 [[test]]
 name = "integration_full"
 path = "tests/integration_full.rs"
+
+[[test]]
+name = "external_cli_test"
+path = "tests/external_cli_test.rs"
 
 [dev-dependencies]
 tempfile = "3.27.0"
