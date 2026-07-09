@@ -77,8 +77,8 @@ impl P2PNode {
                             let tx = self.event_tx.clone();
                             tokio::spawn(async move {
                                 match crate::network::relay::relay_create_room(&relay, tls_fingerprint, &pid, &room_id, &identity_pk, &create_token, &id, use_tor).await {
-                                    Ok((stream, _pq_key, history)) => {
-                                        _ = tx.send(NetEvent::RoomCreated { room_id, room_name, pq_key: [0u8; 32] });
+                                    Ok((stream, history)) => {
+                                        _ = tx.send(NetEvent::RoomCreated { room_id, room_name });
                                         for (sender, ct) in history {
                                             _ = tx.send(NetEvent::RoomMessage {
                                                 room_id,
@@ -99,7 +99,7 @@ impl P2PNode {
                             let tx = self.event_tx.clone();
                             tokio::spawn(async move {
                                 match crate::network::relay::relay_join_room(&relay, tls_fingerprint, &pid, &room_id, &identity_pk, &invite_token, &id, use_tor).await {
-                                    Ok((stream, _pq_key, history)) => {
+                                    Ok((stream, history)) => {
                                         _ = tx.send(NetEvent::RoomJoined { room_id });
                                         for (sender, ct) in history {
                                             _ = tx.send(NetEvent::RoomMessage {
@@ -183,17 +183,6 @@ impl P2PNode {
                                         let is_last = data.is_empty();
                                         _ = tx.send(NetEvent::RoomFileChunkRx { room_id, file_id_hex: hex::encode(file_id), chunk_idx, data, is_last });
                                     }
-                                    Err(e) => { _ = tx.send(NetEvent::Error(e)); }
-                                }
-                            });
-                        }
-                        Some(NetCmd::RoomGetKey { relay, tls_fingerprint, room_id, use_tor }) => {
-                            let id = Arc::clone(&self.identity);
-                            let pid = crate::network::relay::peer_id(&self.identity);
-                            let tx = self.event_tx.clone();
-                            tokio::spawn(async move {
-                                match crate::network::relay::relay_get_room_key(&relay, tls_fingerprint, &pid, &room_id, &id, use_tor).await {
-                                    Ok((_stream, _new_key)) => { _ = tx.send(NetEvent::Info("获取到房间密钥".to_owned())); }
                                     Err(e) => { _ = tx.send(NetEvent::Error(e)); }
                                 }
                             });

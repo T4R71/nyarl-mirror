@@ -101,7 +101,6 @@ pub async fn relay_create_room(
 ) -> Result<
     (
         Box<dyn crate::network::node::AsyncStream>,
-        [u8; 32],
         Vec<([u8; 32], Vec<u8>)>,
     ),
     String,
@@ -186,7 +185,7 @@ pub async fn relay_create_room(
             history.push((sender, frame.get(32..).ok_or("frame short")?.to_vec()));
         }
     }
-    Ok((room_stream, [0u8; 32], history))
+    Ok((room_stream, history))
 }
 
 /// # Errors
@@ -205,7 +204,6 @@ pub async fn relay_join_room(
 ) -> Result<
     (
         Box<dyn crate::network::node::AsyncStream>,
-        [u8; 32],
         Vec<([u8; 32], Vec<u8>)>,
     ),
     String,
@@ -289,7 +287,7 @@ pub async fn relay_join_room(
             history.push((sender, frame.get(32..).ok_or("frame short")?.to_vec()));
         }
     }
-    Ok((room_stream, [0u8; 32], history))
+    Ok((room_stream, history))
 }
 
 /// # Errors
@@ -635,41 +633,6 @@ pub async fn relay_file_delete(
         return Err("file delete failed".into());
     }
     Ok(())
-}
-
-/// # Errors
-///
-/// 网络或协议错误时返回。
-/// # Panics
-///
-/// 数据切片不完整时可能 panic。
-pub async fn relay_get_room_key(
-    relay_addr: &str,
-    tls_fingerprint: Fingerprint,
-    my_id: &[u8; 32],
-    room_id: &[u8; 32],
-    identity: &Identity,
-    use_tor: bool,
-) -> Result<(Box<dyn crate::network::node::AsyncStream>, [u8; 32]), String> {
-    let (host, port) = crate::network::tor::parse_host_port(relay_addr)
-        .map_err(|e| format!("relay parse: {e}"))?;
-    let mut stream = connect_relay_tls(host, port, use_tor, tls_fingerprint).await?;
-    let tk = relay_ecd_h(&mut stream).await?;
-    let mut header = vec![0x19u8];
-    header.extend_from_slice(my_id);
-    header.extend_from_slice(room_id);
-    let sig = relay_signature(identity, protocol::CMD_GET_ROOM_KEY, &[my_id, room_id]);
-    header.extend_from_slice(&sig);
-    relay_encrypt_send(&mut stream, &tk, &header).await?;
-    let ok = relay_decrypt_recv(&mut stream, &tk).await?;
-    if ok.first() != Some(&0x00) {
-        return Err("get_room_key failed".into());
-    }
-    let mut pq_key = [0u8; 32];
-    if ok.len() >= 33 {
-        pq_key.copy_from_slice(ok.get(1..33).ok_or("resp short")?);
-    }
-    Ok((stream, pq_key))
 }
 
 /// # Errors

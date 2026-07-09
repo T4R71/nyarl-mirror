@@ -311,11 +311,7 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
         NetEvent::Error(msg) => {
             app.add_msg(MsgDir::System, "", &crate::ui::l10n::tr_fmt1("error", &msg));
         }
-        NetEvent::RoomCreated {
-            room_id,
-            room_name,
-            pq_key: _,
-        } => {
+        NetEvent::RoomCreated { room_id, room_name } => {
             let rid_hex = hex::encode(room_id);
             app.add_msg(
                 MsgDir::System,
@@ -466,13 +462,6 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
                     ),
                 );
             }
-        }
-        NetEvent::RoomKeyUpdate {
-            room_id: _,
-            new_key: _,
-            prev_key: _,
-        } => {
-            app.add_msg(MsgDir::System, "", "中继房间密钥事件已忽略");
         }
         NetEvent::RoomConfigUpdated { room_id: _ } => {
             app.add_msg(MsgDir::System, "", "房间配置已更新");

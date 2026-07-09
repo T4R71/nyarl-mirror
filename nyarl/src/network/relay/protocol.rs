@@ -9,8 +9,8 @@ pub const CMD_FILE_UPLOAD_DATA: u8 = 0x14;
 pub const CMD_FILE_UPLOAD_DONE: u8 = 0x15;
 pub const CMD_FILE_LIST: u8 = 0x16;
 pub const CMD_FILE_DOWNLOAD: u8 = 0x17;
-pub const CMD_KEY_BROADCAST: u8 = 0x18;
-pub const CMD_GET_ROOM_KEY: u8 = 0x19;
+pub const CMD_RESERVED_0X18: u8 = 0x18;
+pub const CMD_RESERVED_0X19: u8 = 0x19;
 pub const CMD_CONFIG_UPDATE: u8 = 0x1A;
 pub const CMD_FILE_RESUME: u8 = 0x1B;
 pub const CMD_FILE_DELETE: u8 = 0x1C;
@@ -27,3 +27,25 @@ pub const HISTORY_TTL_SECS: u64 = 604_800; // 7 days
 
 /// 密钥文件名
 pub const KEY_FILE: &str = "relay-key.bin";
+
+/// Domain-separated message used by relay command signatures.
+///
+/// Each part is length-prefixed so signatures cannot be replayed across
+/// commands with ambiguous concatenated fields.
+pub fn signature_message(cmd: u8, parts: &[&[u8]]) -> Vec<u8> {
+    const DOMAIN: &[u8] = b"nyarl-relay-sig-v1";
+    let capacity = DOMAIN.len().saturating_add(1).saturating_add(
+        parts
+            .iter()
+            .map(|p| 4usize.saturating_add(p.len()))
+            .sum::<usize>(),
+    );
+    let mut out = Vec::with_capacity(capacity);
+    out.extend_from_slice(DOMAIN);
+    out.push(cmd);
+    for part in parts {
+        out.extend_from_slice(&u32::try_from(part.len()).unwrap_or(u32::MAX).to_le_bytes());
+        out.extend_from_slice(part);
+    }
+    out
+}

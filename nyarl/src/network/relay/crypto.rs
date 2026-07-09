@@ -11,14 +11,12 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::mpsc;
 
 use crate::crypto::kdf;
-use crate::service::storage_trait::FileMeta;
 use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, OptimisticTxKeyspace, Readable};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq as _;
 use x25519_dalek;
 
 use super::protocol::KEY_FILE;
-use zeroize::Zeroizing;
 
 type KvPairs = Vec<(Vec<u8>, Vec<u8>)>;
 
@@ -116,10 +114,6 @@ pub struct RelayRoom {
     // peer_id -> (sender_tx, `identity_pk`)
     pub creator: [u8; 32], // 房间创建者
     pub config: RoomConfig,
-    pub pq_room_key: Zeroizing<[u8; 32]>,
-    pub pq_room_key_prev: Option<Zeroizing<[u8; 32]>>,
-    pub pq_room_key_ts: u64,
-    pub ml_kem_ct: Vec<u8>,
     pub file_count: u32,
     pub file_total_size: u64,
     pub invite_tokens: HashMap<[u8; 16], u64>, // token → 过期时间戳
@@ -265,150 +259,6 @@ fn store_seed_with_integrity(enc_key: &[u8; 32], seed: &[u8; 32]) {
     }
 }
 
-// ── ML-KEM 种子管理 ──
-
-/// 从中继主密钥派生 ML-KEM 种子（64 字节，分为 d‖z 两个 32 字节部分）
-pub(super) fn derive_mlkem_seed(relay_key: &[u8; 32]) -> [u8; 64] {
-    let mut seed = [0u8; 64];
-    _ = kdf::hkdf_expand_into(relay_key, b"nyarl-relay-mlkem-seed-v1", &mut seed);
-    seed
-}
-
-/// 从种子生成 ML-KEM-1024 密钥对（确定性派生）
-pub(super) fn derive_mlkem_keypair(
-    seed: &[u8; 64],
-) -> (
-    ml_kem::DecapsulationKey<ml_kem::MlKem1024>,
-    ml_kem::EncapsulationKey<ml_kem::MlKem1024>,
-) {
-    use ml_kem::array::Array;
-    let seed_arr: ml_kem::Seed = Array::from(*seed);
-    let dk = ml_kem::DecapsulationKey::<ml_kem::MlKem1024>::from_seed(seed_arr);
-    let ek = dk.encapsulation_key().clone();
-    (dk, ek)
-}
-
-/// 用 ML-KEM 加密 `pq_room_key，返回` (ct, `encrypted_key`)
-/// `encrypted_key` = `sealed_box(shared_secret`, `pq_room_key`)
-pub(super) fn mlkem_seal_pqkey(
-    ek: &ml_kem::EncapsulationKey<ml_kem::MlKem1024>,
-    pq_key: &[u8; 32],
-) -> (Vec<u8>, Vec<u8>) {
-    use ml_kem::Encapsulate as _;
-    let (ct_arr, ss_arr) = ek.encapsulate();
-    let mut shared = Zeroizing::new([0u8; 32]);
-    shared.copy_from_slice(&ss_arr[..]);
-    let encrypted = sealed_box::seal(&shared, pq_key);
-    let ct_bytes: &[u8] = &ct_arr[..];
-    (ct_bytes.to_vec(), encrypted)
-}
-
-/// 用 ML-KEM 解密 `pq_room_key`
-pub(super) fn mlkem_open_pqkey(
-    dk: &ml_kem::DecapsulationKey<ml_kem::MlKem1024>,
-    ct: &[u8],
-    encrypted: &[u8],
-) -> Option<[u8; 32]> {
-    use ml_kem::Decapsulate as _;
-    let ss_arr = dk.decapsulate_slice(ct).ok()?;
-    let mut shared = Zeroizing::new([0u8; 32]);
-    shared.copy_from_slice(&ss_arr[..]);
-    sealed_box::open(&shared, encrypted).ok().and_then(|v| {
-        if v.len() == 32 {
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&v);
-            Some(key)
-        } else {
-            None
-        }
-    })
-}
-
-/// 生成新的 `pq_room_key` 并 ML-KEM 加密存储
-pub(super) fn generate_pq_room_key(
-    _dk: &ml_kem::DecapsulationKey<ml_kem::MlKem1024>,
-    ek: &ml_kem::EncapsulationKey<ml_kem::MlKem1024>,
-) -> (Zeroizing<[u8; 32]>, Vec<u8>, Vec<u8>) {
-    let mut key = Zeroizing::new([0u8; 32]);
-    rand::RngCore::fill_bytes(&mut rand::rng(), &mut *key);
-    let (ct, enc) = mlkem_seal_pqkey(ek, &key);
-    (key, ct, enc)
-}
-
-/// 重新包裹房间的所有文件 `wrapped_key：用旧` key 解开，用新 key 重新包裹
-pub(super) fn rewrap_all_wrapped_keys(
-    db: &RelayDb,
-    relay_key: &[u8; 32],
-    rid: &[u8; 32],
-    old_key: &[u8; 32],
-    new_key: &[u8; 32],
-) {
-    let engine = base64::engine::general_purpose::STANDARD;
-    let prefix = format!("relay:file_meta:{}:", hex::encode(rid));
-    let mut to_update: Vec<(Vec<u8>, FileMeta)> = Vec::new();
-    if let Ok(items) = db.scan_prefix(prefix.as_bytes()) {
-        for (k, v) in &items {
-            if let Some(plain) = relay_decrypt(relay_key, v) {
-                if let Ok(mut meta) = serde_json::from_slice::<FileMeta>(&plain) {
-                    if let Ok(wk_bytes) = base64::Engine::decode(&engine, &meta.wrapped_key) {
-                        if let Ok(file_key) = sealed_box::open(old_key, &wk_bytes) {
-                            if file_key.len() == 32 {
-                                let mut fk = [0u8; 32];
-                                fk.copy_from_slice(&file_key);
-                                let new_wrapped = sealed_box::seal(new_key, &fk);
-                                meta.wrapped_key = base64::Engine::encode(&engine, &new_wrapped);
-                                to_update.push((k.clone(), meta));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    for (k, meta) in to_update {
-        if let Ok(json) = serde_json::to_string(&meta) {
-            let enc = relay_encrypt(relay_key, json.as_bytes());
-            _ = db.insert(&k, &enc);
-        }
-    }
-}
-
-/// 中继不得向客户端广播可用于解密 MLS 应用消息的房间消息密钥。
-/// `pq_room_key` 仅用于中继侧既有文件 wrapped_key 重包裹与旧数据迁移，禁止外发。
-pub(super) fn broadcast_new_key(_room: &RelayRoom, _old_key: &[u8; 32], _new_key: &[u8; 32]) {}
-
-/// 执行 `pq_room_key` 轮换 + 重新包裹所有文件 `wrapped_key，返回新密钥`
-pub(super) fn rotate_and_rewrap(
-    room: &mut RelayRoom,
-    rid: &[u8; 32],
-    db: &RelayDb,
-    relay_key: &[u8; 32],
-    dk: &Arc<ml_kem::DecapsulationKey<ml_kem::MlKem1024>>,
-    ek: &Arc<ml_kem::EncapsulationKey<ml_kem::MlKem1024>>,
-) -> Result<Zeroizing<[u8; 32]>, PqcError> {
-    let old_key = room.pq_room_key.clone();
-    let (new_key, ct, enc) = generate_pq_room_key(dk, ek);
-    let ret = new_key.clone();
-    room.pq_room_key_prev = Some(old_key.clone());
-    room.pq_room_key = new_key;
-    room.pq_room_key_ts = now_ms();
-    room.ml_kem_ct = {
-        let ct_len_u32 = u32::try_from(ct.len()).unwrap_or(0);
-        let cap = ct
-            .len()
-            .checked_add(enc.len())
-            .and_then(|v| v.checked_add(4))
-            .ok_or_else(|| PqcError::Crypto("blob capacity overflow".into()))?;
-        let mut blob = Vec::with_capacity(cap);
-        blob.extend_from_slice(&ct_len_u32.to_le_bytes());
-        blob.extend_from_slice(&ct);
-        blob.extend_from_slice(&enc);
-        blob
-    };
-    rewrap_all_wrapped_keys(db, relay_key, rid, &old_key, &ret);
-    Ok(ret)
-}
-
 // ── 房间状态持久化 ──
 
 /// 保存全部房间的完整状态（含 config + `pq_room_key` 加密等）
@@ -425,10 +275,6 @@ pub(super) fn save_relay_rooms(db: &RelayDb, key: &[u8; 32], rooms: &HashMap<[u8
             let k = format!("relay:room_config:{rid_hex}");
             _ = db.insert(k.as_bytes(), &enc);
         }
-        if !room.ml_kem_ct.is_empty() {
-            let k = format!("relay:pqkey_ct:{rid_hex}");
-            _ = db.insert(k.as_bytes(), &room.ml_kem_ct);
-        }
         let ck = format!("relay:room_creator:{rid_hex}");
         _ = db.insert(ck.as_bytes(), hex::encode(room.creator).as_bytes());
         let meta = format!("{}:{}", room.file_count, room.file_total_size);
@@ -438,11 +284,7 @@ pub(super) fn save_relay_rooms(db: &RelayDb, key: &[u8; 32], rooms: &HashMap<[u8
 }
 
 /// 从持久化存储加载全部房间（含 config + `pq_room_key` 解密）
-pub(super) fn load_relay_rooms(
-    db: &RelayDb,
-    key: &[u8; 32],
-    dk: &ml_kem::DecapsulationKey<ml_kem::MlKem1024>,
-) -> HashMap<[u8; 32], RelayRoom> {
+pub(super) fn load_relay_rooms(db: &RelayDb, key: &[u8; 32]) -> HashMap<[u8; 32], RelayRoom> {
     let mut rooms = HashMap::new();
     if let Ok(Some(data)) = db.get(b"relay:rooms") {
         if let Some(plain) = relay_decrypt(key, &data) {
@@ -466,38 +308,6 @@ pub(super) fn load_relay_rooms(
                                 } else {
                                     RoomConfig::default()
                                 }
-                            };
-                            let pk = format!("relay:pqkey_ct:{rid_hex}");
-                            let ml_kem_ct =
-                                db.get(pk.as_bytes()).ok().flatten().unwrap_or_default();
-                            let pq_room_key = if !ml_kem_ct.is_empty() && ml_kem_ct.len() >= 4 {
-                                let ct_len_bytes: [u8; 4] = ml_kem_ct
-                                    .get(..4)
-                                    .and_then(|s| s.try_into().ok())
-                                    .unwrap_or_default();
-                                let ct_len =
-                                    usize::try_from(u32::from_le_bytes(ct_len_bytes)).unwrap_or(0);
-                                if let Some(ct_end) = 4_usize.checked_add(ct_len) {
-                                    if ct_end <= ml_kem_ct.len() {
-                                        let ct = match ml_kem_ct.get(4..ct_end) {
-                                            Some(s) => s,
-                                            None => &[],
-                                        };
-                                        let enc = match ml_kem_ct.get(ct_end..) {
-                                            Some(s) => s,
-                                            None => &[],
-                                        };
-                                        mlkem_open_pqkey(dk, ct, enc)
-                                            .map(Zeroizing::new)
-                                            .unwrap_or_else(|| Zeroizing::new([0u8; 32]))
-                                    } else {
-                                        Zeroizing::new([0u8; 32])
-                                    }
-                                } else {
-                                    Zeroizing::new([0u8; 32])
-                                }
-                            } else {
-                                Zeroizing::new([0u8; 32])
                             };
                             let mk = format!("relay:filemeta:{rid_hex}");
                             let (file_count, file_total_size) =
@@ -555,10 +365,6 @@ pub(super) fn load_relay_rooms(
                                     members: HashMap::new(),
                                     creator,
                                     config,
-                                    pq_room_key,
-                                    pq_room_key_prev: None,
-                                    pq_room_key_ts: 0,
-                                    ml_kem_ct,
                                     file_count,
                                     file_total_size,
                                     invite_tokens: HashMap::new(),

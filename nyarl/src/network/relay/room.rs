@@ -7,8 +7,8 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use crate::network::relay::crypto::{
-    broadcast_new_key, generate_pq_room_key, now_ms, room_history_replay, room_history_store,
-    rotate_and_rewrap, save_relay_rooms, RelayRoom, RoomConfig, RoomRegistry,
+    now_ms, room_history_replay, room_history_store, save_relay_rooms, RelayRoom, RoomConfig,
+    RoomRegistry,
 };
 use crate::network::relay::protocol::*;
 use crate::network::relay::{accept_relay_tls, load_relay_tls_identity};
@@ -96,8 +96,6 @@ pub(crate) async fn handle_room_create_with_payload(
     rooms: RoomRegistry,
     db: &RelayDb,
     rk: &[u8; 32],
-    dk: &Arc<ml_kem::DecapsulationKey<ml_kem::MlKem1024>>,
-    ek: &Arc<ml_kem::EncapsulationKey<ml_kem::MlKem1024>>,
 ) -> Result<(), String> {
     let plain = payload;
     if plain.len() < 176 {
@@ -167,9 +165,6 @@ pub(crate) async fn handle_room_create_with_payload(
         serde_json::from_str::<RoomConfig>(&config_str).unwrap_or_default()
     };
 
-    // 生成 pq_room_key
-    let (pq_key, ct, enc) = generate_pq_room_key(dk, ek);
-
     let (tx, rx) = mpsc::unbounded_channel();
     let mut m = HashMap::new();
     m.insert(creator, (tx, identity_pk));
@@ -182,23 +177,6 @@ pub(crate) async fn handle_room_create_with_payload(
                 members: m,
                 creator,
                 config: config.clone(),
-                pq_room_key: pq_key.clone(),
-                pq_room_key_prev: None,
-                pq_room_key_ts: now_ms(),
-                ml_kem_ct: {
-                    let capacity = ct
-                        .len()
-                        .checked_add(enc.len())
-                        .and_then(|x| x.checked_add(4))
-                        .ok_or("ml_kem_ct capacity overflow")?;
-                    let mut blob = Vec::with_capacity(capacity);
-                    blob.extend_from_slice(
-                        &u32::try_from(ct.len()).unwrap_or(u32::MAX).to_le_bytes(),
-                    );
-                    blob.extend_from_slice(&ct);
-                    blob.extend_from_slice(&enc);
-                    blob
-                },
                 file_count: 0,
                 file_total_size: 0,
                 invite_tokens: HashMap::new(),
@@ -215,7 +193,7 @@ pub(crate) async fn handle_room_create_with_payload(
         .await
         .map_err(|e| e.to_string())?;
 
-    serve_room_member(stream, rx, rid, creator, rooms, db, rk, dk, ek).await;
+    serve_room_member(stream, rx, rid, creator, rooms).await;
     Ok(())
 }
 
@@ -232,8 +210,6 @@ pub(crate) async fn handle_room_join_with_payload(
     rooms: RoomRegistry,
     db: &RelayDb,
     rk: &[u8; 32],
-    dk: &Arc<ml_kem::DecapsulationKey<ml_kem::MlKem1024>>,
-    ek: &Arc<ml_kem::EncapsulationKey<ml_kem::MlKem1024>>,
 ) -> Result<(), String> {
     let plain = payload;
     if plain.len() < 176 {
@@ -308,7 +284,7 @@ pub(crate) async fn handle_room_join_with_payload(
                 .map_err(|e| e.to_string())?;
         }
 
-        serve_room_member(stream, rx, rid, joiner, rooms, db, rk, dk, ek).await;
+        serve_room_member(stream, rx, rid, joiner, rooms).await;
         Ok(())
     } else {
         transport::send(&mut stream, &tk, &[0x01])
@@ -395,96 +371,6 @@ pub(crate) async fn handle_room_msg(
     Ok(())
 }
 
-// ── 0x19 获取房间密钥 ──
-
-pub(crate) async fn handle_get_room_key(
-    stream: &mut dyn crate::network::node::AsyncStream,
-    tk: [u8; 32],
-    initial_payload: &[u8],
-    rooms: &RoomRegistry,
-) -> Result<(), String> {
-    let plain = read_command_payload(stream, &tk, initial_payload).await?;
-    if plain.len() < 128 {
-        return Err("get_room_key too short".into());
-    }
-    let sender: [u8; 32] = <[u8; 32]>::try_from(plain.get(..32).ok_or("get_room_key too short")?)
-        .map_err(|_e| "parse error".to_owned())?;
-    let rid: [u8; 32] = <[u8; 32]>::try_from(plain.get(32..64).ok_or("get_room_key too short")?)
-        .map_err(|_e| "parse error".to_owned())?;
-    let sig_bytes: [u8; 64] =
-        <[u8; 64]>::try_from(plain.get(64..128).ok_or("get_room_key too short")?)
-            .map_err(|_e| "parse error".to_owned())?;
-
-    {
-        let lock = rooms.lock().await;
-        let room = lock.get(&rid).ok_or_else(|| "room not found".to_owned())?;
-        verify_member_signature(
-            room,
-            &sender,
-            CMD_GET_ROOM_KEY,
-            &[&sender, &rid],
-            &sig_bytes,
-        )?;
-    }
-
-    transport::send(stream, &tk, &[STATUS_ERR])
-        .await
-        .map_err(|e| e.to_string())?;
-    Err("room key export disabled".into())
-}
-
-// ── 0x18 密钥广播触发（客户端请求轮换）──
-
-async fn handle_key_broadcast(
-    stream: &mut dyn crate::network::node::AsyncStream,
-    tk: [u8; 32],
-    initial_payload: &[u8],
-    rooms: &RoomRegistry,
-) -> Result<(), String> {
-    let plain = read_command_payload(stream, &tk, initial_payload).await?;
-    if plain.len() < 128 {
-        return Err("key_broadcast too short".into());
-    }
-    let sender: [u8; 32] = plain
-        .get(..32)
-        .ok_or("key_broadcast too short")?
-        .try_into()
-        .map_err(|_e| "parse error".to_owned())?;
-    let rid: [u8; 32] = plain
-        .get(32..64)
-        .ok_or("key_broadcast too short")?
-        .try_into()
-        .map_err(|_e| "parse error".to_owned())?;
-    let sig_bytes: [u8; 64] = plain
-        .get(64..128)
-        .ok_or("key_broadcast too short")?
-        .try_into()
-        .map_err(|_e| "parse error".to_owned())?;
-
-    let mut lock = rooms.lock().await;
-    let room = lock
-        .get_mut(&rid)
-        .ok_or_else(|| "room not found".to_owned())?;
-    if let Err(e) = verify_member_signature(
-        room,
-        &sender,
-        CMD_KEY_BROADCAST,
-        &[&sender, &rid],
-        &sig_bytes,
-    ) {
-        transport::send(stream, &tk, &[0x01])
-            .await
-            .map_err(|e| e.to_string())?;
-        return Err(e);
-    }
-
-    drop(lock);
-    transport::send(stream, &tk, &[STATUS_ERR])
-        .await
-        .map_err(|e| e.to_string())?;
-    Err("client-triggered room key broadcast disabled".into())
-}
-
 // ── 0x1A 配置更新 ──
 
 pub(crate) async fn handle_config_update(
@@ -557,9 +443,6 @@ pub(crate) async fn handle_config_update(
 
     let mut lock = rooms.lock().await;
     if let Some(room) = lock.get_mut(&rid) {
-        if room.config.key_rotation_interval_secs != new_config.key_rotation_interval_secs {
-            room.pq_room_key_ts = now_ms();
-        }
         room.config = new_config;
         save_relay_rooms(db, rk, &lock);
     }
@@ -579,10 +462,6 @@ pub(crate) async fn serve_room_member(
     rid: [u8; 32],
     mid: [u8; 32],
     rooms: RoomRegistry,
-    db: &RelayDb,
-    rk: &[u8; 32],
-    dk: &Arc<ml_kem::DecapsulationKey<ml_kem::MlKem1024>>,
-    ek: &Arc<ml_kem::EncapsulationKey<ml_kem::MlKem1024>>,
 ) {
     let (mut r, mut w) = tokio::io::split(stream);
     tokio::spawn(async move {
@@ -607,17 +486,7 @@ pub(crate) async fn serve_room_member(
     let mut lock = rooms.lock().await;
     if let Some(room) = lock.get_mut(&rid) {
         if room.members.remove(&mid).is_some() {
-            eprintln!("[Relay] 成员 {} 离开，触发密钥轮换", hex::encode(mid));
-            let old_key = room.pq_room_key.clone();
-            let new_key = match rotate_and_rewrap(room, &rid, db, rk, dk, ek) {
-                Ok(k) => k,
-                Err(e) => {
-                    eprintln!("[Relay] 密钥轮换失败: {e}");
-                    return;
-                }
-            };
-            broadcast_new_key(room, &old_key, &new_key);
-            save_relay_rooms(db, rk, &lock);
+            eprintln!("[Relay] 成员 {} 离开", hex::encode(mid));
         }
     }
 }
@@ -773,8 +642,7 @@ pub(crate) async fn handle_invite_revoke(
 ///
 pub async fn run_room_process(port: u16, room_id_hex: &str, config_json: &str) {
     use crate::network::relay::crypto::{
-        derive_mlkem_keypair, derive_mlkem_seed, derive_relay_key, generate_pq_room_key,
-        load_relay_rooms, now_ms, room_history_cleanup, RelayRoom, RoomRegistry,
+        derive_relay_key, load_relay_rooms, room_history_cleanup, RelayRoom, RoomRegistry,
     };
 
     eprintln!("[RoomProcess] 启动房间子进程 port={port} room={room_id_hex}");
@@ -799,15 +667,8 @@ pub async fn run_room_process(port: u16, room_id_hex: &str, config_json: &str) {
         }
     };
 
-    // 派生中继密钥和 ML-KEM 密钥对
+    // 派生中继密钥
     let relay_key = derive_relay_key();
-    let seed = derive_mlkem_seed(&relay_key);
-    let (dk, ek) = derive_mlkem_keypair(&seed);
-    let dk = Arc::new(dk);
-    let ek = Arc::new(ek);
-
-    // 生成 PQ 房间密钥
-    let (pq_key, _ct, _enc) = generate_pq_room_key(&dk, &ek);
 
     // 派生房间持久化加密密钥。
     // info 标签 `nyarl-relay-room-storage-v1:{room_id_hex}` 用于按房间做 HKDF 域分离，
@@ -841,10 +702,6 @@ pub async fn run_room_process(port: u16, room_id_hex: &str, config_json: &str) {
         members,
         creator,
         config: config.clone(),
-        pq_room_key: pq_key,
-        pq_room_key_prev: None,
-        pq_room_key_ts: now_ms(),
-        ml_kem_ct: Vec::new(),
         file_count: 0,
         file_total_size: 0,
         invite_tokens: HashMap::new(),
@@ -852,7 +709,7 @@ pub async fn run_room_process(port: u16, room_id_hex: &str, config_json: &str) {
     rooms.lock().await.insert(room_id, room);
 
     // 从持久化加载已有房间状态（重启恢复）
-    let loaded = load_relay_rooms(&db, &rk, &dk);
+    let loaded = load_relay_rooms(&db, &rk);
     if !loaded.is_empty() {
         *rooms.lock().await = loaded;
         eprintln!(
@@ -905,8 +762,6 @@ pub async fn run_room_process(port: u16, room_id_hex: &str, config_json: &str) {
         let rooms = rooms.clone();
         let db = db.clone();
         let tk_rk = rk;
-        let dk = dk.clone();
-        let ek = ek.clone();
         let tls_identity = Arc::clone(&tls_identity);
 
         tokio::spawn(async move {
@@ -917,7 +772,7 @@ pub async fn run_room_process(port: u16, room_id_hex: &str, config_json: &str) {
                     return;
                 }
             };
-            if let Err(e) = dispatch_room(stream, rooms, &db, &tk_rk, &dk, &ek).await {
+            if let Err(e) = dispatch_room(stream, rooms, &db, &tk_rk).await {
                 eprintln!("[RoomProcess] {addr} err: {e}");
             }
         });
@@ -930,8 +785,6 @@ async fn dispatch_room(
     rooms: RoomRegistry,
     db: &RelayDb,
     rk: &[u8; 32],
-    dk: &Arc<ml_kem::DecapsulationKey<ml_kem::MlKem1024>>,
-    ek: &Arc<ml_kem::EncapsulationKey<ml_kem::MlKem1024>>,
 ) -> Result<(), String> {
     let tk = crate::network::relay::crypto::relay_ecd_h(&mut stream).await?;
 
@@ -948,11 +801,11 @@ async fn dispatch_room(
     match cmd {
         CMD_ROOM_CREATE => {
             // 创建者首次连接，作为成员加入房间
-            handle_room_create_with_payload(stream, tk, payload, rooms, db, rk, dk, ek).await?;
+            handle_room_create_with_payload(stream, tk, payload, rooms, db, rk).await?;
         }
         CMD_ROOM_JOIN => {
             // 受邀者加入房间
-            handle_room_join_with_payload(stream, tk, payload, rooms, db, rk, dk, ek).await?;
+            handle_room_join_with_payload(stream, tk, payload, rooms, db, rk).await?;
         }
         CMD_ROOM_MSG => handle_room_msg(stream, tk, payload, rooms, db, rk).await?,
         CMD_FILE_UPLOAD_INIT => {
@@ -1011,11 +864,6 @@ async fn dispatch_room(
             )
             .await?
         }
-        CMD_KEY_BROADCAST => {
-            let _ = (db, rk, dk, ek);
-            handle_key_broadcast(&mut stream, tk, payload, &rooms).await?
-        }
-        CMD_GET_ROOM_KEY => handle_get_room_key(&mut stream, tk, payload, &rooms).await?,
         CMD_CONFIG_UPDATE => handle_config_update(&mut stream, tk, payload, &rooms, db, rk).await?,
         CMD_INVITE_GEN => handle_invite_gen(&mut stream, tk, payload, &rooms, db, rk).await?,
         CMD_INVITE_REVOKE => handle_invite_revoke(&mut stream, tk, payload, &rooms, db, rk).await?,
