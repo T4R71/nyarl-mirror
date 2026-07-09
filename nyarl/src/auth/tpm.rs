@@ -25,6 +25,7 @@ pub fn is_tpm_available() -> bool {
     }
 }
 
+
 /// 用 TPM 密封 32 字节敏感数据（如身份种子）
 ///
 /// 返回不透明的密封 blob，只能在本机 TPM 上用 unseal 解开
@@ -65,8 +66,8 @@ pub fn tpm_unseal(sealed: &[u8]) -> Result<[u8; 32], PqcError> {
 #[cfg(target_os = "windows")]
 mod inner {
     use super::*;
-    use windows_sys::Win32::Security::Cryptography::*;
     use std::mem;
+    use windows_sys::Win32::Security::Cryptography::*;
 
     /// 探测 TPM 是否可用
     pub fn tpm_probe() -> Result<bool, ()> {
