@@ -93,7 +93,7 @@ user-invocable: true
 
 每个 `hkdf_expand` 调用的 `info` 参数 **必须** 在全局范围内唯一，用于域分离。
 
-**已有标签（禁止复用，共 19 个）**：
+**已有重要标签（禁止复用 维护时重新 grep `nyarl-`）**：
 
 | info 标签 | 位置 | 用途 |
 |-----------|------|------|
@@ -113,9 +113,19 @@ user-invocable: true
 | `nyarl-pass-data-v1` | passphrase.rs | 口令派生 data_key |
 | `nyarl-epoch-room-key-v1` | mls_group.rs | MLS epoch 密钥 |
 | `nyarl-rooms-v1:{room_id}` | mls_group.rs | 房间持久化密钥(动态) |
-| `nyarl-lockout-v1` | passphrase.rs | 锁定数据密钥 |
+| `nyarl-lockout-device-v2` | passphrase.rs | 设备锁定密钥 |
+| `nyarl-data-key-v3` | passphrase.rs/helpers.rs/cli.rs | 数据密钥派生 |
+| `nyarl-device-lock-v1` | passphrase.rs | device lock 绑定 |
+| `nyarl-pin-v2` | passphrase.rs | PIN 哈希前缀 |
 | `nyarl-relay-v1:{host}` | relay/crypto.rs | 中继主密钥(动态) |
-| `nyarl-relay-mlkem-seed-v1` | relay/crypto.rs | ML-KEM 种子派生 |
+| `nyarl-relay-machine-v3` | relay/crypto.rs | relay 机器绑定 |
+| `nyarl-relay-room-storage-v1:{room_id_hex}` | relay/room.rs | relay 房间存储域分离 |
+| `nyarl-invite-format-key-v2` | format.rs | 邀请码密钥主标签 |
+| `nyarl-config-v4:{host}` | store/config.rs | 配置加密域分离 |
+| `nyarl-msgs-v3:{room_id_hex}` | store/history.rs | 历史消息密钥 |
+| `nyarl-notes-v2` | store/history.rs | 备注密钥 |
+| `nyarl-room-msg-v1` | kdf.rs | 房间消息派生 |
+| `nyarl-room-ratchet-v1` | kdf.rs | 房间棘轮派生 |
 
 **新增标签规范**：`nyarl-{domain}-{purpose}-{version}`
 
@@ -197,7 +207,19 @@ user-invocable: true
 
 ---
 
-## 十六、Machine Bind Key（中继密钥防移植）
+## 十六、Relay TLS pinned 约束
+
+- relay 客户端必须通过 `connect_tls_pinned`
+- 生产路径必须提供期望指纹 不允许 `None`
+- relay 服务端必须通过 `accept_tls_server` 或 `TlsAcceptor`
+- 不要引入绕过 pinned verifier 的新连接路径
+- 创建码/邀请码必须包含 `tls-<64hex>`
+
+`connect_tls_insecure_for_local` 仅限本地兼容路径 审查时默认视为高风险入口。
+
+---
+
+## 十七、Machine Bind Key（中继密钥防移植）
 
 `relay/crypto.rs` 中 `machine_bind_key()` 用 hostname + OS + MachineGuid 绑定中继种子密钥：
 
@@ -211,7 +233,7 @@ machine_bind_key() = BLAKE2s256("nyarl-relay-machine-v3" || hostname || OS || ma
 
 ---
 
-## 十七、Seed Integrity Check（中继密钥防篡改）
+## 十八、Seed Integrity Check（中继密钥防篡改）
 
 `relay/crypto.rs` 中 `store_seed_with_integrity()` 存储种子时附带校验码：
 
@@ -224,7 +246,7 @@ stored = DryocSecretBox(nonce, machine_bind_key(), blob)
 
 ---
 
-## 十八、Atomic Write（文件原子写入）
+## 十九、Atomic Write（文件原子写入）
 
 `file_integrity.rs` 中 begin → write → commit 流程：
 
@@ -238,13 +260,13 @@ stored = DryocSecretBox(nonce, machine_bind_key(), blob)
 
 ---
 
-## 十九、Key Rewrap（PQ 密钥轮转时重包裹文件密钥）
+## 二十、Key Rewrap（PQ 密钥轮转时重包裹文件密钥）
 
 `relay/crypto.rs` 中 `rewrap_all_wrapped_keys()` 在 PQ 房间密钥轮转时：
 
 1. 用旧 `pq_room_key` 解密所有文件的 `wrapped_key`
 2. 用新 `pq_room_key` 重新包裹
-3. 更新 sled 中的 FileMeta
+3. 更新 Fjall 中的 `FileMeta`
 
 禁止在密钥轮转时跳过此步骤 — 否则旧文件无法解密。
 
@@ -256,9 +278,9 @@ stored = DryocSecretBox(nonce, machine_bind_key(), blob)
 
 ```
 [用户输入] → Argon2id(passphrase) → data_key (HKDF)
-     ├─ seed_key → Ed25519 身份种子（sled 加密）
-     ├─ config_key → AppConfig（sled 加密）
-     └─ history_key → 聊天历史（sled 加密）
+     ├─ seed_key → Ed25519 身份种子（Fjall auth keyspace 加密封装）
+     ├─ config_key → AppConfig（Fjall config keyspace 加密封装）
+     └─ history_key → 聊天历史（Fjall history/notes keyspace 加密封装）
 
 [P2P 连接]
      TCP: X25519(临时) → transport_key (BLAKE2b) → transport::send/recv
@@ -267,7 +289,9 @@ stored = DryocSecretBox(nonce, machine_bind_key(), blob)
      MLS: PqRoomKey 内层 + MLS 外层 → 群聊加密
 
 [中继安全]
+     TLS pinned: connect_tls_pinned(host, expected_fp) 必须提供期望指纹
      relay-key.bin: machine_bind_key() 加密 + BLAKE2s 完整性校验
+     RelayDb: Fjall keyspace `relay`
      PQ 密钥轮转: rewrap_all_wrapped_keys() 重包裹全部文件密钥
 ```
 
@@ -282,11 +306,14 @@ stored = DryocSecretBox(nonce, machine_bind_key(), blob)
 - `src/crypto/file_integrity.rs` — 原子写入 + Merkle 树
 - `src/crypto/pq_kem.rs` — ML-KEM-1024 封装/解封
 - `src/network/transport.rs` — 流传输加密（⚠️ 合法例外，非 sealed_box）
+- `src/network/tls.rs` — TLS pinned 指纹校验与服务端 TLS
 - `src/network/relay/crypto.rs` — 中继密钥管理 + machine_bind + 完整性校验
+- `src/store/storage.rs` — Fjall `OptimisticTxDatabase` 与 keyspace 打开
 - `src/auth/passphrase.rs` — Argon2id 口令管理
+- `src/auth/recovery.rs` — BIP39 恢复与恢复口令路径
 - `src/auth/time.rs` — 可信时间验证
+- `src/app/lock.rs` — 应用锁定入口与状态衔接
 - `src/crypto/mls_group.rs` — MLS 群组加密
 - `src/crypto/pq_kem.rs` — ML-KEM-1024 封装
 - `src/crypto/file_integrity.rs` — 文件完整性
-- `src/auth/passphrase.rs` — Argon2id 口令管理
 - `src/error.rs` — PqcError 枚举

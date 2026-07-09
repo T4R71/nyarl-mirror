@@ -1,6 +1,7 @@
 //! relay — 群聊房间服务 + 加密 mailbox
 //!
-//! All persistent data encrypted with `DryocSecretBox` stored in sled DB.
+//! TLS pinned 外层连接 + 内层 `relay_ecd_h` 与 XChaCha20-Poly1305 帧。
+//! 持久化使用 fjall 并通过 `sealed_box` 加密敏感数据。
 
 pub mod crypto;
 pub mod file;
@@ -54,7 +55,10 @@ pub(crate) async fn accept_relay_tls(
 ) -> Result<Box<dyn AsyncStream>, String> {
     accept_tls_server(stream, cert_identity)
         .await
-          .map(|stream| -> Box<dyn AsyncStream> { Box::new(stream) })
+        .map(|stream| {
+            let stream: Box<dyn AsyncStream> = Box::new(stream);
+            stream
+        })
         .map_err(|e| format!("relay tls accept: {e}"))
 }
 
@@ -167,7 +171,7 @@ pub async fn relay_create_room(
     if ok.first() != Some(&0x00) {
         return Err("room create failed".into());
     }
-    if ok.len() < 35 {
+    if ok.len() < 3 {
         return Err("room create response too short".into());
     }
     let history_count = usize::from(u16::from_le_bytes(
@@ -269,7 +273,7 @@ pub async fn relay_join_room(
     if ok.first() != Some(&0x00) {
         return Err("room join failed".into());
     }
-    if ok.len() < 35 {
+    if ok.len() < 3 {
         return Err("join response too short".into());
     }
     let history_count = usize::from(u16::from_le_bytes(

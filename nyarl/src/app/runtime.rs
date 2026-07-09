@@ -201,7 +201,7 @@ impl App {
         }
         // 2. Set new room
         self.room.selected_room = Some(room_idx);
-        // 3. Load from cache or read from sled
+        // 3. Load from cache or read from fjall
         if let Some((rid, _)) = self.room.rooms.get(room_idx) {
             let rid = *rid;
             if let Some(cached) = self.room.message_cache.remove(&rid) {

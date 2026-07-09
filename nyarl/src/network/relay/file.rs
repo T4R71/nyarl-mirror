@@ -67,7 +67,7 @@ fn read_file_chunk(
         .map_err(|e| format!("decrypt chunk: {e:?}"))
 }
 
-// ── 文件元数据 sled 存储 ──
+// ── 文件元数据 fjall 存储 ──
 
 fn save_file_meta(
     db: &RelayDb,

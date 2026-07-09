@@ -1,7 +1,7 @@
 //! TPM 2.0 抽象层
 //!
 //! 用于将身份种子密封（seal）到本机 TPM 芯片。
-//! 即使 sled DB 和密钥文件被窃取，没有原始 TPM 芯片也无法解密。
+//! 即使 fjall DB 与相关密封数据被窃取，没有原始 TPM 芯片也无法解密。
 //!
 //! ## 平台支持
 //! - Windows: 使用 `NCrypt` (CNG) + Microsoft Platform Crypto Provider

@@ -3,7 +3,8 @@
 //! - Argon2id 64 MiB / 6 迭代，~1s 登录延迟
 //! - 密码复杂度要求 + 阶梯锁定（第6次起递增）
 //! - 可信时间服务器验证（HTTPS Date header）
-//! - 支持密钥文件认证（V2 格式：随机种子直接作 `data_key`）
+//! - 数据密钥缓存 + BIP39/恢复口令相关路径 + PIN + 阶梯锁定
+//! - 支持 device lock / TPM 恢复与回退封装路径
 //! - 支持自动焚毁
 
 use crate::auth::time::fetch_trusted_time;

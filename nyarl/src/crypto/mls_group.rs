@@ -178,7 +178,7 @@ impl MlsGroupState {
         })
     }
 
-    /// 序列化整个 `MlsGroupState` 为加密字节（用于 sled 持久化）
+    /// 序列化整个 `MlsGroupState` 为加密字节（用于 fjall 持久化）
     /// 包含：MlsGroup（通过 `MemoryStorage` HashMap）、Signer、KeyPackage、PqRoomKey、metadata
     ///
     /// # Errors
