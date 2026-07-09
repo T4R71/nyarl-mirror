@@ -8,10 +8,14 @@ pub mod manager;
 pub mod protocol;
 pub mod room;
 
-pub(crate) use crypto::{relay_ecd_h, relay_encrypt_send, relay_decrypt_recv};
+pub(crate) use crypto::{relay_decrypt_recv, relay_ecd_h, relay_encrypt_send};
 pub use manager::run_manager;
 
 use crate::crypto::identity::Identity;
+use crate::network::node::AsyncStream;
+use crate::network::tls::{
+    accept_tls_server, connect_tls_pinned, Fingerprint, FingerprintAlgorithm, TlsCertIdentity,
+};
 
 /// 文件上传元数据（用于减少 `relay_file_upload_init` 参数数量）
 pub struct FileUploadMeta<'a> {
@@ -24,8 +28,55 @@ pub struct FileUploadMeta<'a> {
 /// 中继房间上下文（relay_addr + my_id + room_id 三元组）
 pub struct RelayCtx<'a> {
     pub relay_addr: &'a str,
+    pub tls_fingerprint: Fingerprint,
     pub my_id: &'a [u8; 32],
     pub room_id: &'a [u8; 32],
+}
+
+pub(crate) fn relay_tls_cert_paths() -> (&'static str, &'static str) {
+    ("relay-manager-data/tls-cert.der", "relay-manager-data/tls-key.der")
+}
+
+pub(crate) fn load_relay_tls_identity() -> Result<TlsCertIdentity, String> {
+    let (cert_path, key_path) = relay_tls_cert_paths();
+    TlsCertIdentity::load_or_generate(
+        cert_path,
+        key_path,
+        vec!["localhost".to_owned(), "127.0.0.1".to_owned(), "::1".to_owned()],
+        FingerprintAlgorithm::Sha256,
+    )
+    .map_err(|e| format!("relay tls identity: {e}"))
+}
+
+pub(crate) async fn accept_relay_tls(
+    stream: tokio::net::TcpStream,
+    cert_identity: &TlsCertIdentity,
+) -> Result<Box<dyn AsyncStream>, String> {
+    accept_tls_server(stream, cert_identity)
+        .await
+          .map(|stream| -> Box<dyn AsyncStream> { Box::new(stream) })
+        .map_err(|e| format!("relay tls accept: {e}"))
+}
+
+pub(crate) async fn connect_relay_tls(
+    host: &str,
+    port: u16,
+    use_tor: bool,
+    tls_fingerprint: Fingerprint,
+) -> Result<Box<dyn AsyncStream>, String> {
+    let stream = crate::network::tor::connect_with_tor(host, port, use_tor)
+        .await
+        .map_err(|e| format!("relay connect: {e}"))?;
+    connect_tls_pinned(stream, host, Some(tls_fingerprint))
+        .await
+            .map(|stream| -> Box<dyn AsyncStream> { Box::new(stream) })
+        .map_err(|e| format!("relay tls connect: {e}"))
+}
+
+fn relay_signature(identity: &Identity, cmd: u8, parts: &[&[u8]]) -> [u8; 64] {
+    identity
+        .sign(&protocol::signature_message(cmd, parts))
+        .to_bytes()
 }
 
 // -- 公共客户端 API --
@@ -37,22 +88,38 @@ pub struct RelayCtx<'a> {
 /// # Panics
 ///
 /// 数据切片不完整时可能 panic。
+#[allow(clippy::too_many_arguments)]
 pub async fn relay_create_room(
     relay_addr: &str,
+    tls_fingerprint: Fingerprint,
     my_id: &[u8; 32],
     room_id: &[u8; 32],
     identity_pk: &[u8; 32],
     create_token: &[u8; 16],
+    identity: &Identity,
     use_tor: bool,
-) -> Result<(Box<dyn crate::network::node::AsyncStream>, [u8; 32], Vec<([u8; 32], Vec<u8>)>), String>
-{
+) -> Result<
+    (
+        Box<dyn crate::network::node::AsyncStream>,
+        [u8; 32],
+        Vec<([u8; 32], Vec<u8>)>,
+    ),
+    String,
+> {
+    let empty_config: &[u8] = &[];
+    let sig = relay_signature(
+        identity,
+        protocol::CMD_ROOM_CREATE,
+        &[my_id, room_id, identity_pk, create_token, empty_config],
+    );
     // -- 阶段1: 向 Manager 获取房间子进程端口 --
     let (relay_host, relay_port) = crate::network::tor::parse_host_port(relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
 
     let room_port: u16;
     {
-        let mut mgr_stream = crate::network::tor::connect_with_tor(relay_host, relay_port, use_tor).await
+        let mut mgr_stream = connect_relay_tls(relay_host, relay_port, use_tor, tls_fingerprint)
+            .await
             .map_err(|e| format!("manager connect: {e}"))?;
         let tk = relay_ecd_h(&mut mgr_stream).await?;
         let mut header = vec![0x10u8];
@@ -60,15 +127,34 @@ pub async fn relay_create_room(
         header.extend_from_slice(room_id);
         header.extend_from_slice(identity_pk);
         header.extend_from_slice(create_token);
+        header.extend_from_slice(&sig);
         relay_encrypt_send(&mut mgr_stream, &tk, &header).await?;
         let ok = relay_decrypt_recv(&mut mgr_stream, &tk).await?;
-        if ok.first() != Some(&0x00) { return Err("manager create failed".into()); }
-        if ok.len() < 3 { return Err("manager response too short".into()); }
-        room_port = u16::from_le_bytes(ok.get(1..3).ok_or("bad port")?.try_into().map_err(|_e| "port parse")?);
+        if ok.first() != Some(&0x00) {
+            return Err("manager create failed".into());
+        }
+        if ok.len() < 35 {
+            return Err("manager response too short".into());
+        }
+        room_port = u16::from_le_bytes(
+            ok.get(1..3)
+                .ok_or("bad port")?
+                .try_into()
+                .map_err(|_e| "port parse")?,
+        );
+        let room_fp: Fingerprint = ok
+            .get(3..35)
+            .ok_or("bad fingerprint")?
+            .try_into()
+            .map_err(|_e| "fingerprint parse")?;
+        if room_fp != tls_fingerprint {
+            return Err("manager returned unexpected TLS fingerprint".into());
+        }
     } // mgr_stream dropped here
 
     // -- 阶段2: 连接房间子进程完成创建 --
-    let mut room_stream = crate::network::tor::connect_with_tor(relay_host, room_port, use_tor).await
+    let mut room_stream = connect_relay_tls(relay_host, room_port, use_tor, tls_fingerprint)
+        .await
         .map_err(|e| format!("room connect: {e}"))?;
     let tk = relay_ecd_h(&mut room_stream).await?;
     let mut header = vec![0x10u8];
@@ -76,13 +162,21 @@ pub async fn relay_create_room(
     header.extend_from_slice(room_id);
     header.extend_from_slice(identity_pk);
     header.extend_from_slice(create_token);
+    header.extend_from_slice(&sig);
     relay_encrypt_send(&mut room_stream, &tk, &header).await?;
     let ok = relay_decrypt_recv(&mut room_stream, &tk).await?;
-    if ok.first() != Some(&0x00) { return Err("room create failed".into()); }
-    if ok.len() < 35 { return Err("room create response too short".into()); }
-    let history_count = usize::from(u16::from_le_bytes(ok.get(1..3).ok_or("resp short")?.try_into().map_err(|_e| "bad history count".to_owned())?));
-    let mut pq_key = [0u8; 32];
-    pq_key.copy_from_slice(ok.get(3..35).ok_or("resp short")?);
+    if ok.first() != Some(&0x00) {
+        return Err("room create failed".into());
+    }
+    if ok.len() < 35 {
+        return Err("room create response too short".into());
+    }
+    let history_count = usize::from(u16::from_le_bytes(
+        ok.get(1..3)
+            .ok_or("resp short")?
+            .try_into()
+            .map_err(|_e| "bad history count".to_owned())?,
+    ));
     let mut history = Vec::new();
     for _ in 0..history_count {
         let frame = relay_decrypt_recv(&mut room_stream, &tk).await?;
@@ -92,28 +186,43 @@ pub async fn relay_create_room(
             history.push((sender, frame.get(32..).ok_or("frame short")?.to_vec()));
         }
     }
-    Ok((room_stream, pq_key, history))
+    Ok((room_stream, [0u8; 32], history))
 }
 
 /// # Errors
 ///
 /// 网络或协议错误时返回。
+#[allow(clippy::too_many_arguments)]
 pub async fn relay_join_room(
     relay_addr: &str,
+    tls_fingerprint: Fingerprint,
     my_id: &[u8; 32],
     room_id: &[u8; 32],
     identity_pk: &[u8; 32],
     invite_token: &[u8; 16],
+    identity: &Identity,
     use_tor: bool,
-) -> Result<(Box<dyn crate::network::node::AsyncStream>, [u8; 32], Vec<([u8; 32], Vec<u8>)>), String>
-{
+) -> Result<
+    (
+        Box<dyn crate::network::node::AsyncStream>,
+        [u8; 32],
+        Vec<([u8; 32], Vec<u8>)>,
+    ),
+    String,
+> {
+    let sig = relay_signature(
+        identity,
+        protocol::CMD_ROOM_JOIN,
+        &[my_id, room_id, identity_pk, invite_token],
+    );
     let (relay_host, relay_port) = crate::network::tor::parse_host_port(relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
 
     // -- 阶段1: 向 Manager 查询房间子进程端口 --
     let room_port: u16;
     {
-        let mut mgr_stream = crate::network::tor::connect_with_tor(relay_host, relay_port, use_tor).await
+        let mut mgr_stream = connect_relay_tls(relay_host, relay_port, use_tor, tls_fingerprint)
+            .await
             .map_err(|e| format!("manager connect: {e}"))?;
         let tk = relay_ecd_h(&mut mgr_stream).await?;
         let mut header = vec![0x11u8];
@@ -121,15 +230,34 @@ pub async fn relay_join_room(
         header.extend_from_slice(room_id);
         header.extend_from_slice(identity_pk);
         header.extend_from_slice(invite_token);
+        header.extend_from_slice(&sig);
         relay_encrypt_send(&mut mgr_stream, &tk, &header).await?;
         let ok = relay_decrypt_recv(&mut mgr_stream, &tk).await?;
-        if ok.first() != Some(&0x00) { return Err("manager query failed".into()); }
-        if ok.len() < 3 { return Err("manager response too short".into()); }
-        room_port = u16::from_le_bytes(ok.get(1..3).ok_or("bad port")?.try_into().map_err(|_e| "port parse")?);
+        if ok.first() != Some(&0x00) {
+            return Err("manager query failed".into());
+        }
+        if ok.len() < 35 {
+            return Err("manager response too short".into());
+        }
+        room_port = u16::from_le_bytes(
+            ok.get(1..3)
+                .ok_or("bad port")?
+                .try_into()
+                .map_err(|_e| "port parse")?,
+        );
+        let room_fp: Fingerprint = ok
+            .get(3..35)
+            .ok_or("bad fingerprint")?
+            .try_into()
+            .map_err(|_e| "fingerprint parse")?;
+        if room_fp != tls_fingerprint {
+            return Err("manager returned unexpected TLS fingerprint".into());
+        }
     } // mgr_stream dropped
 
     // -- 阶段2: 连接房间子进程加入 --
-    let mut room_stream = crate::network::tor::connect_with_tor(relay_host, room_port, use_tor).await
+    let mut room_stream = connect_relay_tls(relay_host, room_port, use_tor, tls_fingerprint)
+        .await
         .map_err(|e| format!("room connect: {e}"))?;
     let tk = relay_ecd_h(&mut room_stream).await?;
     let mut header = vec![0x11u8];
@@ -137,13 +265,21 @@ pub async fn relay_join_room(
     header.extend_from_slice(room_id);
     header.extend_from_slice(identity_pk);
     header.extend_from_slice(invite_token);
+    header.extend_from_slice(&sig);
     relay_encrypt_send(&mut room_stream, &tk, &header).await?;
     let ok = relay_decrypt_recv(&mut room_stream, &tk).await?;
-    if ok.first() != Some(&0x00) { return Err("room join failed".into()); }
-    if ok.len() < 35 { return Err("join response too short".into()); }
-    let history_count = usize::from(u16::from_le_bytes(ok.get(1..3).ok_or("resp short")?.try_into().map_err(|_e| "bad history count".to_owned())?));
-    let mut pq_key = [0u8; 32];
-    pq_key.copy_from_slice(ok.get(3..35).ok_or("resp short")?);
+    if ok.first() != Some(&0x00) {
+        return Err("room join failed".into());
+    }
+    if ok.len() < 35 {
+        return Err("join response too short".into());
+    }
+    let history_count = usize::from(u16::from_le_bytes(
+        ok.get(1..3)
+            .ok_or("resp short")?
+            .try_into()
+            .map_err(|_e| "bad history count".to_owned())?,
+    ));
     let mut history = Vec::with_capacity(history_count);
     for _ in 0..history_count {
         let frame = relay_decrypt_recv(&mut room_stream, &tk).await?;
@@ -153,7 +289,7 @@ pub async fn relay_join_room(
             history.push((sender, frame.get(32..).ok_or("frame short")?.to_vec()));
         }
     }
-    Ok((room_stream, pq_key, history))
+    Ok((room_stream, [0u8; 32], history))
 }
 
 /// # Errors
@@ -161,6 +297,7 @@ pub async fn relay_join_room(
 /// 网络或协议错误时返回。
 pub async fn relay_send_room_msg(
     relay_addr: &str,
+    tls_fingerprint: Fingerprint,
     sender: &[u8; 32],
     room_id: &[u8; 32],
     data: &[u8],
@@ -169,8 +306,7 @@ pub async fn relay_send_room_msg(
 ) -> Result<(), String> {
     let (host, port) = crate::network::tor::parse_host_port(relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
-    let mut stream = crate::network::tor::connect_with_tor(host, port, use_tor).await
-        .map_err(|e| format!("relay connect: {e}"))?;
+    let mut stream = connect_relay_tls(host, port, use_tor, tls_fingerprint).await?;
     let tk = relay_ecd_h(&mut stream).await?;
     let mut header = vec![0x12u8];
     header.extend_from_slice(sender);
@@ -185,7 +321,9 @@ pub async fn relay_send_room_msg(
     header.extend_from_slice(data);
     relay_encrypt_send(&mut stream, &tk, &header).await?;
     let ok = relay_decrypt_recv(&mut stream, &tk).await?;
-    if ok.first() != Some(&0x00) { return Err("send failed".into()); }
+    if ok.first() != Some(&0x00) {
+        return Err("send failed".into());
+    }
     Ok(())
 }
 
@@ -204,13 +342,12 @@ pub async fn relay_file_upload_init(
     file_id: &[u8; 16],
     meta: &FileUploadMeta<'_>,
     identity: &Identity,
-    root_hash: Option<&[u8; 32]>,
+    root_hash: &[u8; 32],
     use_tor: bool,
 ) -> Result<(), String> {
     let (host, port) = crate::network::tor::parse_host_port(ctx.relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
-    let mut stream = crate::network::tor::connect_with_tor(host, port, use_tor).await
-        .map_err(|e| format!("relay connect: {e}"))?;
+    let mut stream = connect_relay_tls(host, port, use_tor, ctx.tls_fingerprint).await?;
     let tk = relay_ecd_h(&mut stream).await?;
     let mut header = vec![0x13u8];
     header.extend_from_slice(ctx.my_id);
@@ -224,9 +361,7 @@ pub async fn relay_file_upload_init(
         s.extend_from_slice(meta.name.as_bytes());
         s.extend_from_slice(&meta.size.to_le_bytes());
         s.extend_from_slice(&(4u32 * 1024 * 1024).to_le_bytes());
-        if let Some(rh) = &root_hash {
-            s.extend_from_slice(*rh);
-        }
+        s.extend_from_slice(root_hash);
         s
     };
     let sig = identity.sign(&sig_payload);
@@ -237,21 +372,19 @@ pub async fn relay_file_upload_init(
     header.extend_from_slice(&meta.size.to_le_bytes());
     header.extend_from_slice(&(4u32 * 1024 * 1024).to_le_bytes());
     header.extend_from_slice(&meta.total_chunks.to_le_bytes());
-    header.extend_from_slice(&u16::try_from(meta.wrapped_key.len()).unwrap_or(u16::MAX).to_le_bytes());
+    header.extend_from_slice(
+        &u16::try_from(meta.wrapped_key.len())
+            .unwrap_or(u16::MAX)
+            .to_le_bytes(),
+    );
     header.extend_from_slice(meta.wrapped_key);
-    // root_hash
-    match root_hash {
-        Some(rh) => {
-            header.push(32u8);
-            header.extend_from_slice(rh);
-        }
-        None => {
-            header.push(0u8);
-        }
-    }
+    header.push(32u8);
+    header.extend_from_slice(root_hash);
     relay_encrypt_send(&mut stream, &tk, &header).await?;
     let ok = relay_decrypt_recv(&mut stream, &tk).await?;
-    if ok.first() != Some(&0x00) { return Err("upload init failed".into()); }
+    if ok.first() != Some(&0x00) {
+        return Err("upload init failed".into());
+    }
     Ok(())
 }
 
@@ -259,28 +392,35 @@ pub async fn relay_file_upload_init(
 ///
 /// 网络或协议错误时返回。
 pub async fn relay_file_upload_data(
-    relay_addr: &str,
-    my_id: &[u8; 32],
-    room_id: &[u8; 32],
+    ctx: &RelayCtx<'_>,
     file_id: &[u8; 16],
     chunk_idx: u32,
     data: &[u8],
+    identity: &Identity,
     use_tor: bool,
 ) -> Result<(), String> {
-    let (host, port) = crate::network::tor::parse_host_port(relay_addr)
+    let (host, port) = crate::network::tor::parse_host_port(ctx.relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
-    let mut stream = crate::network::tor::connect_with_tor(host, port, use_tor).await
-        .map_err(|e| format!("relay connect: {e}"))?;
+    let mut stream = connect_relay_tls(host, port, use_tor, ctx.tls_fingerprint).await?;
     let tk = relay_ecd_h(&mut stream).await?;
     let mut header = vec![0x14u8];
-    header.extend_from_slice(my_id);
-    header.extend_from_slice(room_id);
+    header.extend_from_slice(ctx.my_id);
+    header.extend_from_slice(ctx.room_id);
     header.extend_from_slice(file_id);
-    header.extend_from_slice(&chunk_idx.to_le_bytes());
+    let chunk_idx_bytes = chunk_idx.to_le_bytes();
+    header.extend_from_slice(&chunk_idx_bytes);
+    let sig = relay_signature(
+        identity,
+        protocol::CMD_FILE_UPLOAD_DATA,
+        &[ctx.my_id, ctx.room_id, file_id, &chunk_idx_bytes, data],
+    );
+    header.extend_from_slice(&sig);
     header.extend_from_slice(data);
     relay_encrypt_send(&mut stream, &tk, &header).await?;
     let ok = relay_decrypt_recv(&mut stream, &tk).await?;
-    if ok.first() != Some(&0x00) { return Err("upload data failed".into()); }
+    if ok.first() != Some(&0x00) {
+        return Err("upload data failed".into());
+    }
     Ok(())
 }
 
@@ -289,24 +429,32 @@ pub async fn relay_file_upload_data(
 /// 网络或协议错误时返回。
 pub async fn relay_file_upload_done(
     relay_addr: &str,
+    tls_fingerprint: Fingerprint,
     my_id: &[u8; 32],
     room_id: &[u8; 32],
     file_id: &[u8; 16],
-    _identity: &Identity,
+    identity: &Identity,
     use_tor: bool,
 ) -> Result<(), String> {
     let (host, port) = crate::network::tor::parse_host_port(relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
-    let mut stream = crate::network::tor::connect_with_tor(host, port, use_tor).await
-        .map_err(|e| format!("relay connect: {e}"))?;
+    let mut stream = connect_relay_tls(host, port, use_tor, tls_fingerprint).await?;
     let tk = relay_ecd_h(&mut stream).await?;
     let mut header = vec![0x15u8];
     header.extend_from_slice(my_id);
     header.extend_from_slice(room_id);
     header.extend_from_slice(file_id);
+    let sig = relay_signature(
+        identity,
+        protocol::CMD_FILE_UPLOAD_DONE,
+        &[my_id, room_id, file_id],
+    );
+    header.extend_from_slice(&sig);
     relay_encrypt_send(&mut stream, &tk, &header).await?;
     let ok = relay_decrypt_recv(&mut stream, &tk).await?;
-    if ok.first() != Some(&0x00) { return Err("upload done failed".into()); }
+    if ok.first() != Some(&0x00) {
+        return Err("upload done failed".into());
+    }
     Ok(())
 }
 
@@ -318,25 +466,37 @@ pub async fn relay_file_upload_done(
 /// 数据切片不完整时可能 panic。
 pub async fn relay_file_list(
     relay_addr: &str,
+    tls_fingerprint: Fingerprint,
     my_id: &[u8; 32],
     room_id: &[u8; 32],
+    identity: &Identity,
     use_tor: bool,
 ) -> Result<String, String> {
     let (host, port) = crate::network::tor::parse_host_port(relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
-    let mut stream = crate::network::tor::connect_with_tor(host, port, use_tor).await
-        .map_err(|e| format!("relay connect: {e}"))?;
+    let mut stream = connect_relay_tls(host, port, use_tor, tls_fingerprint).await?;
     let tk = relay_ecd_h(&mut stream).await?;
     let mut header = vec![0x16u8];
     header.extend_from_slice(my_id);
     header.extend_from_slice(room_id);
+    let sig = relay_signature(identity, protocol::CMD_FILE_LIST, &[my_id, room_id]);
+    header.extend_from_slice(&sig);
     relay_encrypt_send(&mut stream, &tk, &header).await?;
     let ok = relay_decrypt_recv(&mut stream, &tk).await?;
-    if ok.first() != Some(&0x00) { return Err("file list failed".into()); }
+    if ok.first() != Some(&0x00) {
+        return Err("file list failed".into());
+    }
     // 响应: [0x00][json_len:4][json_str]
-    if ok.len() < 5 { return Ok("[]".into()); }
-    let json_len = usize::try_from(u32::from_le_bytes(ok.get(1..5).ok_or("resp short")?.try_into().unwrap())).unwrap_or(0);
-    if 5_usize.checked_add(json_len).ok_or("overflow")? > ok.len() { return Ok("[]".into()); }
+    if ok.len() < 5 {
+        return Ok("[]".into());
+    }
+    let json_len = usize::try_from(u32::from_le_bytes(
+        ok.get(1..5).ok_or("resp short")?.try_into().unwrap(),
+    ))
+    .unwrap_or(0);
+    if 5_usize.checked_add(json_len).ok_or("overflow")? > ok.len() {
+        return Ok("[]".into());
+    }
     let end = 5_usize.checked_add(json_len).ok_or("overflow")?;
     let json_str = String::from_utf8_lossy(ok.get(5..end).ok_or("resp short")?).to_string();
     Ok(json_str)
@@ -348,27 +508,38 @@ pub async fn relay_file_list(
 /// # Panics
 ///
 /// 数据切片不完整时可能 panic。
+#[allow(clippy::too_many_arguments)]
 pub async fn relay_file_download(
     relay_addr: &str,
+    tls_fingerprint: Fingerprint,
     my_id: &[u8; 32],
     room_id: &[u8; 32],
     file_id: &[u8; 16],
     chunk_idx: u32,
+    identity: &Identity,
     use_tor: bool,
 ) -> Result<Vec<u8>, String> {
     let (host, port) = crate::network::tor::parse_host_port(relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
-    let mut stream = crate::network::tor::connect_with_tor(host, port, use_tor).await
-        .map_err(|e| format!("relay connect: {e}"))?;
+    let mut stream = connect_relay_tls(host, port, use_tor, tls_fingerprint).await?;
     let tk = relay_ecd_h(&mut stream).await?;
     let mut header = vec![0x17u8];
     header.extend_from_slice(my_id);
     header.extend_from_slice(room_id);
     header.extend_from_slice(file_id);
-    header.extend_from_slice(&chunk_idx.to_le_bytes());
+    let chunk_idx_bytes = chunk_idx.to_le_bytes();
+    header.extend_from_slice(&chunk_idx_bytes);
+    let sig = relay_signature(
+        identity,
+        protocol::CMD_FILE_DOWNLOAD,
+        &[my_id, room_id, file_id, &chunk_idx_bytes],
+    );
+    header.extend_from_slice(&sig);
     relay_encrypt_send(&mut stream, &tk, &header).await?;
     let ok = relay_decrypt_recv(&mut stream, &tk).await?;
-    if ok.first() != Some(&0x00) { return Err("download failed".into()); }
+    if ok.first() != Some(&0x00) {
+        return Err("download failed".into());
+    }
     Ok(ok.get(1..).ok_or("resp short")?.to_vec())
 }
 
@@ -380,20 +551,27 @@ pub async fn relay_file_download(
 /// 数据切片不完整时可能 panic。
 pub async fn relay_file_resume(
     relay_addr: &str,
+    tls_fingerprint: Fingerprint,
     my_id: &[u8; 32],
     room_id: &[u8; 32],
     file_id: &[u8; 16],
+    identity: &Identity,
     use_tor: bool,
 ) -> Result<Vec<u32>, String> {
     let (host, port) = crate::network::tor::parse_host_port(relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
-    let mut stream = crate::network::tor::connect_with_tor(host, port, use_tor).await
-        .map_err(|e| format!("relay connect: {e}"))?;
+    let mut stream = connect_relay_tls(host, port, use_tor, tls_fingerprint).await?;
     let tk = relay_ecd_h(&mut stream).await?;
     let mut header = vec![0x1Bu8];
     header.extend_from_slice(my_id);
     header.extend_from_slice(room_id);
     header.extend_from_slice(file_id);
+    let sig = relay_signature(
+        identity,
+        protocol::CMD_FILE_RESUME,
+        &[my_id, room_id, file_id],
+    );
+    header.extend_from_slice(&sig);
     relay_encrypt_send(&mut stream, &tk, &header).await?;
     let ok = relay_decrypt_recv(&mut stream, &tk).await?;
     if ok.first() != Some(&0x00) {
@@ -403,13 +581,19 @@ pub async fn relay_file_resume(
     if ok.len() < 5 {
         return Ok(Vec::new());
     }
-    let count = usize::try_from(u32::from_le_bytes(ok.get(1..5).ok_or("resp short")?.try_into().unwrap())).unwrap_or(0);
+    let count = usize::try_from(u32::from_le_bytes(
+        ok.get(1..5).ok_or("resp short")?.try_into().unwrap(),
+    ))
+    .unwrap_or(0);
     let mut chunks = Vec::with_capacity(count);
     for i in 0..count {
-        let offset = 5_usize.checked_add(i.checked_mul(4).ok_or("overflow")?).ok_or("overflow")?;
+        let offset = 5_usize
+            .checked_add(i.checked_mul(4).ok_or("overflow")?)
+            .ok_or("overflow")?;
         if offset.checked_add(4).ok_or("overflow")? <= ok.len() {
             let end = offset.checked_add(4).ok_or("overflow")?;
-            let idx = u32::from_le_bytes(ok.get(offset..end).ok_or("resp short")?.try_into().unwrap());
+            let idx =
+                u32::from_le_bytes(ok.get(offset..end).ok_or("resp short")?.try_into().unwrap());
             chunks.push(idx);
         }
     }
@@ -421,6 +605,7 @@ pub async fn relay_file_resume(
 /// 网络或协议错误时返回。
 pub async fn relay_file_delete(
     relay_addr: &str,
+    tls_fingerprint: Fingerprint,
     my_id: &[u8; 32],
     room_id: &[u8; 32],
     file_id: &[u8; 16],
@@ -429,8 +614,7 @@ pub async fn relay_file_delete(
 ) -> Result<(), String> {
     let (host, port) = crate::network::tor::parse_host_port(relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
-    let mut stream = crate::network::tor::connect_with_tor(host, port, use_tor).await
-        .map_err(|e| format!("relay connect: {e}"))?;
+    let mut stream = connect_relay_tls(host, port, use_tor, tls_fingerprint).await?;
     let tk = relay_ecd_h(&mut stream).await?;
     let sig_payload = {
         let mut s = Vec::new();
@@ -461,21 +645,26 @@ pub async fn relay_file_delete(
 /// 数据切片不完整时可能 panic。
 pub async fn relay_get_room_key(
     relay_addr: &str,
+    tls_fingerprint: Fingerprint,
     my_id: &[u8; 32],
     room_id: &[u8; 32],
+    identity: &Identity,
     use_tor: bool,
 ) -> Result<(Box<dyn crate::network::node::AsyncStream>, [u8; 32]), String> {
     let (host, port) = crate::network::tor::parse_host_port(relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
-    let mut stream = crate::network::tor::connect_with_tor(host, port, use_tor).await
-        .map_err(|e| format!("relay connect: {e}"))?;
+    let mut stream = connect_relay_tls(host, port, use_tor, tls_fingerprint).await?;
     let tk = relay_ecd_h(&mut stream).await?;
     let mut header = vec![0x19u8];
     header.extend_from_slice(my_id);
     header.extend_from_slice(room_id);
+    let sig = relay_signature(identity, protocol::CMD_GET_ROOM_KEY, &[my_id, room_id]);
+    header.extend_from_slice(&sig);
     relay_encrypt_send(&mut stream, &tk, &header).await?;
     let ok = relay_decrypt_recv(&mut stream, &tk).await?;
-    if ok.first() != Some(&0x00) { return Err("get_room_key failed".into()); }
+    if ok.first() != Some(&0x00) {
+        return Err("get_room_key failed".into());
+    }
     let mut pq_key = [0u8; 32];
     if ok.len() >= 33 {
         pq_key.copy_from_slice(ok.get(1..33).ok_or("resp short")?);
@@ -488,6 +677,7 @@ pub async fn relay_get_room_key(
 /// 网络或协议错误时返回。
 pub async fn relay_config_update(
     relay_addr: &str,
+    tls_fingerprint: Fingerprint,
     my_id: &[u8; 32],
     room_id: &[u8; 32],
     config_json: &str,
@@ -496,8 +686,7 @@ pub async fn relay_config_update(
 ) -> Result<(), String> {
     let (host, port) = crate::network::tor::parse_host_port(relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
-    let mut stream = crate::network::tor::connect_with_tor(host, port, use_tor).await
-        .map_err(|e| format!("relay connect: {e}"))?;
+    let mut stream = connect_relay_tls(host, port, use_tor, tls_fingerprint).await?;
     let tk = relay_ecd_h(&mut stream).await?;
     let config_bytes = config_json.as_bytes();
     let mut sig_payload = Vec::new();
@@ -509,10 +698,52 @@ pub async fn relay_config_update(
     header.extend_from_slice(my_id);
     header.extend_from_slice(room_id);
     header.extend_from_slice(&sig.to_bytes());
-    header.extend_from_slice(&u16::try_from(config_bytes.len()).unwrap_or(u16::MAX).to_le_bytes());
+    header.extend_from_slice(
+        &u16::try_from(config_bytes.len())
+            .unwrap_or(u16::MAX)
+            .to_le_bytes(),
+    );
     header.extend_from_slice(config_bytes);
     relay_encrypt_send(&mut stream, &tk, &header).await?;
     let ok = relay_decrypt_recv(&mut stream, &tk).await?;
-    if ok.first() != Some(&0x00) { return Err("config update failed".into()); }
+    if ok.first() != Some(&0x00) {
+        return Err("config update failed".into());
+    }
     Ok(())
+}
+
+pub async fn relay_generate_room_invite_code(
+    relay_addr: &str,
+    tls_fingerprint: Fingerprint,
+    my_id: &[u8; 32],
+    room_id: &[u8; 32],
+    identity: &Identity,
+    use_tor: bool,
+) -> Result<String, String> {
+    let (host, port) = crate::network::tor::parse_host_port(relay_addr)
+        .map_err(|e| format!("relay parse: {e}"))?;
+    let mut stream = connect_relay_tls(host, port, use_tor, tls_fingerprint).await?;
+    let tk = relay_ecd_h(&mut stream).await?;
+    let sig = relay_signature(identity, protocol::CMD_INVITE_GEN, &[my_id, room_id]);
+    let mut header = vec![protocol::CMD_INVITE_GEN];
+    header.extend_from_slice(my_id);
+    header.extend_from_slice(room_id);
+    header.extend_from_slice(&sig);
+    relay_encrypt_send(&mut stream, &tk, &header).await?;
+    let ok = relay_decrypt_recv(&mut stream, &tk).await?;
+    if ok.first() != Some(&0x00) || ok.len() < 17 {
+        return Err("invite generate failed".into());
+    }
+    let token: [u8; 16] = ok
+        .get(1..17)
+        .ok_or("invite token short")?
+        .try_into()
+        .map_err(|_e| "invite token parse")?;
+    Ok(crate::format::format_room_invite_code(
+        host,
+        port,
+        &tls_fingerprint,
+        room_id,
+        &token,
+    ))
 }
