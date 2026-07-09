@@ -1,9 +1,10 @@
 use crate::error::PqcError;
 use fjall::{
-    KeyspaceCreateOptions, OptimisticTxDatabase, OptimisticTxKeyspace, OptimisticWriteTx,
-    Readable, Snapshot,
+    KeyspaceCreateOptions, OptimisticTxDatabase, OptimisticTxKeyspace, OptimisticWriteTx, Readable,
+    Snapshot,
 };
 use std::path::Path;
+use zeroize::Zeroizing;
 
 #[derive(Clone)]
 pub struct AppStorage {
@@ -62,7 +63,11 @@ impl AppStorage {
     }
 
     /// 基于 db 的快照只读操作（通过 keyspace 读）
-    pub(crate) fn ks_read<T, F>(db: &OptimisticTxDatabase, ks: &OptimisticTxKeyspace, f: F) -> Result<T, PqcError>
+    pub(crate) fn ks_read<T, F>(
+        db: &OptimisticTxDatabase,
+        ks: &OptimisticTxKeyspace,
+        f: F,
+    ) -> Result<T, PqcError>
     where
         F: FnOnce(&Snapshot, &OptimisticTxKeyspace) -> Result<T, PqcError>,
     {
@@ -71,7 +76,11 @@ impl AppStorage {
     }
 
     /// 基于 db 的写入事务（通过 keyspace 写）
-    pub(crate) fn ks_write<F>(db: &OptimisticTxDatabase, ks: &OptimisticTxKeyspace, f: F) -> Result<(), PqcError>
+    pub(crate) fn ks_write<F>(
+        db: &OptimisticTxDatabase,
+        ks: &OptimisticTxKeyspace,
+        f: F,
+    ) -> Result<(), PqcError>
     where
         F: FnOnce(&mut OptimisticWriteTx, &OptimisticTxKeyspace) -> Result<(), PqcError>,
     {
@@ -117,11 +126,12 @@ impl AppStorage {
         if let Some(sealed) = self.load_device_binding()? {
             match crate::auth::passphrase::unseal_with_device_key(&sealed) {
                 Ok(plain) => {
+                    let plain = Zeroizing::new(plain);
                     if plain.len() != 32 {
                         return Err(PqcError::Storage("设备密钥解封结果长度异常".into()));
                     }
                     let mut seed = [0u8; 32];
-                    seed.copy_from_slice(&plain);
+                    seed.copy_from_slice(plain.as_slice());
                     return Ok(Some(seed));
                 }
                 Err(_) => { /* 设备密钥也失败 */ }
@@ -237,9 +247,7 @@ impl AppStorage {
             self.write_tx(|tx| {
                 let items: Vec<Vec<u8>> = tx
                     .iter(ks)
-                    .filter_map(|item| {
-                        item.key().ok().map(|k| k.to_vec())
-                    })
+                    .filter_map(|item| item.key().ok().map(|k| k.to_vec()))
                     .collect();
                 for k in &items {
                     tx.remove(ks, k);

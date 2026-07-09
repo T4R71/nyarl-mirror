@@ -1,21 +1,28 @@
-use crate::app::types::*;
 use crate::app::helpers::*;
+use crate::app::types::*;
 use crate::network::node::NetCmd;
 use crate::store::storage::AppStorage;
 use fjall::Readable;
-use std::sync::Arc;
 use parking_lot::Mutex as ParkingMutex;
+use std::sync::Arc;
+use zeroize::Zeroizing;
 
 impl App {
-
     /// TPM 自动解封启动（日常零输入路径）
     pub fn setup_auto_tpm(&mut self) {
-        if self.setup_pending { return; }
+        if self.setup_pending {
+            return;
+        }
         self.setup_pending = true;
         let port = self.net.port;
         let data_dir = self.data_dir.clone();
         let storage = match self.storage.take() {
-            Some(s) => s, None => { self.auth.passphrase_error = "Storage lost".into(); self.setup_pending = false; return; }
+            Some(s) => s,
+            None => {
+                self.auth.passphrase_error = "Storage lost".into();
+                self.setup_pending = false;
+                return;
+            }
         };
         let runtime = self.runtime.take();
         let shared: Arc<ParkingMutex<Option<SetupPayload>>> = Arc::new(ParkingMutex::new(None));
@@ -30,88 +37,132 @@ impl App {
             .name("setup".into())
             .stack_size(4 * 1024 * 1024)
             .spawn(move || {
-            let result: Result<(), String> = (|| {
-                let is_first = {
-                    let s_guard = s_ref.lock();
-                    let s = s_guard.as_ref().ok_or("Storage lost")?;
-                    AppStorage::ks_read(&s.db, &s.auth_ks, |snap, ks| {
-                        snap.get(ks, b"auth:default")
-                            .map(|opt| opt.is_none())
-                            .map_err(|e| crate::error::PqcError::Storage(format!("get: {e}")))
-                    }).map_err(|e| format!("read auth:default: {e:?}"))?
-                };
-
-                if is_first {
-                    // 首次：生成熵和助记词（暂不 TPM seal，等 passphrase 后再派生并 seal）
-                    let seed = crate::crypto::identity::random_bytes(32);
-                    let seed_arr: [u8; 32] = seed.as_slice().try_into().map_err(|_e| "seed convert")?;
-                    let mnemonic = crate::auth::recovery::mnemonic_from_seed(&seed_arr)
-                        .map_err(|e| format!("mnemonic: {e:?}"))?;
-
-                    // 暂时保存原始熵（等用户完成 passphrase 后再 TPM seal）
-                    {
+                let result: Result<(), String> = (|| {
+                    let is_first = {
                         let s_guard = s_ref.lock();
                         let s = s_guard.as_ref().ok_or("Storage lost")?;
-                        AppStorage::ks_write(&s.db, &s.auth_ks, |tx, ks| {
-                            tx.insert(ks, b"identity:raw_entropy", seed_arr.as_slice());
-                            Ok(())
-                        }).map_err(|e| format!("save raw entropy: {e:?}"))?;
+                        AppStorage::ks_read(&s.db, &s.auth_ks, |snap, ks| {
+                            snap.get(ks, b"auth:default")
+                                .map(|opt| opt.is_none())
+                                .map_err(|e| crate::error::PqcError::Storage(format!("get: {e}")))
+                        })
+                        .map_err(|e| format!("read auth:default: {e:?}"))?
+                    };
+
+                    if is_first {
+                        // 首次：仅生成一次身份 seed，并复用于助记词/身份/data key 派生
+                        let mut seed_arr = Zeroizing::new([0u8; 32]);
+                        getrandom::getrandom(seed_arr.as_mut())
+                            .map_err(|e| format!("seed rng: {e}"))?;
+                        let mnemonic = crate::auth::recovery::mnemonic_from_seed(&seed_arr)
+                            .map_err(|e| format!("mnemonic: {e:?}"))?;
+
+                        // 暂时保存 identity seed（等用户完成引导后再 seal）
+                        {
+                            let s_guard = s_ref.lock();
+                            let s = s_guard.as_ref().ok_or("Storage lost")?;
+                            AppStorage::ks_write(&s.db, &s.auth_ks, |tx, ks| {
+                                tx.insert(ks, b"identity:raw_entropy", seed_arr.as_ref());
+                                Ok(())
+                            })
+                            .map_err(|e| format!("save raw entropy: {e:?}"))?;
+                        }
+
+                        // 存储助记词短语供 UI 展示
+                        let phrase = mnemonic.to_string();
+                        crate::auth::passphrase::set_username("default");
+
+                        let s = s_ref.lock().take().ok_or("Storage lost".to_owned())?;
+                        let r = r_ref.lock().take();
+                        let (
+                            storage,
+                            runtime,
+                            cmd_tx,
+                            event_rx,
+                            peer_id_hex,
+                            safety_code,
+                            identity_pk_hex,
+                            identity_pk_bytes,
+                            messages,
+                        ) = setup_identity_and_network(s, port, data_dir, r)?;
+                        let mut payload = SetupPayload::success((
+                            storage,
+                            runtime.clone(),
+                            cmd_tx,
+                            event_rx,
+                            peer_id_hex,
+                            safety_code,
+                            identity_pk_hex,
+                            identity_pk_bytes,
+                            messages,
+                        ));
+                        payload.mnemonic_phrase = Some(phrase);
+                        payload.is_first = true;
+                        payload.storage = storage_holder.lock().take().or(payload.storage);
+                        payload.runtime = runtime_holder.lock().take().or(payload.runtime);
+                        *shared.lock() = Some(payload);
+                    } else {
+                        // 非首次：直接 TPM 自动解封
+                        crate::auth::passphrase::set_username("default");
+                        let s = s_ref.lock().take().ok_or("Storage lost".to_owned())?;
+                        let r = r_ref.lock().take();
+                        let (
+                            storage,
+                            runtime,
+                            cmd_tx,
+                            event_rx,
+                            peer_id_hex,
+                            safety_code,
+                            identity_pk_hex,
+                            identity_pk_bytes,
+                            messages,
+                        ) = setup_identity_and_network(s, port, data_dir, r)?;
+                        let mut payload = SetupPayload::success((
+                            storage,
+                            runtime.clone(),
+                            cmd_tx,
+                            event_rx,
+                            peer_id_hex,
+                            safety_code,
+                            identity_pk_hex,
+                            identity_pk_bytes,
+                            messages,
+                        ));
+                        payload.is_first = false;
+                        payload.storage = storage_holder.lock().take().or(payload.storage);
+                        payload.runtime = runtime_holder.lock().take().or(payload.runtime);
+                        *shared.lock() = Some(payload);
                     }
-
-                    // 存储助记词短语供 UI 展示
-                    let phrase = mnemonic.to_string();
-                    crate::auth::passphrase::set_username("default");
-
-                    let s = s_ref.lock().take().ok_or("Storage lost".to_owned())?;
-                    let r = r_ref.lock().take();
-                    let (storage, runtime, cmd_tx, event_rx, peer_id_hex, safety_code, identity_pk_hex, identity_pk_bytes, messages) =
-                        setup_identity_and_network(s, port, data_dir, r)?;
-                    let mut payload = SetupPayload::success((storage, runtime.clone(), cmd_tx, event_rx, peer_id_hex, safety_code, identity_pk_hex, identity_pk_bytes, messages));
-                    payload.mnemonic_phrase = Some(phrase);
-                    payload.is_first = true;
-                    payload.storage = storage_holder.lock().take().or(payload.storage);
-                    payload.runtime = runtime_holder.lock().take().or(payload.runtime);
-                    *shared.lock() = Some(payload);
-                } else {
-                    // 非首次：直接 TPM 自动解封
-                    crate::auth::passphrase::set_username("default");
-                    let s = s_ref.lock().take().ok_or("Storage lost".to_owned())?;
-                    let r = r_ref.lock().take();
-                    let (storage, runtime, cmd_tx, event_rx, peer_id_hex, safety_code, identity_pk_hex, identity_pk_bytes, messages) =
-                        setup_identity_and_network(s, port, data_dir, r)?;
-                    let mut payload = SetupPayload::success((storage, runtime.clone(), cmd_tx, event_rx, peer_id_hex, safety_code, identity_pk_hex, identity_pk_bytes, messages));
-                    payload.is_first = false;
-                    payload.storage = storage_holder.lock().take().or(payload.storage);
-                    payload.runtime = runtime_holder.lock().take().or(payload.runtime);
-                    *shared.lock() = Some(payload);
+                    Ok(())
+                })();
+                if let Err(e) = result {
+                    crate::dlog!("[setup] ERROR: {}", e);
+                    let s = storage_holder.lock().take();
+                    let r = runtime_holder.lock().take();
+                    *shared.lock() = Some(SetupPayload::error_with(s, r, e));
                 }
-                Ok(())
-            })();
-            if let Err(e) = result {
-                crate::dlog!("[setup] ERROR: {}", e);
-                let s = storage_holder.lock().take();
-                let r = runtime_holder.lock().take();
-                *shared.lock() = Some(SetupPayload::error_with(s, r, e));
-            }
-        });
+            });
     }
 
-    /// 用户输入 passphrase 后调用：PBKDF2(原始熵, passphrase) → TPM seal
+    /// 用户输入 passphrase 后调用：持久化同一 identity seed 到 TPM/device binding
     pub fn finalize_setup(&mut self, passphrase: &str) -> Result<(), String> {
         let storage = self.storage.as_ref().ok_or("Storage lost")?;
         let raw = AppStorage::ks_read(&storage.db, &storage.auth_ks, |snap, ks| {
             snap.get(ks, b"identity:raw_entropy")
                 .map(|opt| opt.map(|v| v.as_ref().to_vec()))
                 .map_err(|e| crate::error::PqcError::Storage(format!("get: {e}")))
-        }).map_err(|e| format!("read raw: {e:?}"))?
-            .ok_or("no raw entropy")?;
-        if raw.len() != 32 { return Err("bad raw entropy".into()); }
-        let entropy: [u8; 32] = raw.as_slice().try_into().map_err(|_e| "entropy convert")?;
+        })
+        .map_err(|e| format!("read raw: {e:?}"))?
+        .ok_or("no raw entropy")?;
+        let raw = Zeroizing::new(raw);
+        if raw.len() != 32 {
+            return Err("bad raw entropy".into());
+        }
+        let mut entropy = Zeroizing::new([0u8; 32]);
+        entropy.copy_from_slice(raw.as_slice());
 
-        let derived = crate::auth::recovery::derive_seed_from_mnemonic_raw(&entropy, passphrase)
-            .map_err(|e| format!("derive: {e:?}"))?;
-
-        storage.save_identity_seed(&derived)
+        storage
+            .save_identity_seed(&entropy)
             .map_err(|e| format!("save seed: {e:?}"))?;
 
         // 清理临时熵 + 标记已初始化
@@ -119,14 +170,17 @@ impl App {
             tx.remove(ks, b"identity:raw_entropy");
             tx.insert(ks, b"auth:default", b"1");
             Ok(())
-        }).map_err(|e| format!("write auth: {e:?}"))?;
+        })
+        .map_err(|e| format!("write auth: {e:?}"))?;
 
         self.auth.recovery_passphrase_set = !passphrase.is_empty();
         Ok(())
     }
 
     pub fn send_cmd(&self, cmd: NetCmd) {
-        if let Some(ref tx) = self.net.cmd_tx { _ = tx.send(cmd); }
+        if let Some(ref tx) = self.net.cmd_tx {
+            _ = tx.send(cmd);
+        }
     }
 
     pub fn add_msg(&mut self, dir: MsgDir, sender: &str, text: &str) {
@@ -140,7 +194,9 @@ impl App {
         if let Some(old_idx) = self.room.selected_room {
             if let Some((old_rid, _)) = self.room.rooms.get(old_idx) {
                 let old_rid = *old_rid;
-                self.room.message_cache.insert(old_rid, std::mem::take(&mut self.ui.messages));
+                self.room
+                    .message_cache
+                    .insert(old_rid, std::mem::take(&mut self.ui.messages));
             }
         }
         // 2. Set new room
@@ -164,11 +220,12 @@ impl App {
         if let Some(old_idx) = self.room.selected_room {
             if let Some((old_rid, _)) = self.room.rooms.get(old_idx) {
                 let old_rid = *old_rid;
-                self.room.message_cache.insert(old_rid, std::mem::take(&mut self.ui.messages));
+                self.room
+                    .message_cache
+                    .insert(old_rid, std::mem::take(&mut self.ui.messages));
             }
         }
         self.room.selected_room = None;
         self.ui.auto_scroll = true;
     }
-
 }

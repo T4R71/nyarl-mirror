@@ -7,19 +7,31 @@
 //! - 支持自动焚毁
 
 use crate::auth::time::fetch_trusted_time;
-use crate::error::PqcError;
-use crate::crypto::sealed_box;
 use crate::crypto::kdf;
-use blake2::Digest as _;
-use parking_lot::Mutex;
+use crate::crypto::sealed_box;
+use crate::error::PqcError;
 use crate::network::secure::SecureBuf;
+use crate::store::storage::AppStorage;
+use argon2::{Algorithm, Argon2, Params, Version};
+use blake2::Digest as _;
+use fjall::Readable;
+use parking_lot::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
 
 /// 缓存的 Argon2id 派生密钥（32 字节），用于数据加解密
 static CACHED_KEY: Mutex<Option<SecureBuf<32>>> = Mutex::new(None);
 
 /// 当前登录用户名，用于 HKDF 域分离
 static CACHED_USERNAME: Mutex<Option<String>> = Mutex::new(None);
+
+#[cfg(test)]
+static TEST_CACHED_KEY_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub fn cached_key_test_lock() -> parking_lot::MutexGuard<'static, ()> {
+    TEST_CACHED_KEY_LOCK.lock()
+}
 
 /// 阶梯锁定：根据失败次数返回锁定秒数
 /// 第 1~5 次 → 0（无锁）
@@ -48,8 +60,6 @@ pub fn lock_duration(fail_count: u32) -> u64 {
     }
 }
 
-
-
 /// 获取派生密钥用于数据加解密（不混入 salt）
 ///
 /// # Errors
@@ -59,6 +69,16 @@ pub fn get_data_key() -> Result<[u8; 32], PqcError> {
     let guard = CACHED_KEY.lock();
     let cached = guard.as_ref().ok_or(PqcError::Locked)?;
     Ok(*cached.as_bytes())
+}
+
+fn cache_data_key(data_key: &[u8; 32]) {
+    let mut buf = SecureBuf::new();
+    buf.copy_from_slice(data_key);
+    *CACHED_KEY.lock() = Some(buf);
+}
+
+fn derive_data_key_from_seed(seed: &[u8; 32]) -> Result<[u8; 32], PqcError> {
+    kdf::hkdf_expand_32(seed.as_ref(), b"nyarl-data-key-v3")
 }
 
 /// 锁定 —— 从内存擦除缓存的派生密钥
@@ -82,16 +102,20 @@ pub fn get_username() -> Option<String> {
     CACHED_USERNAME.lock().clone()
 }
 
-
-
 /// 读取安全策略（自焚）
 pub struct SecurityPolicy {
     pub self_destruct: bool,
 }
 
 /// 从 DB 读取安全策略
-pub fn read_policy(db: &sled::Db) -> SecurityPolicy {
-    if let Ok(Some(data)) = db.get(b"auth:default:policy") {
+pub fn read_policy(storage: &AppStorage) -> SecurityPolicy {
+    let result: Result<Option<Vec<u8>>, PqcError> =
+        AppStorage::ks_read(&storage.db, &storage.auth_ks, |s, ks| {
+            Ok(s.get(ks, b"auth:default:policy")
+                .map_err(|e| PqcError::Storage(format!("get: {e}")))?
+                .map(|v| v.as_ref().to_vec()))
+        });
+    if let Ok(Some(data)) = result {
         // 格式: [1=bool self_destruct]
         if !data.is_empty() {
             return SecurityPolicy {
@@ -99,14 +123,18 @@ pub fn read_policy(db: &sled::Db) -> SecurityPolicy {
             };
         }
     }
-    SecurityPolicy { self_destruct: false }
+    SecurityPolicy {
+        self_destruct: false,
+    }
 }
 
 /// 写入安全策略
-pub fn write_policy(db: &sled::Db, policy: &SecurityPolicy) {
+pub fn write_policy(storage: &AppStorage, policy: &SecurityPolicy) {
     let data = vec![u8::from(policy.self_destruct)];
-    _ = db.insert(b"auth:default:policy", data);
-    _ = db.flush();
+    _ = AppStorage::ks_write(&storage.db, &storage.auth_ks, |tx, ks| {
+        tx.insert(ks, b"auth:default:policy", &data);
+        Ok(())
+    });
 }
 
 /// 检查账户是否被锁定，返回剩余秒数（0 = 未锁定）
@@ -115,12 +143,20 @@ pub fn write_policy(db: &sled::Db, policy: &SecurityPolicy) {
 /// # Errors
 ///
 /// 加密或数据解析失败时返回 `PqcError`。
-pub fn check_lockout(db: &sled::Db, username: &str) -> Result<u64, PqcError> {
+pub fn check_lockout(storage: &AppStorage, username: &str) -> Result<u64, PqcError> {
     let locked_key = format!("auth:{username}:locked_enc");
-    if let Ok(Some(data)) = db.get(locked_key.as_bytes()) {
+    let result: Result<Option<Vec<u8>>, PqcError> =
+        AppStorage::ks_read(&storage.db, &storage.auth_ks, |s, ks| {
+            Ok(s.get(ks, locked_key.as_bytes())
+                .map_err(|e| PqcError::Storage(format!("get: {e}")))?
+                .map(|v| v.as_ref().to_vec()))
+        });
+    if let Ok(Some(data)) = result {
         if let Some(plain) = decrypt_lockout_data(&data)? {
             if plain.len() >= 16 {
-                let locked_slice = plain.get(..8).ok_or(PqcError::Crypto("锁定数据损坏".into()))?;
+                let locked_slice = plain
+                    .get(..8)
+                    .ok_or(PqcError::Crypto("锁定数据损坏".into()))?;
                 if let Ok(locked_bytes) = <[u8; 8]>::try_from(locked_slice) {
                     let locked_until = u64::from_le_bytes(locked_bytes);
                     return Ok(lockout_remaining_secs(locked_until));
@@ -128,8 +164,10 @@ pub fn check_lockout(db: &sled::Db, username: &str) -> Result<u64, PqcError> {
             }
         }
         // 无法解密或已过期，清除损坏的锁定记录
-        db.remove(locked_key.as_bytes())?;
-        db.flush()?;
+        AppStorage::ks_write(&storage.db, &storage.auth_ks, |tx, ks| {
+            tx.remove(ks, locked_key.as_bytes());
+            Ok(())
+        })?;
     }
     Ok(0)
 }
@@ -137,7 +175,8 @@ pub fn check_lockout(db: &sled::Db, username: &str) -> Result<u64, PqcError> {
 /// 获取当前时间（优先可信时间，回退本地）
 /// 返回 (时间戳, 是否已验证)
 fn get_current_time_secs() -> (u64, bool) {
-    let local = SystemTime::now().duration_since(UNIX_EPOCH)
+    let local = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
 
@@ -154,7 +193,9 @@ fn get_current_time_secs() -> (u64, bool) {
 /// 计算锁定剩余时间，时间未验证时增加 10% 安全余量
 fn lockout_remaining_secs(locked_until: u64) -> u64 {
     let (now, verified) = get_current_time_secs();
-    if now >= locked_until { return 0; }
+    if now >= locked_until {
+        return 0;
+    }
     let remaining = locked_until.saturating_sub(now);
     if verified {
         remaining
@@ -164,15 +205,24 @@ fn lockout_remaining_secs(locked_until: u64) -> u64 {
 }
 
 /// 读取失败次数（内部函数，复用逻辑）
-fn read_attempt_count(db: &sled::Db, attempts_key: &str) -> Result<u32, PqcError> {
-    Ok(db.get(attempts_key.as_bytes())?
+fn read_attempt_count(storage: &AppStorage, attempts_key: &str) -> Result<u32, PqcError> {
+    let raw: Option<Vec<u8>> = AppStorage::ks_read(&storage.db, &storage.auth_ks, |s, ks| {
+        Ok(s.get(ks, attempts_key.as_bytes())
+            .map_err(|e| PqcError::Storage(format!("get: {e}")))?
+            .map(|v| v.as_ref().to_vec()))
+    })?;
+    Ok(raw
         .map(|v| decrypt_lockout_data(&v))
         .transpose()?
         .flatten()
         .and_then(|plain| {
             if plain.len() >= 4 {
-                <[u8; 4]>::try_from(plain.get(..4)?).ok().map(u32::from_le_bytes)
-            } else { None }
+                <[u8; 4]>::try_from(plain.get(..4)?)
+                    .ok()
+                    .map(u32::from_le_bytes)
+            } else {
+                None
+            }
         })
         .unwrap_or(0))
 }
@@ -182,66 +232,70 @@ fn read_attempt_count(db: &sled::Db, attempts_key: &str) -> Result<u32, PqcError
 /// # Errors
 ///
 /// 加密或数据解析失败时返回 `PqcError`。
-pub fn record_failed_attempt(db: &sled::Db, username: &str, app_storage: Option<&crate::store::storage::AppStorage>) -> Result<u64, PqcError> {
+pub fn record_failed_attempt(storage: &AppStorage, username: &str) -> Result<u64, PqcError> {
     let attempts_key = format!("auth:{username}:attempts_enc");
     let locked_key = format!("auth:{username}:locked_enc");
 
-    let count = read_attempt_count(db, &attempts_key)?
+    let count = read_attempt_count(storage, &attempts_key)?
         .checked_add(1)
         .ok_or_else(|| PqcError::Crypto("attempt count overflow".into()))?;
 
     // 加密存储新计数
     if let Some(enc) = encrypt_lockout_data(&count.to_le_bytes())? {
-        db.insert(attempts_key.as_bytes(), enc)?;
+        AppStorage::ks_write(&storage.db, &storage.auth_ks, |tx, ks| {
+            tx.insert(ks, attempts_key.as_bytes(), &enc);
+            Ok(())
+        })?;
     }
 
     let duration = lock_duration(count);
 
     if duration > 0 {
         let (now, _verified) = get_current_time_secs();
-        let locked_until = now.checked_add(duration).ok_or(PqcError::Crypto("time overflow".into()))?;
+        let locked_until = now
+            .checked_add(duration)
+            .ok_or(PqcError::Crypto("time overflow".into()))?;
         let mut lock_data = Vec::with_capacity(16);
         lock_data.extend_from_slice(&locked_until.to_le_bytes());
         lock_data.extend_from_slice(&count.to_le_bytes());
         if let Some(enc) = encrypt_lockout_data(&lock_data)? {
-            db.insert(locked_key.as_bytes(), enc)?;
+            AppStorage::ks_write(&storage.db, &storage.auth_ks, |tx, ks| {
+                tx.insert(ks, locked_key.as_bytes(), &enc);
+                Ok(())
+            })?;
         }
-        db.flush()?;
 
         // 检查是否触发自焚
-        let policy = read_policy(db);
+        let policy = read_policy(storage);
         if policy.self_destruct {
-            if let Some(storage) = app_storage {
-                if let Err(e) = storage.wipe_all_data() {
-                    eprintln!("[CRITICAL] 数据焚毁失败: {e}");
-                }
-                return Ok(u64::MAX); // 特殊值：表示已焚毁
-            }
+            storage.wipe_all_data()?;
+            return Ok(u64::MAX); // 特殊值：表示已焚毁
         }
 
         return Ok(duration);
     }
 
-    db.flush()?;
     Ok(0)
 }
 
-
-
 /// 登录成功后清除失败记录
-pub fn clear_failed_attempts(db: &sled::Db, username: &str) -> Result<(), PqcError> {
-    db.remove(format!("auth:{username}:attempts_enc").as_bytes())?;
-    db.remove(format!("auth:{username}:locked_enc").as_bytes())?;
-    db.flush()?;
-    Ok(())
+pub fn clear_failed_attempts(storage: &AppStorage, username: &str) -> Result<(), PqcError> {
+    AppStorage::ks_write(&storage.db, &storage.auth_ks, |tx, ks| {
+        tx.remove(ks, format!("auth:{username}:attempts_enc").as_bytes());
+        tx.remove(ks, format!("auth:{username}:locked_enc").as_bytes());
+        Ok(())
+    })
 }
 
-/// 获取锁定数据用的加密密钥（回退策略：优先用 `data_key，否则从口令派生`）
+/// 获取锁定数据用的加密密钥。
+///
+/// 锁定与失败次数必须在未解锁状态下可读，否则在线限流会在最需要的时候失效。
+/// 因此这里绑定本机设备信息派生，而不是依赖 `CACHED_KEY`。
 fn lockout_encryption_key() -> Result<[u8; 32], PqcError> {
-    let master = get_data_key()?;
+    let master = derive_device_key();
     let mut key = [0u8; 32];
-    kdf::hkdf_expand_into(&master, b"nyarl-lockout-v1", &mut key)
-        .map_err(|_| PqcError::Crypto("lockout HKDF 派生失败".into()))?;
+    kdf::hkdf_expand_into(&master, b"nyarl-lockout-device-v2", &mut key)
+        .map_err(|_e| PqcError::Crypto("lockout HKDF 派生失败".into()))?;
     Ok(key)
 }
 
@@ -263,7 +317,8 @@ fn decrypt_lockout_data(data: &[u8]) -> Result<Option<Vec<u8>>, PqcError> {
 /// 与 relay.rs 的 `machine_bind_key` 共享相同逻辑模式。
 pub fn derive_device_key() -> [u8; 32] {
     let host_raw = hostname::get();
-    let host_result = host_raw.as_ref()
+    let host_result = host_raw
+        .as_ref()
         .ok()
         .and_then(|h| h.to_str().map(|s| s.to_owned()));
     let mid_result = machine_uid::get();
@@ -276,7 +331,9 @@ pub fn derive_device_key() -> [u8; 32] {
             machine_id = m.clone();
         }
         _ => {
-            eprintln!("[WARN] derive_device_key 降级——hostname 或 machine_uid 不可用，设备绑定减弱");
+            eprintln!(
+                "[WARN] derive_device_key 降级——hostname 或 machine_uid 不可用，设备绑定减弱"
+            );
             // 降级时混入错误详情以区分不同故障原因
             let fallback_host = format!("unknown-host-{:?}", host_raw.as_ref().err());
             let fallback_mid = format!("unknown-mid-{:?}", mid_result.as_ref().err());
@@ -322,8 +379,7 @@ pub fn unseal_with_device_key(data: &[u8]) -> Result<Vec<u8>, PqcError> {
 ///
 /// 加密或数据解析失败时返回 `PqcError`。
 pub fn tpm_seal_seed(seed: &[u8; 32]) -> Result<Vec<u8>, PqcError> {
-    crate::auth::tpm::tpm_seal(seed)
-        .map_err(|_e| PqcError::Crypto("TPM 密封失败".into()))
+    crate::auth::tpm::tpm_seal(seed).map_err(|_e| PqcError::Crypto("TPM 密封失败".into()))
 }
 
 /// 用 TPM 解封身份种子
@@ -332,59 +388,111 @@ pub fn tpm_seal_seed(seed: &[u8; 32]) -> Result<Vec<u8>, PqcError> {
 ///
 /// 加密或数据解析失败时返回 `PqcError`。
 pub fn tpm_unseal_seed(sealed: &[u8]) -> Result<[u8; 32], PqcError> {
-    crate::auth::tpm::tpm_unseal(sealed)
-        .map_err(|_e| PqcError::Crypto("TPM 解封失败".into()))
+    crate::auth::tpm::tpm_unseal(sealed).map_err(|_e| PqcError::Crypto("TPM 解封失败".into()))
 }
 
-/// 设置 PIN 码（4-8 位数字），哈希后存入 sled DB
-///
-/// 哈希 = BLAKE2b(pin_bytes || "nyarl-pin-v1")[..32]
-pub fn set_pin(db: &sled::Db, pin: &str) -> Result<(), PqcError> {
+const PIN_HASH_V2_PREFIX: &[u8] = b"nyarl-pin-v2\0";
+const PIN_SALT_LEN: usize = 16;
+const PIN_HASH_LEN: usize = 32;
+const PIN_ARGON2_MEM_KIB: u32 = 64 * 1024;
+const PIN_ARGON2_ITERS: u32 = 3;
+const PIN_ARGON2_LANES: u32 = 1;
+
+fn pin_argon2() -> Result<Argon2<'static>, PqcError> {
+    let params = Params::new(
+        PIN_ARGON2_MEM_KIB,
+        PIN_ARGON2_ITERS,
+        PIN_ARGON2_LANES,
+        Some(PIN_HASH_LEN),
+    )
+    .map_err(|e| PqcError::Crypto(format!("PIN Argon2 参数无效: {e}")))?;
+    Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
+}
+
+fn pin_hash_v2(pin: &str, salt: &[u8; PIN_SALT_LEN]) -> Result<[u8; PIN_HASH_LEN], PqcError> {
+    let mut out = [0u8; PIN_HASH_LEN];
+    pin_argon2()?
+        .hash_password_into(pin.as_bytes(), salt, &mut out)
+        .map_err(|e| PqcError::Crypto(format!("PIN Argon2 失败: {e}")))?;
+    Ok(out)
+}
+
+/// 设置 PIN 码（4-8 位数字），使用带随机 salt 的 Argon2id 后存入 DB。
+pub fn set_pin(storage: &AppStorage, pin: &str) -> Result<(), PqcError> {
     if pin.len() < 4 || pin.len() > 8 || !pin.chars().all(|c| c.is_ascii_digit()) {
         return Err(PqcError::Crypto("PIN must be 4-8 digits".into()));
     }
-    let mut hasher = blake2::Blake2b512::new();
-    hasher.update(pin.as_bytes());
-    hasher.update(b"nyarl-pin-v1");
-    let hash = hasher.finalize();
-    let mut pin_hash = [0u8; 32];
-    pin_hash.copy_from_slice(hash.get(..32).unwrap_or(&[0u8; 32]));
-    db.insert(b"auth:pin_hash", &pin_hash)?;
-    db.flush()?;
-    Ok(())
+    let mut salt = [0u8; PIN_SALT_LEN];
+    rand::RngCore::fill_bytes(&mut rand::rng(), &mut salt);
+    let pin_hash = pin_hash_v2(pin, &salt)?;
+    let mut record = Vec::with_capacity(
+        PIN_HASH_V2_PREFIX
+            .len()
+            .saturating_add(PIN_SALT_LEN)
+            .saturating_add(PIN_HASH_LEN),
+    );
+    record.extend_from_slice(PIN_HASH_V2_PREFIX);
+    record.extend_from_slice(&salt);
+    record.extend_from_slice(&pin_hash);
+    AppStorage::ks_write(&storage.db, &storage.auth_ks, |tx, ks| {
+        tx.insert(ks, b"auth:pin_hash", &record);
+        Ok(())
+    })
 }
 
-/// 验证 PIN 码（常量时间比较）
-pub fn verify_pin(db: &sled::Db, pin: &str) -> Result<bool, PqcError> {
+/// 验证 PIN 码（常量时间比较）。
+pub fn verify_pin(storage: &AppStorage, pin: &str) -> Result<bool, PqcError> {
     use subtle::ConstantTimeEq as _;
-    let stored = match db.get(b"auth:pin_hash")? {
-        Some(v) if v.len() == 32 => {
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&v);
-            arr
-        }
-        _ => return Ok(false),
+    let stored: Option<Vec<u8>> = AppStorage::ks_read(&storage.db, &storage.auth_ks, |s, ks| {
+        Ok(s.get(ks, b"auth:pin_hash")
+            .map_err(|e| PqcError::Storage(format!("get: {e}")))?
+            .map(|v| v.as_ref().to_vec()))
+    })?;
+    let Some(stored) = stored else {
+        return Ok(false);
     };
-    let mut hasher = blake2::Blake2b512::new();
-    hasher.update(pin.as_bytes());
-    hasher.update(b"nyarl-pin-v1");
-    let hash = hasher.finalize();
-    let mut computed = [0u8; 32];
-    computed.copy_from_slice(hash.get(..32).unwrap_or(&[0u8; 32]));
-    Ok(computed.ct_eq(&stored).unwrap_u8() == 1)
+    if !stored.starts_with(PIN_HASH_V2_PREFIX) {
+        return Ok(false);
+    }
+
+    let pos = PIN_HASH_V2_PREFIX.len();
+    let salt_end = pos
+        .checked_add(PIN_SALT_LEN)
+        .ok_or_else(|| PqcError::Crypto("PIN record overflow".into()))?;
+    let hash_end = salt_end
+        .checked_add(PIN_HASH_LEN)
+        .ok_or_else(|| PqcError::Crypto("PIN record overflow".into()))?;
+    if stored.len() != hash_end {
+        return Ok(false);
+    }
+    let mut salt = [0u8; PIN_SALT_LEN];
+    salt.copy_from_slice(
+        stored
+            .get(pos..salt_end)
+            .ok_or_else(|| PqcError::Crypto("PIN salt missing".into()))?,
+    );
+    let computed = pin_hash_v2(pin, &salt)?;
+    let stored_hash = stored
+        .get(salt_end..hash_end)
+        .ok_or_else(|| PqcError::Crypto("PIN hash missing".into()))?;
+    Ok(computed.ct_eq(stored_hash).unwrap_u8() == 1)
 }
 
 /// PIN 失败超过 12 次 → 永久锁定，必须助记词恢复
 const PIN_MAX_ATTEMPTS: u32 = 12;
 
-pub fn is_pin_permanently_locked(db: &sled::Db) -> bool {
-    let count = read_attempt_count(db, "auth:pin:attempts_enc").unwrap_or(0);
+pub fn is_pin_permanently_locked(storage: &AppStorage) -> bool {
+    let count = read_attempt_count(storage, "auth:pin:attempts_enc").unwrap_or(0);
     count >= PIN_MAX_ATTEMPTS
 }
 
 /// 检查是否设置了 PIN
-pub fn has_pin(db: &sled::Db) -> bool {
-    db.get(b"auth:pin_hash").ok().flatten().is_some()
+pub fn has_pin(storage: &AppStorage) -> bool {
+    let result: Result<bool, PqcError> =
+        AppStorage::ks_read(&storage.db, &storage.auth_ks, |s, ks| {
+            Ok(s.get(ks, b"auth:pin_hash")?.is_some())
+        });
+    result.unwrap_or(false)
 }
 
 /// 锁屏时调用：清零内存中的 CACHED_KEY
@@ -395,78 +503,89 @@ pub fn screen_lock_wipe() {
 
 /// 解锁后恢复：从 TPM 重新解封种子并写入 CACHED_KEY
 ///
-/// 需要 sled Db 引用用于读取 TPM sealed blob
-pub fn screen_unlock_restore(db: &sled::Db) -> Result<(), PqcError> {
-    // 从 TPM binding 读取种子
-    if let Some(blob) = db.get(b"tpm:binding").map_err(|e| PqcError::Storage(e.to_string()))? {
-        let seed = crate::auth::tpm::tpm_unseal(&blob)?;
-        let mut buf = crate::network::secure::SecureBuf::<32>::new();
-        buf.copy_from_slice(&seed);
-        *CACHED_KEY.lock() = Some(buf);
+/// 需要 AppStorage 引用用于读取 TPM sealed blob
+pub fn screen_unlock_restore(storage: &AppStorage) -> Result<(), PqcError> {
+    let tpm_result: Result<Option<Vec<u8>>, PqcError> =
+        AppStorage::ks_read(&storage.db, &storage.auth_ks, |s, ks| {
+            Ok(s.get(ks, b"tpm:binding")
+                .map_err(|e| PqcError::Storage(format!("get: {e}")))?
+                .map(|v| v.as_ref().to_vec()))
+        });
+    if let Some(blob) = tpm_result? {
+        let seed = Zeroizing::new(crate::auth::tpm::tpm_unseal(&blob)?);
+        let data_key = Zeroizing::new(derive_data_key_from_seed(&seed)?);
+        cache_data_key(&data_key);
         crate::dlog!("[lock] OS unlock, CACHED_KEY restored from TPM");
         return Ok(());
     }
 
-    // Fallback: device binding
-    if let Some(blob) = db.get(b"device:binding").map_err(|e| PqcError::Storage(e.to_string()))? {
-        let plain = unseal_with_device_key(&blob)?;
-        if plain.len() == 32 {
-            let mut seed = [0u8; 32];
-            seed.copy_from_slice(&plain);
-            let mut buf = crate::network::secure::SecureBuf::<32>::new();
-            buf.copy_from_slice(&seed);
-            *CACHED_KEY.lock() = Some(buf);
-            crate::dlog!("[lock] OS unlock, CACHED_KEY restored from device binding");
-            return Ok(());
+    let dev_result: Result<Option<Vec<u8>>, PqcError> =
+        AppStorage::ks_read(&storage.db, &storage.auth_ks, |s, ks| {
+            Ok(s.get(ks, b"device:binding")
+                .map_err(|e| PqcError::Storage(format!("get: {e}")))?
+                .map(|v| v.as_ref().to_vec()))
+        });
+    if let Some(blob) = dev_result? {
+        let plain = Zeroizing::new(unseal_with_device_key(&blob)?);
+        if plain.len() != 32 {
+            return Err(PqcError::Crypto("设备密钥解封结果长度异常".into()));
         }
+        let mut seed = Zeroizing::new([0u8; 32]);
+        seed.copy_from_slice(plain.as_slice());
+        let data_key = Zeroizing::new(derive_data_key_from_seed(&seed)?);
+        cache_data_key(&data_key);
+        crate::dlog!("[lock] OS unlock, CACHED_KEY restored from device binding");
+        return Ok(());
     }
 
-    Err(PqcError::Crypto("无法恢复密钥：TPM 和 device binding 均不可用".into()))
+    Err(PqcError::Crypto(
+        "无法恢复密钥：TPM 和 device binding 均不可用".into(),
+    ))
 }
 
 /// 清空 seed 后重新从存储加载到 CACHED_KEY（供 setup 阶段使用）
-pub fn load_key_into_cache(db: &sled::Db) -> Result<(), PqcError> {
-    screen_unlock_restore(db)
+pub fn load_key_into_cache(storage: &AppStorage) -> Result<(), PqcError> {
+    screen_unlock_restore(storage)
+}
+
+pub fn set_cached_key_for_test(key: [u8; 32]) {
+    cache_data_key(&key);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn temp_db() -> sled::Db {
-        let dir = std::env::temp_dir().join(format!("nyarl_test_{}", rand::random::<u64>()));
-        sled::open(&dir).unwrap()
+    fn temp_storage() -> AppStorage {
+        let dir = std::env::temp_dir().join(format!("nyarl_auth_test_{}", rand::random::<u64>()));
+        let path = dir.to_string_lossy().to_string();
+        AppStorage::open(&path).unwrap()
     }
 
     #[test]
     fn test_pin_set_and_verify() {
-        let db = temp_db();
-        set_pin(&db, "123456").unwrap();
-        assert!(has_pin(&db));
-        assert!(verify_pin(&db, "123456").unwrap());
-        assert!(!verify_pin(&db, "654321").unwrap());
-        drop(db);
+        let storage = temp_storage();
+        set_pin(&storage, "123456").unwrap();
+        assert!(has_pin(&storage));
+        assert!(verify_pin(&storage, "123456").unwrap());
+        assert!(!verify_pin(&storage, "654321").unwrap());
     }
 
     #[test]
     fn test_pin_too_short() {
-        let db = temp_db();
-        assert!(set_pin(&db, "123").is_err());
-        drop(db);
+        let storage = temp_storage();
+        assert!(set_pin(&storage, "123").is_err());
     }
 
     #[test]
     fn test_pin_too_long() {
-        let db = temp_db();
-        assert!(set_pin(&db, "123456789").is_err());
-        drop(db);
+        let storage = temp_storage();
+        assert!(set_pin(&storage, "123456789").is_err());
     }
 
     #[test]
     fn test_pin_non_digit() {
-        let db = temp_db();
-        assert!(set_pin(&db, "abcd12").is_err());
-        drop(db);
+        let storage = temp_storage();
+        assert!(set_pin(&storage, "abcd12").is_err());
     }
 }
-

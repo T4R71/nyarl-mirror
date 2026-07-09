@@ -68,6 +68,7 @@ mod inner {
     use super::*;
     use std::mem;
     use windows_sys::Win32::Security::Cryptography::*;
+    use zeroize::Zeroizing;
 
     /// 探测 TPM 是否可用
     pub fn tpm_probe() -> Result<bool, ()> {
@@ -200,14 +201,14 @@ mod inner {
             )));
         }
 
-        let mut output = vec![0u8; usize::try_from(output_size).unwrap_or(0)];
+        let mut output = Zeroizing::new(vec![0u8; usize::try_from(output_size).unwrap_or(0)]);
         let status = unsafe {
             NCryptEncrypt(
                 key,
                 plaintext.as_ptr(),
                 plain_len,
                 std::ptr::null_mut(),
-                output.as_mut_ptr(),
+            output.as_mut_ptr(),
                 output_size,
                 &mut output_size,
                 NCRYPT_SILENT_FLAG | NCRYPT_PAD_OAEP_FLAG,
@@ -224,7 +225,7 @@ mod inner {
         output.truncate(usize::try_from(output_size).unwrap_or(0));
         unsafe { NCryptFreeObject(key) };
         unsafe { NCryptFreeObject(provider) };
-        Ok(output)
+        Ok(output.to_vec())
     }
 
     /// TPM unseal: 用 RSA-2048 OAEP 解密
@@ -255,14 +256,14 @@ mod inner {
             )));
         }
 
-        let mut output = vec![0u8; usize::try_from(output_size).unwrap_or(0)];
+        let mut output = Zeroizing::new(vec![0u8; usize::try_from(output_size).unwrap_or(0)]);
         let status = unsafe {
             NCryptDecrypt(
                 key,
                 sealed.as_ptr(),
                 sealed_len,
                 std::ptr::null_mut(),
-                output.as_mut_ptr(),
+            output.as_mut_ptr(),
                 output_size,
                 &mut output_size,
                 NCRYPT_SILENT_FLAG | NCRYPT_PAD_OAEP_FLAG,
@@ -289,7 +290,7 @@ mod inner {
         }
 
         let mut result = [0u8; 32];
-        result.copy_from_slice(&output);
+        result.copy_from_slice(output.as_slice());
         Ok(result)
     }
 }
