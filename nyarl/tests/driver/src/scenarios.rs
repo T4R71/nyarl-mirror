@@ -40,18 +40,18 @@ macro_rules! test {
 
 // ── 测试辅助 ──
 
-use crate::process::{
-    nyarl_bin_path, open_relay_db, CMD_ROOM_JOIN, STATUS_ERR, STATUS_OK,
-};
+use crate::process::{nyarl_bin_path, open_relay_db, CMD_ROOM_JOIN, STATUS_ERR, STATUS_OK};
 use crate::relay::{
     ecdh_handshake, file_delete, file_download, file_list, file_resume, file_upload_data,
     file_upload_done, file_upload_init, generate_identity, invite_gen, recv_frame, recv_raw_msg,
-    relay_create_room, relay_create_room_with_config, relay_query_room, room_join, room_send_msg,
-    send_frame, sign, sign_relay_command, AnyStream, DriverStream,
+    relay_create_room, relay_create_room_with_config, relay_query_room, room_create, room_join,
+    room_send_msg, send_frame, sign, sign_relay_command, AnyStream, DriverStream,
 };
 use blake2::Digest;
 use nyarl::format::{format_room_create_code, format_room_invite_code, parse_room_invite};
-use nyarl::network::tls::{connect_tls_pinned, format_fingerprint_hex, Fingerprint, TlsCertIdentity};
+use nyarl::network::tls::{
+    connect_tls_pinned, format_fingerprint_hex, Fingerprint, TlsCertIdentity,
+};
 use rand::RngCore;
 use sha2::{Digest as Sha2Digest, Sha256};
 
@@ -108,8 +108,8 @@ fn read_relay_fingerprint(dir: &str) -> Result<Fingerprint, String> {
     let cert_path = std::path::Path::new(dir)
         .join("relay-manager-data")
         .join("tls-cert.der");
-    let cert = std::fs::read(&cert_path)
-        .map_err(|e| format!("read {}: {e}", cert_path.display()))?;
+    let cert =
+        std::fs::read(&cert_path).map_err(|e| format!("read {}: {e}", cert_path.display()))?;
     let digest = Sha256::digest(cert);
     let mut fp = [0u8; 32];
     fp.copy_from_slice(&digest[..32]);
@@ -208,17 +208,33 @@ fn room_process_count_for_base(_base: u16, _count: u16) -> usize {
 
 /// 启动一个 relay-server 测试实例，预填充创建码
 async fn start_relay(port: u16, tokens: &[[u8; 16]]) -> Result<RelayInstance, String> {
+    start_relay_with_env(port, tokens, &[]).await
+}
+
+async fn start_relay_with_env(
+    port: u16,
+    tokens: &[[u8; 16]],
+    env: &[(&str, &str)],
+) -> Result<RelayInstance, String> {
     let token_values = tokens
         .iter()
         .copied()
         .map(|token| (token, vec![0u8]))
         .collect::<Vec<_>>();
-    start_relay_with_token_values(port, &token_values).await
+    start_relay_with_token_values_and_env(port, &token_values, env).await
 }
 
 async fn start_relay_with_token_values(
     port: u16,
     tokens: &[([u8; 16], Vec<u8>)],
+) -> Result<RelayInstance, String> {
+    start_relay_with_token_values_and_env(port, tokens, &[]).await
+}
+
+async fn start_relay_with_token_values_and_env(
+    port: u16,
+    tokens: &[([u8; 16], Vec<u8>)],
+    env: &[(&str, &str)],
 ) -> Result<RelayInstance, String> {
     let dir = format!("tmp_r{port}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -238,17 +254,18 @@ async fn start_relay_with_token_values(
     let bin = nyarl_bin_path();
     let stdout_path = format!("{dir}/relay.stdout.log");
     let stderr_path = format!("{dir}/relay.stderr.log");
-    let stdout = std::fs::File::create(&stdout_path)
-        .map_err(|e| format!("relay stdout log: {e}"))?;
-    let stderr = std::fs::File::create(&stderr_path)
-        .map_err(|e| format!("relay stderr log: {e}"))?;
-    let mut child = std::process::Command::new(&bin)
+    let stdout =
+        std::fs::File::create(&stdout_path).map_err(|e| format!("relay stdout log: {e}"))?;
+    let stderr =
+        std::fs::File::create(&stderr_path).map_err(|e| format!("relay stderr log: {e}"))?;
+    let mut command = std::process::Command::new(&bin);
+    command
         .current_dir(&dir)
         .env("NYARL_CONF", config_env_value(&conf_path))
+        .envs(env.iter().copied())
         .stdout(stdout)
-        .stderr(stderr)
-        .spawn()
-        .map_err(|e| format!("spawn: {e}"))?;
+        .stderr(stderr);
+    let mut child = command.spawn().map_err(|e| format!("spawn: {e}"))?;
 
     wait_for_tls_fingerprint(&mut child, &dir, &stderr_path, port).await?;
 
@@ -963,6 +980,151 @@ pub mod c_relay_manager {
             let resp = recv_frame(&mut stream, &key).await?;
             if resp.first() != Some(&STATUS_ERR) {
                 return Err(format!("expected ERR, got {:02x?}", resp.first()));
+            }
+            Ok::<_, String>(())
+        });
+        test!(results, "C19 ready 等待不阻塞查询且并发创建唯一", async {
+            let port = alloc_port();
+            let token_a = gen_token();
+            let token_b = gen_token();
+            let shared_token = gen_token();
+            let same_room_token_a = gen_token();
+            let same_room_token_b = gen_token();
+            let _relay = start_relay_with_env(
+                port,
+                &[
+                    token_a,
+                    token_b,
+                    shared_token,
+                    same_room_token_a,
+                    same_room_token_b,
+                ],
+                &[("NYARL_TEST_ROOM_READY_DELAY_MS", "1500")],
+            )
+            .await?;
+            let (_seed, pk) = generate_identity();
+            let pid = peer_id_from_pk(&pk);
+            let rid_a = room_id(b'X');
+            let rid_b = room_id(b'Y');
+            let missing = room_id(b'Z');
+            let invite_token = gen_token();
+
+            let create_a = async {
+                let (mut stream, key) = relay_connect(port).await?;
+                relay_create_room(&mut stream, &key, &pid, &rid_a, &pk, &token_a).await
+            };
+            let create_b = async {
+                let (mut stream, key) = relay_connect(port).await?;
+                relay_create_room(&mut stream, &key, &pid, &rid_b, &pk, &token_b).await
+            };
+            let query = async {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                let started = std::time::Instant::now();
+                let (mut stream, key) = relay_connect(port).await?;
+                let result = relay_query_room(
+                    &mut stream,
+                    &key,
+                    &pid,
+                    &missing,
+                    &pk,
+                    &invite_token,
+                )
+                .await;
+                if !matches!(result, Err(ref error) if error.contains("not found")) {
+                    return Err(format!("unexpected query result: {result:?}"));
+                }
+                if started.elapsed() >= std::time::Duration::from_millis(900) {
+                    return Err(format!(
+                        "query blocked by room ready wait for {:?}",
+                        started.elapsed()
+                    ));
+                }
+                Ok::<_, String>(())
+            };
+
+            let (port_a, port_b, ()) = tokio::try_join!(create_a, create_b, query)?;
+            if port_a == port_b {
+                return Err(format!("concurrent rooms reused port {port_a}"));
+            }
+
+            let shared_rid_a = room_id(b'U');
+            let shared_rid_b = room_id(b'V');
+            let same_token_a = async {
+                let (mut stream, key) = relay_connect(port).await?;
+                relay_create_room(
+                    &mut stream,
+                    &key,
+                    &pid,
+                    &shared_rid_a,
+                    &pk,
+                    &shared_token,
+                )
+                .await
+            };
+            let same_token_b = async {
+                let (mut stream, key) = relay_connect(port).await?;
+                relay_create_room(
+                    &mut stream,
+                    &key,
+                    &pid,
+                    &shared_rid_b,
+                    &pk,
+                    &shared_token,
+                )
+                .await
+            };
+            let (same_token_a, same_token_b) = tokio::join!(same_token_a, same_token_b);
+            if usize::from(same_token_a.is_ok()) + usize::from(same_token_b.is_ok()) != 1 {
+                return Err(format!(
+                    "same token success count was not one: {same_token_a:?}, {same_token_b:?}"
+                ));
+            }
+
+            let shared_room_id = room_id(b'T');
+            let same_room_a = async {
+                let (mut stream, key) = relay_connect(port).await?;
+                relay_create_room(
+                    &mut stream,
+                    &key,
+                    &pid,
+                    &shared_room_id,
+                    &pk,
+                    &same_room_token_a,
+                )
+                .await
+            };
+            let same_room_b = async {
+                let (mut stream, key) = relay_connect(port).await?;
+                relay_create_room(
+                    &mut stream,
+                    &key,
+                    &pid,
+                    &shared_room_id,
+                    &pk,
+                    &same_room_token_b,
+                )
+                .await
+            };
+            let (same_room_a, same_room_b) = tokio::join!(same_room_a, same_room_b);
+            if usize::from(same_room_a.is_ok()) + usize::from(same_room_b.is_ok()) != 1 {
+                return Err(format!(
+                    "same room success count was not one: {same_room_a:?}, {same_room_b:?}"
+                ));
+            }
+
+            let (mut duplicate_stream, duplicate_key) = relay_connect(port).await?;
+            if relay_create_room(
+                &mut duplicate_stream,
+                &duplicate_key,
+                &pid,
+                &room_id(b'W'),
+                &pk,
+                &token_a,
+            )
+            .await
+            .is_ok()
+            {
+                return Err("concurrent create token was reusable".into());
             }
             Ok::<_, String>(())
         });
@@ -1793,17 +1955,8 @@ pub mod e_file_transfer {
             drop((s, k));
 
             let (mut s, k) = relay_connect(room.room_port).await?;
-            let ack = file_upload_data(
-                &mut s,
-                &k,
-                &room.seed,
-                &room.pid,
-                &room.rid,
-                &fid,
-                0,
-                data,
-            )
-            .await?;
+            let ack = file_upload_data(&mut s, &k, &room.seed, &room.pid, &room.rid, &fid, 0, data)
+                .await?;
             if ack != STATUS_OK {
                 return Err(format!("data ack={ack:02x}"));
             }
@@ -4321,8 +4474,8 @@ pub mod k_security_codes_tls {
         });
 
         test!(results, "K3 旧版创建码被拒绝", async {
-            let err = parse_room_invite("127.0.0.1:9000/deadbeef01020304deadbeef01020304")
-                .unwrap_err();
+            let err =
+                parse_room_invite("127.0.0.1:9000/deadbeef01020304deadbeef01020304").unwrap_err();
             if !err.contains("TLS 指纹") {
                 return Err(format!("unexpected error: {err}"));
             }
@@ -4358,6 +4511,61 @@ pub mod k_security_codes_tls {
             let fp = read_relay_fingerprint(&relay._temp_dir)?;
             if relay_fingerprint_for_port(port)? != fp {
                 return Err("fingerprint registry mismatch".into());
+            }
+            Ok::<_, String>(())
+        });
+
+        test!(results, "K7 生产两阶段建房+错误指纹拒绝", async {
+            let port = alloc_port();
+            let token = gen_token();
+            let relay = start_relay(port, &[token]).await?;
+            let fingerprint = read_relay_fingerprint(&relay._temp_dir)?;
+            let (seed, pk) = generate_identity();
+            let identity = nyarl::crypto::identity::Identity::from_seed(&seed)
+                .map_err(|e| format!("identity from seed: {e}"))?;
+            let pid = peer_id_from_pk(&pk);
+            let rid = room_id(b'K');
+            let relay_addr = format!("127.0.0.1:{port}");
+
+            let mut wrong_fingerprint = fingerprint;
+            wrong_fingerprint[0] ^= 0xff;
+            let rejected = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                nyarl::network::relay::relay_create_room(
+                    &relay_addr,
+                    wrong_fingerprint,
+                    &pid,
+                    &rid,
+                    &pk,
+                    &token,
+                    &identity,
+                    false,
+                ),
+            )
+            .await
+            .map_err(|_| "wrong fingerprint path timed out".to_string())?;
+            if rejected.is_ok() {
+                return Err("wrong TLS fingerprint was accepted".into());
+            }
+
+            let (_room_stream, history) = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                nyarl::network::relay::relay_create_room(
+                    &relay_addr,
+                    fingerprint,
+                    &pid,
+                    &rid,
+                    &pk,
+                    &token,
+                    &identity,
+                    false,
+                ),
+            )
+            .await
+            .map_err(|_| "pinned TLS two-stage room creation timed out".to_string())?
+            .map_err(|e| format!("pinned TLS two-stage room creation failed: {e}"))?;
+            if !history.is_empty() {
+                return Err(format!("new room returned {} history items", history.len()));
             }
             Ok::<_, String>(())
         });
@@ -4444,37 +4652,42 @@ pub mod m_file_security {
     pub async fn run(results: Results) {
         println!("\n=== 十三、文件上传安全边界 ===");
 
-        test!(results, "M1 pending 上传在 upload_done 前 file_list 不可见", async {
-            let (_relay, room) = setup_file_room(b'M').await?;
-            let fid = [0x11u8; 16];
-            let (mut s_init, k_init) = relay_connect(room.room_port).await?;
-            let ack = file_upload_init(
-                &mut s_init,
-                &k_init,
-                &room.seed,
-                &room.pid,
-                &room.rid,
-                &fid,
-                "pending.bin",
-                4,
-                4,
-                1,
-                &[0xAA; 32],
-                &root_hash(b"temp"),
-            )
-            .await?;
-            if ack != STATUS_OK {
-                return Err(format!("upload_init ack={ack:02x}"));
-            }
-            drop((s_init, k_init));
+        test!(
+            results,
+            "M1 pending 上传在 upload_done 前 file_list 不可见",
+            async {
+                let (_relay, room) = setup_file_room(b'M').await?;
+                let fid = [0x11u8; 16];
+                let (mut s_init, k_init) = relay_connect(room.room_port).await?;
+                let ack = file_upload_init(
+                    &mut s_init,
+                    &k_init,
+                    &room.seed,
+                    &room.pid,
+                    &room.rid,
+                    &fid,
+                    "pending.bin",
+                    4,
+                    4,
+                    1,
+                    &[0xAA; 32],
+                    &root_hash(b"temp"),
+                )
+                .await?;
+                if ack != STATUS_OK {
+                    return Err(format!("upload_init ack={ack:02x}"));
+                }
+                drop((s_init, k_init));
 
-            let (mut s_list, k_list) = relay_connect(room.room_port).await?;
-            let list = file_list(&mut s_list, &k_list, &room.seed, &room.pid, &room.rid).await?;
-            if list != b"[]" {
-                return Err(format!("pending file leaked in list: {} bytes", list.len()));
+                let (mut s_list, k_list) = relay_connect(room.room_port).await?;
+                let list =
+                    file_list(&mut s_list, &k_list, &room.seed, &room.pid, &room.rid).await?;
+                if list != b"[]" {
+                    return Err(format!("pending file leaked in list: {} bytes", list.len()));
+                }
+                Ok::<_, String>(())
             }
-            Ok::<_, String>(())
-        });
+        );
 
         test!(results, "M2 缺块时 upload_done 被拒绝", async {
             let (_relay, room) = setup_file_room(b'N').await?;
@@ -4518,15 +4731,9 @@ pub mod m_file_security {
             drop((s_data, k_data));
 
             let (mut s_done, k_done) = relay_connect(room.room_port).await?;
-            let done = file_upload_done(
-                &mut s_done,
-                &k_done,
-                &room.seed,
-                &room.pid,
-                &room.rid,
-                &fid,
-            )
-            .await;
+            let done =
+                file_upload_done(&mut s_done, &k_done, &room.seed, &room.pid, &room.rid, &fid)
+                    .await;
             if matches!(done, Ok(code) if code == STATUS_OK) {
                 return Err("upload_done unexpectedly accepted incomplete upload".into());
             }
@@ -4565,9 +4772,17 @@ pub mod m_file_security {
             drop((s_init, k_init));
 
             let (mut s_download, k_download) = relay_connect(room.room_port).await?;
-            let err = file_download(&mut s_download, &k_download, &room.seed, &room.pid, &room.rid, &fid, 0)
-                .await
-                .unwrap_err();
+            let err = file_download(
+                &mut s_download,
+                &k_download,
+                &room.seed,
+                &room.pid,
+                &room.rid,
+                &fid,
+                0,
+            )
+            .await
+            .unwrap_err();
             if !err.contains("download failed") {
                 return Err(format!("unexpected download error: {err}"));
             }
@@ -4618,15 +4833,9 @@ pub mod m_file_security {
             drop((s_data, k_data));
 
             let (mut s_done, k_done) = relay_connect(room.room_port).await?;
-            let ack = file_upload_done(
-                &mut s_done,
-                &k_done,
-                &room.seed,
-                &room.pid,
-                &room.rid,
-                &fid,
-            )
-            .await?;
+            let ack =
+                file_upload_done(&mut s_done, &k_done, &room.seed, &room.pid, &room.rid, &fid)
+                    .await?;
             if ack != STATUS_OK {
                 return Err(format!("upload_done ack={ack:02x}"));
             }
@@ -4651,7 +4860,10 @@ pub mod m_file_security {
             )
             .await?;
             if got != payload {
-                return Err(format!("download mismatch: expected {:?} got {:?}", payload, got));
+                return Err(format!(
+                    "download mismatch: expected {:?} got {:?}",
+                    payload, got
+                ));
             }
             Ok::<_, String>(())
         });

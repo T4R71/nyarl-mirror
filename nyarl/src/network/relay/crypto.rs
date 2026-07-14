@@ -112,7 +112,8 @@ pub type MemberChannel = (mpsc::UnboundedSender<Vec<u8>>, [u8; 32]);
 pub struct RelayRoom {
     pub members: HashMap<[u8; 32], MemberChannel>,
     // peer_id -> (sender_tx, `identity_pk`)
-    pub creator: [u8; 32], // 房间创建者
+    pub creator: [u8; 32],     // 房间创建者
+    pub creator_pending: bool, // manager 授权仅可用于首次 CMD_ROOM_CREATE
     pub config: RoomConfig,
     pub file_count: u32,
     pub file_total_size: u64,
@@ -364,6 +365,7 @@ pub(super) fn load_relay_rooms(db: &RelayDb, key: &[u8; 32]) -> HashMap<[u8; 32]
                                 RelayRoom {
                                     members: HashMap::new(),
                                     creator,
+                                    creator_pending: false,
                                     config,
                                     file_count,
                                     file_total_size,

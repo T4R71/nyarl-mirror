@@ -35,7 +35,10 @@ pub struct RelayCtx<'a> {
 }
 
 pub(crate) fn relay_tls_cert_paths() -> (&'static str, &'static str) {
-    ("relay-manager-data/tls-cert.der", "relay-manager-data/tls-key.der")
+    (
+        "relay-manager-data/tls-cert.der",
+        "relay-manager-data/tls-key.der",
+    )
 }
 
 pub(crate) fn load_relay_tls_identity() -> Result<TlsCertIdentity, String> {
@@ -43,7 +46,11 @@ pub(crate) fn load_relay_tls_identity() -> Result<TlsCertIdentity, String> {
     TlsCertIdentity::load_or_generate(
         cert_path,
         key_path,
-        vec!["localhost".to_owned(), "127.0.0.1".to_owned(), "::1".to_owned()],
+        vec![
+            "localhost".to_owned(),
+            "127.0.0.1".to_owned(),
+            "::1".to_owned(),
+        ],
         FingerprintAlgorithm::Sha256,
     )
     .map_err(|e| format!("relay tls identity: {e}"))
@@ -73,7 +80,7 @@ pub(crate) async fn connect_relay_tls(
         .map_err(|e| format!("relay connect: {e}"))?;
     connect_tls_pinned(stream, host, Some(tls_fingerprint))
         .await
-            .map(|stream| -> Box<dyn AsyncStream> { Box::new(stream) })
+        .map(|stream| -> Box<dyn AsyncStream> { Box::new(stream) })
         .map_err(|e| format!("relay tls connect: {e}"))
 }
 
@@ -155,7 +162,7 @@ pub async fn relay_create_room(
         }
     } // mgr_stream dropped here
 
-    // -- 阶段2: 连接房间子进程完成创建 --
+    // -- 阶段2: 连接已由 manager 显式确认 TLS-ready 的房间子进程完成创建 --
     let mut room_stream = connect_relay_tls(relay_host, room_port, use_tor, tls_fingerprint)
         .await
         .map_err(|e| format!("room connect: {e}"))?;

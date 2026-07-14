@@ -3,7 +3,9 @@
 use crate::network::relay::crypto::RelayDb;
 use ed25519_dalek::{Signature, Verifier as _, VerifyingKey};
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::sync::Arc;
+use subtle::ConstantTimeEq as _;
 use tokio::sync::mpsc;
 
 use crate::network::relay::crypto::{
@@ -15,6 +17,146 @@ use crate::network::relay::{accept_relay_tls, load_relay_tls_identity};
 use crate::network::transport;
 use blake2::Digest as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+pub(crate) const ROOM_PROCESS_READY_LINE: &str = "NYARL_ROOM_TLS_READY_V1";
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(crate) struct RoomProcessAuthorization {
+    version: u8,
+    room_id: String,
+    creator: String,
+    identity_pk: String,
+    nonce: String,
+    manager_pid: u32,
+}
+
+impl RoomProcessAuthorization {
+    pub(crate) fn new(room_id: [u8; 32], creator: [u8; 32], identity_pk: [u8; 32]) -> Self {
+        let mut nonce = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut nonce);
+        Self {
+            version: 1,
+            room_id: hex::encode(room_id),
+            creator: hex::encode(creator),
+            identity_pk: hex::encode(identity_pk),
+            nonce: hex::encode(nonce),
+            manager_pid: std::process::id(),
+        }
+    }
+
+    pub(crate) fn encode(&self) -> Result<String, String> {
+        serde_json::to_string(self).map_err(|e| e.to_string())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(room_id: [u8; 32], creator: [u8; 32], identity_pk: [u8; 32]) -> Self {
+        Self::new(room_id, creator, identity_pk)
+    }
+
+    fn validated_identity(
+        &self,
+        expected_room_id: &[u8; 32],
+        require_manager_parent: bool,
+    ) -> Result<([u8; 32], [u8; 32]), String> {
+        if self.version != 1 {
+            return Err("unsupported room authorization version".into());
+        }
+        if require_manager_parent {
+            validate_manager_parent(self.manager_pid)?;
+        }
+        let room_id = decode_hex_32(&self.room_id).ok_or("invalid authorized room_id")?;
+        if !bool::from(room_id.ct_eq(expected_room_id)) {
+            return Err("authorized room_id mismatch".into());
+        }
+        let creator = decode_hex_32(&self.creator).ok_or("invalid authorized creator")?;
+        let identity_pk =
+            decode_hex_32(&self.identity_pk).ok_or("invalid authorized identity pk")?;
+        let nonce =
+            hex::decode(&self.nonce).map_err(|_invalid_nonce_hex| "invalid authorization nonce")?;
+        if nonce.len() != 32 || nonce.iter().all(|byte| *byte == 0) {
+            return Err("invalid authorization nonce".into());
+        }
+        let computed = blake2::Blake2b512::digest(identity_pk);
+        let computed_peer_id = computed.get(..32).ok_or("identity hash too short")?;
+        if !bool::from(computed_peer_id.ct_eq(&creator)) {
+            return Err("authorized identity hash mismatch".into());
+        }
+        Ok((creator, identity_pk))
+    }
+}
+
+#[cfg(windows)]
+fn validate_manager_parent(expected_pid: u32) -> Result<(), String> {
+    const INSPECT_PARENT_SCRIPT: &str = "& { param([Parameter(Mandatory=$true)][uint32]$RoomPid) $p=Get-CimInstance Win32_Process -Filter ('ProcessId = ' + $RoomPid); if ($null -eq $p) { exit 2 }; $parent=Get-CimInstance Win32_Process -Filter ('ProcessId = ' + $p.ParentProcessId); if ($null -eq $parent) { exit 3 }; Write-Output $p.ParentProcessId; Write-Output $parent.ExecutablePath }";
+    let output = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            INSPECT_PARENT_SCRIPT,
+            "-RoomPid",
+        ])
+        .arg(std::process::id().to_string())
+        .output()
+        .map_err(|e| format!("inspect room process parent: {e}"))?;
+    if !output.status.success() {
+        return Err("cannot inspect room process parent".into());
+    }
+    let text = String::from_utf8(output.stdout)
+        .map_err(|_invalid_utf8| "invalid parent process inspection output".to_owned())?;
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let parent_pid = lines
+        .next()
+        .ok_or("missing room process parent pid")?
+        .parse::<u32>()
+        .map_err(|_invalid_pid| "invalid room process parent pid")?;
+    if parent_pid != expected_pid {
+        return Err(format!(
+            "room authorization parent mismatch: expected {expected_pid}, got {parent_pid}"
+        ));
+    }
+    let parent_image = lines.next().ok_or("missing manager executable path")?;
+    let current_exe = std::fs::canonicalize(
+        std::env::current_exe().map_err(|e| format!("current executable: {e}"))?,
+    )
+    .map_err(|e| format!("canonicalize current executable: {e}"))?;
+    let parent_exe = std::fs::canonicalize(parent_image)
+        .map_err(|e| format!("canonicalize manager executable: {e}"))?;
+    if current_exe != parent_exe {
+        return Err("room authorization manager executable mismatch".into());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn validate_manager_parent(expected_pid: u32) -> Result<(), String> {
+    let actual_pid = unsafe { libc::getppid() };
+    let actual_pid = u32::try_from(actual_pid).map_err(|_| "invalid parent pid")?;
+    if actual_pid != expected_pid {
+        return Err("room authorization parent mismatch".into());
+    }
+    let current_exe = std::fs::canonicalize(
+        std::env::current_exe().map_err(|e| format!("current executable: {e}"))?,
+    )
+    .map_err(|e| format!("canonicalize current executable: {e}"))?;
+    let parent_exe = std::fs::canonicalize(format!("/proc/{expected_pid}/exe"))
+        .map_err(|e| format!("manager executable: {e}"))?;
+    if current_exe != parent_exe {
+        return Err("room authorization manager executable mismatch".into());
+    }
+    Ok(())
+}
+
+fn read_room_process_authorization(
+    expected_room_id: &[u8; 32],
+) -> Result<([u8; 32], [u8; 32]), String> {
+    let encoded = std::env::var("NYARL_ROOM_PROCESS_AUTH")
+        .map_err(|_missing_auth| "missing room authorization".to_owned())?;
+    std::env::remove_var("NYARL_ROOM_PROCESS_AUTH");
+    let authorization: RoomProcessAuthorization =
+        serde_json::from_str(&encoded).map_err(|e| format!("parse room authorization: {e}"))?;
+    authorization.validated_identity(expected_room_id, true)
+}
 
 async fn read_command_payload(
     stream: &mut dyn crate::network::node::AsyncStream,
@@ -146,15 +288,29 @@ pub(crate) async fn handle_room_create_with_payload(
         .verify(&signed, &sig)
         .map_err(|_e| "identity signature verification failed".to_owned())?;
 
-    // 验证 create_token
-    let token_key = format!("relay:create_token:{}", hex::encode(create_token));
-    match db.get(token_key.as_bytes()).map_err(|e| e.to_string())? {
-        Some(val) if val.len() == 1 && val.first().copied() == Some(0) => {
-            db.insert(token_key.as_bytes(), &[1u8])
-                .map_err(|e| e.to_string())?;
+    // create_token 的权威校验和一次性消费仅发生在 manager。房间进程只接受
+    // manager 通过继承管道注入且与 room_id/creator/identity_pk 绑定的启动授权。
+    let authorized_identity = {
+        let mut lock = rooms.lock().await;
+        let room = lock
+            .get_mut(&rid)
+            .ok_or_else(|| "room not found".to_owned())?;
+        if !room.creator_pending {
+            return Err("creator authorization already consumed".into());
         }
-        Some(_) => return Err("create_token already used".into()),
-        None => return Err("invalid create_token".into()),
+        let identity = room
+            .members
+            .get(&creator)
+            .map(|(_, pk)| *pk)
+            .ok_or_else(|| "creator not authorized by manager".to_owned())?;
+        if !bool::from(identity.ct_eq(&identity_pk)) {
+            return Err("creator authorization mismatch".into());
+        }
+        room.creator_pending = false;
+        identity
+    };
+    if !bool::from(authorized_identity.ct_eq(&identity_pk)) {
+        return Err("creator authorization mismatch".into());
     }
 
     // 解析可选的 config_json
@@ -176,6 +332,7 @@ pub(crate) async fn handle_room_create_with_payload(
             RelayRoom {
                 members: m,
                 creator,
+                creator_pending: false,
                 config: config.clone(),
                 file_count: 0,
                 file_total_size: 0,
@@ -185,10 +342,8 @@ pub(crate) async fn handle_room_create_with_payload(
         save_relay_rooms(db, rk, &lock);
     }
 
-    // 返回成功 + 32B 占位，不向客户端分发可用于解密 MLS 消息的房间密钥。
     let mut resp = vec![0x00u8];
     resp.extend_from_slice(&0u16.to_le_bytes());
-    resp.extend_from_slice(&[0u8; 32]);
     transport::send(&mut stream, &tk, &resp)
         .await
         .map_err(|e| e.to_string())?;
@@ -265,11 +420,10 @@ pub(crate) async fn handle_room_join_with_payload(
         room.members.insert(joiner, (tx, identity_pk));
         drop(lock);
 
-        // 响应格式: [0x00] + [history_count:2] + [reserved_zero_key:32] + ...histories
+        // 响应格式: [0x00] + [history_count:2] + ...histories
         let history_count = u16::try_from(history.len()).unwrap_or(u16::MAX);
         let mut resp = vec![0x00u8];
         resp.extend_from_slice(&history_count.to_le_bytes());
-        resp.extend_from_slice(&[0u8; 32]);
         transport::send(&mut stream, &tk, &resp)
             .await
             .map_err(|e| e.to_string())?;
@@ -638,9 +792,64 @@ pub(crate) async fn handle_invite_revoke(
 
 // ── 房间子进程入口 ──
 
-/// 房间子进程主入口
-///
+/// 房间子进程主入口。授权必须来自 manager 创建的直接同映像父进程，缺失或不匹配时失败关闭。
 pub async fn run_room_process(port: u16, room_id_hex: &str, config_json: &str) {
+    let room_id: [u8; 32] = match hex::decode(room_id_hex)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+    {
+        Some(room_id) => room_id,
+        None => {
+            eprintln!("[RoomProcess] 非法 room_id_hex: {room_id_hex}");
+            return;
+        }
+    };
+    let authorization = match read_room_process_authorization(&room_id) {
+        Ok(authorization) => authorization,
+        Err(e) => {
+            eprintln!("[RoomProcess] 启动授权失败: {e}");
+            return;
+        }
+    };
+    run_room_process_with_identity(port, room_id_hex, config_json, authorization, true).await;
+}
+
+#[cfg(test)]
+pub(crate) async fn run_room_process_with_authorization(
+    port: u16,
+    room_id_hex: &str,
+    config_json: &str,
+    authorization: RoomProcessAuthorization,
+    signal_ready: bool,
+) {
+    let room_id: [u8; 32] = match hex::decode(room_id_hex)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+    {
+        Some(room_id) => room_id,
+        None => {
+            eprintln!("[RoomProcess] 非法 room_id_hex: {room_id_hex}");
+            return;
+        }
+    };
+    let authorization = match authorization.validated_identity(&room_id, false) {
+        Ok(authorization) => authorization,
+        Err(e) => {
+            eprintln!("[RoomProcess] 测试启动授权失败: {e}");
+            return;
+        }
+    };
+    run_room_process_with_identity(port, room_id_hex, config_json, authorization, signal_ready)
+        .await;
+}
+
+async fn run_room_process_with_identity(
+    port: u16,
+    room_id_hex: &str,
+    config_json: &str,
+    authorized_identity: ([u8; 32], [u8; 32]),
+    signal_ready: bool,
+) {
     use crate::network::relay::crypto::{
         derive_relay_key, load_relay_rooms, room_history_cleanup, RelayRoom, RoomRegistry,
     };
@@ -686,21 +895,26 @@ pub async fn run_room_process(port: u16, room_id_hex: &str, config_json: &str) {
         k
     };
 
-    let (config, initial_member) = parse_room_process_init(config_json);
+    let (config, config_identity) = parse_room_process_init(config_json);
+    if let Some(identity) = config_identity {
+        if !bool::from(identity.0.ct_eq(&authorized_identity.0))
+            || !bool::from(identity.1.ct_eq(&authorized_identity.1))
+        {
+            eprintln!("[RoomProcess] 配置身份与 manager 授权不一致");
+            return;
+        }
+    }
 
     // 创建房间注册表
     let rooms: RoomRegistry = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-    let (creator, members) = if let Some((creator, identity_pk)) = initial_member {
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let mut members = HashMap::new();
-        members.insert(creator, (tx, identity_pk));
-        (creator, members)
-    } else {
-        (room_id, HashMap::new())
-    };
+    let (creator, identity_pk) = authorized_identity;
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut members = HashMap::new();
+    members.insert(creator, (tx, identity_pk));
     let room = RelayRoom {
         members,
         creator,
+        creator_pending: true,
         config: config.clone(),
         file_count: 0,
         file_total_size: 0,
@@ -708,13 +922,13 @@ pub async fn run_room_process(port: u16, room_id_hex: &str, config_json: &str) {
     };
     rooms.lock().await.insert(room_id, room);
 
-    // 从持久化加载已有房间状态（重启恢复）
+    // 从持久化加载已有房间状态（重启恢复）。当前 manager 创建的新房间仍以
+    // 本次内部授权初始化为准，避免旧持久化数据覆盖待消费授权。
     let loaded = load_relay_rooms(&db, &rk);
     if !loaded.is_empty() {
-        *rooms.lock().await = loaded;
         eprintln!(
-            "[RoomProcess] 已从持久化恢复 {} 个房间",
-            rooms.lock().await.len()
+            "[RoomProcess] 忽略 {} 个与新建房间冲突的持久化条目",
+            loaded.len()
         );
     }
 
@@ -750,6 +964,22 @@ pub async fn run_room_process(port: u16, room_id_hex: &str, config_json: &str) {
         "[RoomProcess] TLS fingerprint {}",
         crate::network::tls::format_fingerprint_hex(&tls_identity.fingerprint())
     );
+    if signal_ready {
+        #[cfg(debug_assertions)]
+        if let Ok(delay_ms) = std::env::var("NYARL_TEST_ROOM_READY_DELAY_MS") {
+            if let Ok(delay_ms) = delay_ms.parse::<u64>() {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+        }
+        if let Err(e) = writeln!(std::io::stdout(), "{ROOM_PROCESS_READY_LINE}") {
+            eprintln!("[RoomProcess] ready 信号写入失败: {e}");
+            return;
+        }
+        if let Err(e) = std::io::stdout().flush() {
+            eprintln!("[RoomProcess] ready 信号刷新失败: {e}");
+            return;
+        }
+    }
 
     loop {
         let (stream, addr) = match listener.accept().await {
@@ -846,12 +1076,26 @@ async fn dispatch_room(
                 .await?
         }
         CMD_FILE_DOWNLOAD => {
-            crate::network::relay::file::handle_file_download(&mut stream, tk, payload, &rooms, db, rk)
-                .await?
+            crate::network::relay::file::handle_file_download(
+                &mut stream,
+                tk,
+                payload,
+                &rooms,
+                db,
+                rk,
+            )
+            .await?
         }
         CMD_FILE_RESUME => {
-            crate::network::relay::file::handle_file_resume(&mut stream, tk, payload, &rooms, db, rk)
-                .await?
+            crate::network::relay::file::handle_file_resume(
+                &mut stream,
+                tk,
+                payload,
+                &rooms,
+                db,
+                rk,
+            )
+            .await?
         }
         CMD_FILE_DELETE => {
             crate::network::relay::file::handle_file_delete(
