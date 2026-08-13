@@ -1,134 +1,104 @@
-//! 可信时间验证 —— 从 HTTPS Date header 获取时间，交叉验证
-//! - 如果 ureq TLS 特性不可用，所有 HTTPS 请求失败，回退到本地时间
+//! Offline wall-clock validation for authentication lockouts.
 //!
-//! 使用 ureq（rustls TLS）发起真正的 HTTPS 请求，
-//! 从多个源的 Date 响应头提取服务器时间戳。
-//!
-//! - 从多个 HTTPS 源获取 Date header
-//! - 交叉验证：至少 2 个源差值 ≤ 60 秒
-//! - 与本地时间偏差 ≤ 300 秒
+//! This module does not provide trusted UTC and does not persist observations
+//! across process restarts. It only rejects unreadable wall-clock values,
+//! in-process rollback, and an obvious disagreement with the monotonic clock.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use crate::error::PqcError;
+use parking_lot::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// 从多个 HTTPS 源获取可信时间戳
-/// 交叉验证：至少 2 个源差值 ≤ 60 秒才采用，且与本地时间偏差 ≤ 300 秒
-/// 返回 (可信时间戳, 是否为已验证)
-pub fn fetch_trusted_time() -> (Option<i64>, bool) {
-    let sources = [
-        "https://cloudflare.com/",
-        "https://www.google.com/",
-        "https://www.microsoft.com/",
-    ];
-    let mut times: Vec<i64> = Vec::new();
+const MAX_CLOCK_DIVERGENCE_SECS: u64 = 10 * 60;
 
-    for url in &sources {
-        if let Some(ts) = fetch_date_header(url) {
-            times.push(ts);
-        }
+#[derive(Clone, Copy)]
+struct ClockObservation {
+    wall_secs: u64,
+    monotonic: Instant,
+}
+
+static LAST_OBSERVATION: Mutex<Option<ClockObservation>> = Mutex::new(None);
+
+/// Read the local wall clock and validate it against this process's previous
+/// wall-clock and monotonic-clock observation.
+///
+/// # Errors
+///
+/// Returns an error when the wall clock is before the Unix epoch, moves
+/// backwards, the monotonic clock moves backwards, or the two clocks diverge
+/// by more than ten minutes between observations.
+pub fn wall_clock_now_secs() -> Result<u64, PqcError> {
+    let wall_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| PqcError::Crypto("system wall clock is before the Unix epoch".into()))?
+        .as_secs();
+    let monotonic = Instant::now();
+
+    let mut previous = LAST_OBSERVATION.lock();
+    if let Some(observation) = *previous {
+        let monotonic_elapsed = monotonic
+            .checked_duration_since(observation.monotonic)
+            .ok_or_else(|| PqcError::Crypto("monotonic clock moved backwards".into()))?;
+        validate_clock_progress(observation.wall_secs, wall_secs, monotonic_elapsed)?;
     }
-
-    if times.len() < 2 {
-        // 少于 2 个源，无法交叉验证
-        return (times.first().copied(), false);
-    }
-
-    // 交叉验证：所有源两两差值 ≤ 60 秒才可信
-    let all_close = times.iter().all(|&t1| {
-        times.iter().all(|&t2| t1.checked_sub(t2).map(i64::abs).unwrap_or(0) <= 60)
+    *previous = Some(ClockObservation {
+        wall_secs,
+        monotonic,
     });
-
-    if !all_close {
-        return (None, false);
-    }
-
-    times.sort_unstable();
-    let mid = times.len() / 2;
-    let trusted = *times.get(mid).unwrap_or(&0);
-
-    // 与本地时间比对：偏差 ≤ 300 秒才可信
-    let local = SystemTime::now().duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
-        .unwrap_or(0);
-    if trusted.checked_sub(local).map(i64::abs).unwrap_or(0) > 300 {
-        return (Some(local), false);
-    }
-
-    (Some(trusted), true)
+    Ok(wall_secs)
 }
 
-/// 从单个 HTTPS URL 的 Date header 解析时间
-fn fetch_date_header(url: &str) -> Option<i64> {
-    let agent = ureq::Agent::new_with_defaults();
-    let resp = agent.get(url)
-        .header("User-Agent", "Mozilla/5.0 (compatible; Nyarl/3.0)")
-        .call()
-        .ok()?;
-
-    let date_str = resp.headers().get("Date")?.to_str().ok()?;
-    parse_http_date(date_str)
+fn validate_clock_progress(
+    previous_wall_secs: u64,
+    current_wall_secs: u64,
+    monotonic_elapsed: Duration,
+) -> Result<(), PqcError> {
+    let wall_elapsed = current_wall_secs
+        .checked_sub(previous_wall_secs)
+        .ok_or_else(|| {
+            PqcError::Crypto("system wall clock moved backwards during authentication".into())
+        })?;
+    let divergence = wall_elapsed.abs_diff(monotonic_elapsed.as_secs());
+    if divergence > MAX_CLOCK_DIVERGENCE_SECS {
+        return Err(PqcError::Crypto(
+            "system wall clock disagrees with the monotonic clock".into(),
+        ));
+    }
+    Ok(())
 }
 
-/// 解析 RFC 7231 HTTP date 格式，返回 Unix 时间戳
-fn parse_http_date(date_str: &str) -> Option<i64> {
-    // 简化实现：支持 "ddd, DD Mon YYYY HH:MM:SS GMT" 格式
-    let parts: Vec<&str> = date_str.split_whitespace().collect();
-    if parts.len() < 6 {
-        return None;
-    }
-    // parts[0] = "Thu," (跳过)
-    let day: i64 = parts.get(1)?.trim_end_matches(',').parse().ok()?;
-    let month_str = parts.get(2)?;
-    let year: i64 = parts.get(3)?.parse().ok()?;
-    let time_parts: Vec<&str> = parts.get(4)?.split(':').collect();
-    if time_parts.len() < 3 {
-        return None;
-    }
-    let hour: i64 = time_parts.first()?.parse().ok()?;
-    let min: i64 = time_parts.get(1)?.parse().ok()?;
-    let sec: i64 = time_parts.get(2)?.parse().ok()?;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let month = match month_str.to_lowercase().as_str() {
-        "jan" => 1, "feb" => 2, "mar" => 3, "apr" => 4,
-        "may" => 5, "jun" => 6, "jul" => 7, "aug" => 8,
-        "sep" => 9, "oct" => 10, "nov" => 11, "dec" => 12,
-        _ => return None,
-    };
+    #[test]
+    fn wall_clock_rollback_is_rejected() {
+        let result = validate_clock_progress(1_000, 999, Duration::from_secs(1));
 
-    // 简单的日期间隔计算（1970-01-01 起）
-    let days_since_epoch = days_from_epoch(year, u32::try_from(month).unwrap_or(0), u32::try_from(day).unwrap_or(0))?;
-    days_since_epoch
-        .checked_mul(86400)
-        .and_then(|x| hour.checked_mul(3600).and_then(|h| x.checked_add(h)))
-        .and_then(|x| min.checked_mul(60).and_then(|m| x.checked_add(m)))
-        .and_then(|x| x.checked_add(sec))
-}
-
-/// 计算从 1970-01-01 到指定日期的天数
-fn days_from_epoch(year: i64, month: u32, day: u32) -> Option<i64> {
-    if year < 1970 || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    let days_in_month = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    let mut total = 0i64;
-
-    // 1970 年到 year-1 年
-    for y in 1970..year {
-        total = total.checked_add(if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 { 366 } else { 365 })
-            .unwrap_or(i64::MAX);
+        assert!(result.is_err());
     }
 
-    let month_idx = usize::try_from(month).unwrap_or(1).saturating_sub(1);
-    // year 年 1 月到 month-1 月
-    for (m, &days) in days_in_month.iter().enumerate().take(month_idx) {
-        total = total.checked_add(i64::from(days))
-            .unwrap_or(i64::MAX);
-        if m == 1 && is_leap {
-            total = total.saturating_add(1);
-        }
+    #[test]
+    fn excessive_wall_and_monotonic_divergence_is_rejected() {
+        let result = validate_clock_progress(1_000, 1_601, Duration::ZERO);
+
+        assert!(result.is_err());
     }
 
-    total = total.checked_add(i64::from(day).saturating_sub(1))
-        .unwrap_or(i64::MAX);
-    Some(total)
+    #[test]
+    fn divergence_at_the_limit_is_accepted() {
+        validate_clock_progress(1_000, 1_600, Duration::ZERO).unwrap();
+    }
+
+    #[test]
+    fn public_https_time_sources_are_not_present() {
+        let source = include_str!("time.rs").to_ascii_lowercase();
+        let manifest = include_str!("../../Cargo.toml").to_ascii_lowercase();
+        let removed_client_name = ["ur", "eq"].concat();
+        let secure_url_scheme = ["https", "://"].concat();
+        let plain_url_scheme = ["http", "://"].concat();
+
+        assert!(!manifest.contains(&removed_client_name));
+        assert!(!source.contains(&secure_url_scheme));
+        assert!(!source.contains(&plain_url_scheme));
+    }
 }

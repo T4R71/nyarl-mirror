@@ -2,6 +2,7 @@
 name = "nyarl"
 version = "3.0.0"
 edition = "2021"
+rust-version = "1.96"
 
 [lib]
 name = "nyarl"
@@ -10,6 +11,10 @@ crate-type = ["rlib"]
 [[bin]]
 name = "nyarl"
 path = "src/main.rs"
+
+[[bin]]
+name = "nyarl-relay"
+path = "src/bin/nyarl-relay.rs"
 
 [dependencies]
 # 加密
@@ -26,9 +31,6 @@ hex = "0.4"                                      # Hex 编解码
 blake2 = "0.10"                                  # BLAKE2b 哈希 (独立使用)
 subtle = "2"                                     # 常量时间比较
 sha2 = "0.11"                                   # SHA-256
-bip39 = { version = "2", features = ["rand"] }
-pbkdf2 = "0.13"
-hmac = "0.13"
 getrandom = "0.2"
 openmls = "0.8"                                  # MLS (RFC 9420) 群聊加密
 openmls_rust_crypto = "0.5"                       # openmls 默认加密后端
@@ -36,16 +38,14 @@ openmls_basic_credential = "0.5"                  # BasicCredential 签名密钥
 
 # P2P 网络
 tokio = { version = "1", features = ["full"] }
-arti-client = { version = "0.44", features = ["tokio", "pt-client", "static"] }
-tor-rtcompat = "0.44"
-tor-guardmgr = "0.44"
+fast-socks5 = "1.0.0"
 
 # 存储
 fjall = "3.1.6"
 
 # TUI
-ratatui = "0.29"
-crossterm = { version = "0.28", features = ["bracketed-paste"] }
+ratatui = "0.30.2"
+crossterm = { version = "0.29", features = ["bracketed-paste"] }
 unicode-width = "0.2"
 # 压缩
 zstd = "0.13"
@@ -56,17 +56,17 @@ arboard = "3"
 # 通用
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+toml = "0.8"
 phf = { version = "0.11", features = ["macros"] }
 hostname = "0.4"
-get_if_addrs = "0.5"
+if-addrs = "0.15"
 thiserror = "1"
 async-trait = "0.1"
 
 # 并发安全（替代 std::sync::Mutex，不可中毒）
 parking_lot = "0.12"
-machine-uid = "0.4"
+machine-uid = "0.6"
 libc = "0.2"
-ureq = { version = "3", default-features = false, features = ["rustls"] }
 rustls = "0.23"
 tokio-rustls = "0.26"
 rcgen = "0.14"
@@ -85,9 +85,9 @@ strip = true        # 去除符号
 name = "integration_full"
 path = "tests/integration_full.rs"
 
-[[test]]
-name = "external_cli_test"
-path = "tests/external_cli_test.rs"
-
 [dev-dependencies]
 tempfile = "3.27.0"
+
+[patch.crates-io]
+openmls_rust_crypto = { path = "vendor/openmls_rust_crypto" }
+hpke-rs = { path = "vendor/hpke-rs" }

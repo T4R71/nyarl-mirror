@@ -12,16 +12,18 @@ pub fn generate_invite(app: &mut App) {
     app.add_msg(MsgDir::System, "", &l10n::tr_fmt1("msg_invite_code", &code));
 }
 
-
-
 /// 解析 IPv4 字符串为 4 字节数组
 fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
     let parts: Vec<&str> = s.split('.').collect();
-    if parts.len() != 4 { return None; }
+    if parts.len() != 4 {
+        return None;
+    }
     let mut octets = [0u8; 4];
     for (i, p) in parts.iter().enumerate() {
         let v: u16 = p.parse().ok()?;
-        if v > 255 { return None; }
+        if v > 255 {
+            return None;
+        }
         if let Some(o) = octets.get_mut(i) {
             *o = u8::try_from(v).unwrap_or(255);
         }

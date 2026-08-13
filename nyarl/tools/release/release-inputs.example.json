@@ -1,0 +1,105 @@
+{
+  "schemaVersion": 1,
+  "releaseVersion": "3.0.0",
+  "releaseSequence": 3000000,
+  "minimumAcceptedReleaseSequence": 3000000,
+  "advisoryDatabase": {
+    "path": "D:/offline/rustsec-advisory-db",
+    "commit": "0000000000000000000000000000000000000000"
+  },
+  "projectAuthenticodeCertificateSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "protocolProfileCore": {
+    "source": "cores/protocol-profile-core.bin",
+    "destination": "metadata/protocol-profile-core.bin",
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "size": 1
+  },
+  "limitSetCore": {
+    "source": "cores/limit-set-core.bin",
+    "destination": "metadata/limit-set-core.bin",
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "size": 722
+  },
+  "releaseRootSetCore": {
+    "source": "cores/release-root-set-core.bin",
+    "destination": "metadata/release-root-set-core.bin",
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "size": 34
+  },
+  "tor": {
+    "version": "REPLACE_WITH_PINNED_VERSION",
+    "files": [
+      {
+        "source": "runtime/tor/tor.exe",
+        "destination": "runtime/tor/tor.exe",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "size": 1,
+        "authenticodeCertificateSha256": null
+      }
+    ]
+  },
+  "lyrebird": {
+    "version": "REPLACE_WITH_PINNED_VERSION",
+    "files": [
+      {
+        "source": "runtime/lyrebird/lyrebird.exe",
+        "destination": "runtime/lyrebird/lyrebird.exe",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "size": 1,
+        "authenticodeCertificateSha256": null
+      }
+    ]
+  },
+  "licenses": [
+    {
+      "component": "nyarl",
+      "version": "3.0.0",
+      "source": "licenses/NYARL-LICENSE.txt",
+      "destination": "licenses/nyarl/LICENSE.txt",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 1
+    },
+    {
+      "component": "rust-dependencies",
+      "version": "Cargo.lock-SHA256",
+      "source": "licenses/RUST-THIRD-PARTY.txt",
+      "destination": "licenses/rust-dependencies/THIRD-PARTY.txt",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 1
+    },
+    {
+      "component": "tor",
+      "version": "REPLACE_WITH_PINNED_VERSION",
+      "source": "licenses/TOR-LICENSES.txt",
+      "destination": "licenses/tor/LICENSES.txt",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 1
+    },
+    {
+      "component": "lyrebird",
+      "version": "REPLACE_WITH_PINNED_VERSION",
+      "source": "licenses/LYREBIRD-LICENSES.txt",
+      "destination": "licenses/lyrebird/LICENSES.txt",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 1
+    }
+  ],
+  "sbom": {
+    "source": "sbom/nyarl.cdx.json",
+    "destination": "sbom/nyarl.cdx.json",
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "size": 1
+  },
+  "requiredSignedArtifacts": [
+    {
+      "role": "client",
+      "path": "bin/nyarl.exe",
+      "authenticodeCertificateSha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "role": "installer",
+      "path": "installer/nyarl-3.0.0-x64.msi",
+      "authenticodeCertificateSha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  ]
+}

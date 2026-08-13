@@ -7,173 +7,113 @@ use parking_lot::Mutex as ParkingMutex;
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
-impl App {
-    /// TPM 自动解封启动（日常零输入路径）
-    pub fn setup_auto_tpm(&mut self) {
-        if self.setup_pending {
-            return;
+fn load_or_generate_pending_identity_seed(
+    storage: &AppStorage,
+) -> Result<Zeroizing<[u8; 32]>, String> {
+    let legacy_material_exists = AppStorage::ks_read(&storage.db, &storage.auth_ks, |snap, ks| {
+        for key in [
+            b"identity:raw_entropy".as_slice(),
+            b"tpm:binding",
+            b"device:binding",
+        ] {
+            if snap
+                .get(ks, key)
+                .map_err(|e| crate::error::PqcError::Storage(format!("get: {e}")))?
+                .is_some()
+            {
+                return Ok(true);
+            }
         }
-        self.setup_pending = true;
+        Ok(false)
+    })
+    .map_err(|e| format!("inspect legacy identity material: {e:?}"))?;
+    if legacy_material_exists {
+        return Err(
+            "unsupported legacy identity material exists; destroy this local profile before creating a new identity"
+                .into(),
+        );
+    }
+
+    let mut seed = Zeroizing::new([0u8; 32]);
+    getrandom::getrandom(seed.as_mut()).map_err(|e| format!("seed rng: {e}"))?;
+    Ok(seed)
+}
+
+impl App {
+    /// Prepare an uninitialized profile without deriving identity state or
+    /// starting any network listener. The seed remains memory-only until the
+    /// passphrase and TPM-backed device factor are committed.
+    pub fn prepare_first_use(&mut self) -> Result<(), String> {
+        if self.setup_pending {
+            return Err("setup is already in progress".into());
+        }
+        if self.pending_identity_seed.is_some() {
+            return Ok(());
+        }
+        let storage = self.storage.as_ref().ok_or("Storage unavailable")?;
+        match crate::auth::passphrase::login_mode(storage)
+            .map_err(|e| format!("inspect login policy: {e:?}"))?
+        {
+            crate::auth::passphrase::LoginMode::Uninitialized => {}
+            crate::auth::passphrase::LoginMode::Passphrase => {
+                return Err("profile is already initialized".into());
+            }
+            crate::auth::passphrase::LoginMode::UnsupportedLegacy => {
+                return Err("unsupported legacy authentication state".into());
+            }
+        }
+        self.pending_identity_seed = Some(load_or_generate_pending_identity_seed(storage)?);
+        Ok(())
+    }
+
+    /// Commit the first-use identity with both the mandatory application
+    /// passphrase and the platform TPM factor.
+    pub fn finalize_setup(&mut self, passphrase: &str) -> Result<(), String> {
+        if self.setup_pending {
+            return Err("setup is already in progress".into());
+        }
+        let storage = self.storage.as_ref().cloned().ok_or("Storage lost")?;
+        let identity_seed = self
+            .pending_identity_seed
+            .take()
+            .ok_or("no pending identity seed")?;
+        if let Err(e) =
+            crate::auth::passphrase::set_login_passphrase(&storage, passphrase, &identity_seed)
+        {
+            self.pending_identity_seed = Some(identity_seed);
+            return Err(format!("protect identity with passphrase and TPM: {e:?}"));
+        }
+
+        crate::auth::passphrase::set_username("default");
+        let runtime = self.runtime.clone().ok_or("Runtime unavailable")?;
         let port = self.net.port;
         let data_dir = self.data_dir.clone();
-        let storage = match self.storage.take() {
-            Some(s) => s,
-            None => {
-                self.auth.passphrase_error = "Storage lost".into();
-                self.setup_pending = false;
-                return;
-            }
-        };
-        let runtime = self.runtime.take();
         let shared: Arc<ParkingMutex<Option<SetupPayload>>> = Arc::new(ParkingMutex::new(None));
         self.setup_shared = Some(shared.clone());
+        self.setup_pending = true;
 
-        let storage_holder = Arc::new(ParkingMutex::new(Some(storage)));
-        let runtime_holder = Arc::new(ParkingMutex::new(runtime));
-        let s_ref = storage_holder.clone();
-        let r_ref = runtime_holder.clone();
-
-        _ = std::thread::Builder::new()
+        let spawn_result = std::thread::Builder::new()
             .name("setup".into())
             .stack_size(4 * 1024 * 1024)
             .spawn(move || {
-                let result: Result<(), String> = (|| {
-                    let is_first = {
-                        let s_guard = s_ref.lock();
-                        let s = s_guard.as_ref().ok_or("Storage lost")?;
-                        AppStorage::ks_read(&s.db, &s.auth_ks, |snap, ks| {
-                            snap.get(ks, b"auth:default")
-                                .map(|opt| opt.is_none())
-                                .map_err(|e| crate::error::PqcError::Storage(format!("get: {e}")))
-                        })
-                        .map_err(|e| format!("read auth:default: {e:?}"))?
-                    };
-
-                    if is_first {
-                        // 首次：仅生成一次身份 seed，并复用于助记词/身份/data key 派生
-                        let mut seed_arr = Zeroizing::new([0u8; 32]);
-                        getrandom::getrandom(seed_arr.as_mut())
-                            .map_err(|e| format!("seed rng: {e}"))?;
-                        let mnemonic = crate::auth::recovery::mnemonic_from_seed(&seed_arr)
-                            .map_err(|e| format!("mnemonic: {e:?}"))?;
-
-                        // 暂时保存 identity seed（等用户完成引导后再 seal）
-                        {
-                            let s_guard = s_ref.lock();
-                            let s = s_guard.as_ref().ok_or("Storage lost")?;
-                            AppStorage::ks_write(&s.db, &s.auth_ks, |tx, ks| {
-                                tx.insert(ks, b"identity:raw_entropy", seed_arr.as_ref());
-                                Ok(())
-                            })
-                            .map_err(|e| format!("save raw entropy: {e:?}"))?;
-                        }
-
-                        // 存储助记词短语供 UI 展示
-                        let phrase = mnemonic.to_string();
-                        crate::auth::passphrase::set_username("default");
-
-                        let s = s_ref.lock().take().ok_or("Storage lost".to_owned())?;
-                        let r = r_ref.lock().take();
-                        let (
-                            storage,
-                            runtime,
-                            cmd_tx,
-                            event_rx,
-                            peer_id_hex,
-                            safety_code,
-                            identity_pk_hex,
-                            identity_pk_bytes,
-                            messages,
-                        ) = setup_identity_and_network(s, port, data_dir, r)?;
-                        let mut payload = SetupPayload::success((
-                            storage,
-                            runtime.clone(),
-                            cmd_tx,
-                            event_rx,
-                            peer_id_hex,
-                            safety_code,
-                            identity_pk_hex,
-                            identity_pk_bytes,
-                            messages,
-                        ));
-                        payload.mnemonic_phrase = Some(phrase);
-                        payload.is_first = true;
-                        payload.storage = storage_holder.lock().take().or(payload.storage);
-                        payload.runtime = runtime_holder.lock().take().or(payload.runtime);
-                        *shared.lock() = Some(payload);
-                    } else {
-                        // 非首次：直接 TPM 自动解封
-                        crate::auth::passphrase::set_username("default");
-                        let s = s_ref.lock().take().ok_or("Storage lost".to_owned())?;
-                        let r = r_ref.lock().take();
-                        let (
-                            storage,
-                            runtime,
-                            cmd_tx,
-                            event_rx,
-                            peer_id_hex,
-                            safety_code,
-                            identity_pk_hex,
-                            identity_pk_bytes,
-                            messages,
-                        ) = setup_identity_and_network(s, port, data_dir, r)?;
-                        let mut payload = SetupPayload::success((
-                            storage,
-                            runtime.clone(),
-                            cmd_tx,
-                            event_rx,
-                            peer_id_hex,
-                            safety_code,
-                            identity_pk_hex,
-                            identity_pk_bytes,
-                            messages,
-                        ));
-                        payload.is_first = false;
-                        payload.storage = storage_holder.lock().take().or(payload.storage);
-                        payload.runtime = runtime_holder.lock().take().or(payload.runtime);
-                        *shared.lock() = Some(payload);
-                    }
-                    Ok(())
-                })();
-                if let Err(e) = result {
-                    crate::dlog!("[setup] ERROR: {}", e);
-                    let s = storage_holder.lock().take();
-                    let r = runtime_holder.lock().take();
-                    *shared.lock() = Some(SetupPayload::error_with(s, r, e));
-                }
+                let result = setup_identity_and_network(
+                    storage,
+                    port,
+                    data_dir,
+                    Some(runtime),
+                    Some(identity_seed),
+                );
+                *shared.lock() = Some(match result {
+                    Ok(tuple) => SetupPayload::success(tuple),
+                    Err(error) => SetupPayload::error_with(None, None, error),
+                });
             });
-    }
-
-    /// 用户输入 passphrase 后调用：持久化同一 identity seed 到 TPM/device binding
-    pub fn finalize_setup(&mut self, passphrase: &str) -> Result<(), String> {
-        let storage = self.storage.as_ref().ok_or("Storage lost")?;
-        let raw = AppStorage::ks_read(&storage.db, &storage.auth_ks, |snap, ks| {
-            snap.get(ks, b"identity:raw_entropy")
-                .map(|opt| opt.map(|v| v.as_ref().to_vec()))
-                .map_err(|e| crate::error::PqcError::Storage(format!("get: {e}")))
-        })
-        .map_err(|e| format!("read raw: {e:?}"))?
-        .ok_or("no raw entropy")?;
-        let raw = Zeroizing::new(raw);
-        if raw.len() != 32 {
-            return Err("bad raw entropy".into());
+        if let Err(e) = spawn_result {
+            self.setup_pending = false;
+            self.setup_shared = None;
+            return Err(format!("start identity initialization: {e}"));
         }
-        let mut entropy = Zeroizing::new([0u8; 32]);
-        entropy.copy_from_slice(raw.as_slice());
 
-        storage
-            .save_identity_seed(&entropy)
-            .map_err(|e| format!("save seed: {e:?}"))?;
-
-        // 清理临时熵 + 标记已初始化
-        AppStorage::ks_write(&storage.db, &storage.auth_ks, |tx, ks| {
-            tx.remove(ks, b"identity:raw_entropy");
-            tx.insert(ks, b"auth:default", b"1");
-            Ok(())
-        })
-        .map_err(|e| format!("write auth: {e:?}"))?;
-
-        self.auth.recovery_passphrase_set = !passphrase.is_empty();
         Ok(())
     }
 
@@ -227,5 +167,81 @@ impl App {
         }
         self.room.selected_room = None;
         self.ui.auto_scroll = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ops::Deref;
+    use tempfile::TempDir;
+
+    struct TestStorage {
+        storage: AppStorage,
+        _temp_dir: TempDir,
+    }
+
+    impl Deref for TestStorage {
+        type Target = AppStorage;
+
+        fn deref(&self) -> &Self::Target {
+            &self.storage
+        }
+    }
+
+    fn temp_storage() -> TestStorage {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let storage = AppStorage::open(&temp_dir.path().to_string_lossy()).unwrap();
+        TestStorage {
+            storage,
+            _temp_dir: temp_dir,
+        }
+    }
+
+    fn auth_value(storage: &AppStorage, key: &[u8]) -> Option<Vec<u8>> {
+        AppStorage::ks_read(&storage.db, &storage.auth_ks, |snap, ks| {
+            Ok(snap.get(ks, key)?.map(|value| value.as_ref().to_vec()))
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn new_onboarding_seed_stays_out_of_storage() {
+        let storage = temp_storage();
+        let _pending_seed = load_or_generate_pending_identity_seed(&storage).unwrap();
+
+        assert!(auth_value(&storage, b"identity:raw_entropy").is_none());
+        assert!(auth_value(&storage, b"auth:default:wrapped_identity_seed_v2").is_none());
+    }
+
+    #[test]
+    fn dropping_pending_seed_before_finalize_leaves_no_identity_copy() {
+        let storage = temp_storage();
+        {
+            let _pending_seed = load_or_generate_pending_identity_seed(&storage).unwrap();
+        }
+
+        assert!(auth_value(&storage, b"identity:raw_entropy").is_none());
+        assert!(auth_value(&storage, b"tpm:binding").is_none());
+        assert!(auth_value(&storage, b"device:binding").is_none());
+        assert!(auth_value(&storage, b"auth:default:wrapped_identity_seed_v2").is_none());
+    }
+
+    #[test]
+    fn legacy_raw_seed_is_rejected_without_recovery_or_migration() {
+        let storage = temp_storage();
+        let legacy_seed = [0x6au8; 32];
+        AppStorage::ks_write(&storage.db, &storage.auth_ks, |tx, ks| {
+            tx.insert(ks, b"identity:raw_entropy", legacy_seed);
+            Ok(())
+        })
+        .unwrap();
+
+        let error = load_or_generate_pending_identity_seed(&storage).unwrap_err();
+        assert!(error.contains("unsupported legacy identity material"));
+        assert_eq!(
+            auth_value(&storage, b"identity:raw_entropy"),
+            Some(legacy_seed.to_vec())
+        );
     }
 }

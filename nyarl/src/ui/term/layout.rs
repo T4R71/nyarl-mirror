@@ -25,7 +25,7 @@ pub fn render_ui(f: &mut Frame, app: &mut App, tui: &mut TuiState) {
     }
     if tui.login.show_login {
         if app.auth.pin_locked_permanent {
-            login::render_recovery(f, area, app, tui);
+            login::render_permanent_lock(f, area, app);
         } else {
             login::render_login(f, area, app, tui);
         }
@@ -54,7 +54,10 @@ pub fn render_ui(f: &mut Frame, app: &mut App, tui: &mut TuiState) {
     let dash_area = *main_layout.get(1).expect("layout has 2 rows");
 
     // 导航面板
-    let nav_focused = matches!(tui.focused_panel, crate::ui::term::state::PanelFocus::Toolbar);
+    let nav_focused = matches!(
+        tui.focused_panel,
+        crate::ui::term::state::PanelFocus::Toolbar
+    );
     chat::render_toolbar(f, nav_area, app, tui, nav_focused);
 
     // 右侧面板
@@ -117,7 +120,12 @@ pub fn render_ui(f: &mut Frame, app: &mut App, tui: &mut TuiState) {
 
     // 存储面板矩形
     tui.panel_toolbar_rect = (nav_area.x, nav_area.y, nav_area.width, nav_area.height);
-    tui.panel_rooms_rect = (rooms_area.x, rooms_area.y, rooms_area.width, rooms_area.height);
+    tui.panel_rooms_rect = (
+        rooms_area.x,
+        rooms_area.y,
+        rooms_area.width,
+        rooms_area.height,
+    );
     tui.panel_messages_rect = (0, 0, 0, 0);
     tui.panel_input_rect = (0, 0, 0, 0);
 

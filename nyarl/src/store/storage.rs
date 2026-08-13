@@ -4,7 +4,6 @@ use fjall::{
     Snapshot,
 };
 use std::path::Path;
-use zeroize::Zeroizing;
 
 #[derive(Clone)]
 pub struct AppStorage {
@@ -94,55 +93,8 @@ impl AppStorage {
         Ok(())
     }
 
-    /// # Errors
-    ///
-    /// 存储操作失败时返回 `PqcError`。
-    pub fn save_identity_seed(&self, seed: &[u8; 32]) -> Result<(), PqcError> {
-        // 优先 TPM 密封
-        if let Ok(sealed) = crate::auth::tpm::tpm_seal(seed) {
-            self.save_tpm_binding(&sealed)?;
-            Ok(())
-        } else {
-            // TPM 不可用或失败，回退设备密钥密封
-            let sealed = crate::auth::passphrase::seal_with_device_key(seed)?;
-            self.save_device_binding(&sealed)?;
-            Ok(())
-        }
-    }
-
-    /// # Errors
-    ///
-    /// 存储操作失败时返回 `PqcError`。
-    pub fn load_identity_seed(&self) -> Result<Option<[u8; 32]>, PqcError> {
-        // 优先 TPM 解封
-        if let Some(sealed) = self.load_tpm_binding()? {
-            match crate::auth::tpm::tpm_unseal(&sealed) {
-                Ok(seed) => return Ok(Some(seed)),
-                Err(_) => { /* TPM 失败，继续尝试设备密钥 */ }
-            }
-        }
-
-        // 回退设备密钥解封
-        if let Some(sealed) = self.load_device_binding()? {
-            match crate::auth::passphrase::unseal_with_device_key(&sealed) {
-                Ok(plain) => {
-                    let plain = Zeroizing::new(plain);
-                    if plain.len() != 32 {
-                        return Err(PqcError::Storage("设备密钥解封结果长度异常".into()));
-                    }
-                    let mut seed = [0u8; 32];
-                    seed.copy_from_slice(plain.as_slice());
-                    return Ok(Some(seed));
-                }
-                Err(_) => { /* 设备密钥也失败 */ }
-            }
-        }
-
-        Ok(None)
-    }
-
     /// 通用写入事务
-    fn write_tx<F, T>(&self, f: F) -> Result<T, PqcError>
+    pub(crate) fn write_tx<F, T>(&self, f: F) -> Result<T, PqcError>
     where
         F: FnOnce(&mut OptimisticWriteTx) -> Result<T, PqcError>,
     {
@@ -155,77 +107,6 @@ impl AppStorage {
             .map_err(|e| PqcError::Storage(format!("commit: {e}")))?
             .map_err(|e| PqcError::Storage(format!("commit conflict: {e}")))?;
         Ok(result)
-    }
-
-    /// 通用只读事务
-    fn read_tx<F, T>(&self, f: F) -> Result<T, PqcError>
-    where
-        F: FnOnce(&Snapshot) -> Result<T, PqcError>,
-    {
-        let tx = self.db.read_tx();
-        f(&tx)
-    }
-
-    /// 保存设备绑定密封数据
-    ///
-    /// # Errors
-    ///
-    /// 存储操作失败时返回 `PqcError`。
-    pub fn save_device_binding(&self, sealed: &[u8]) -> Result<(), PqcError> {
-        self.write_tx(|tx| {
-            tx.insert(&self.auth_ks, b"device:binding", sealed);
-            Ok(())
-        })
-    }
-
-    /// 加载设备绑定密封数据
-    ///
-    /// # Errors
-    ///
-    /// 存储操作失败时返回 `PqcError`。
-    pub fn load_device_binding(&self) -> Result<Option<Vec<u8>>, PqcError> {
-        self.read_tx(|tx| {
-            Ok(tx
-                .get(&self.auth_ks, b"device:binding")
-                .map_err(|e| PqcError::Storage(format!("get: {e}")))?
-                .map(|slice| slice.as_ref().to_vec()))
-        })
-    }
-
-    /// 检查是否启用了设备绑定
-    pub fn has_device_binding(&self) -> bool {
-        self.load_device_binding().ok().flatten().is_some()
-    }
-
-    /// 保存 TPM 密封数据
-    ///
-    /// # Errors
-    ///
-    /// 存储操作失败时返回 `PqcError`。
-    pub fn save_tpm_binding(&self, sealed: &[u8]) -> Result<(), PqcError> {
-        self.write_tx(|tx| {
-            tx.insert(&self.auth_ks, b"tpm:binding", sealed);
-            Ok(())
-        })
-    }
-
-    /// 加载 TPM 密封数据
-    ///
-    /// # Errors
-    ///
-    /// 存储操作失败时返回 `PqcError`。
-    pub fn load_tpm_binding(&self) -> Result<Option<Vec<u8>>, PqcError> {
-        self.read_tx(|tx| {
-            Ok(tx
-                .get(&self.auth_ks, b"tpm:binding")
-                .map_err(|e| PqcError::Storage(format!("get: {e}")))?
-                .map(|slice| slice.as_ref().to_vec()))
-        })
-    }
-
-    /// 检查是否启用了 TPM 绑定
-    pub fn has_tpm_binding(&self) -> bool {
-        self.load_tpm_binding().ok().flatten().is_some()
     }
 
     /// 焚毁所有数据：清空所有 keyspace + 删除数据目录
@@ -262,34 +143,5 @@ impl AppStorage {
             std::fs::remove_dir_all(path).map_err(PqcError::Io)?;
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn temp_storage() -> AppStorage {
-        let dir = std::env::temp_dir().join(format!("nyarl_store_test_{}", rand::random::<u64>()));
-        let path = dir.to_string_lossy().to_string();
-        AppStorage::open(&path).unwrap()
-    }
-
-    #[test]
-    fn test_seed_save_load_device_lock() {
-        let storage = temp_storage();
-        let seed = [0xABu8; 32];
-        storage.save_identity_seed(&seed).unwrap();
-        let loaded = storage.load_identity_seed().unwrap();
-        assert_eq!(loaded, Some(seed));
-    }
-
-    #[test]
-    fn test_no_binding_returns_none() {
-        let storage = temp_storage();
-        assert!(!storage.has_tpm_binding());
-        assert!(!storage.has_device_binding());
-        let result = storage.load_identity_seed().unwrap();
-        assert_eq!(result, None);
     }
 }

@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "status": "passed",
+  "releaseVersion": "3.0.0",
+  "releaseSequence": 3000000,
+  "minimumAcceptedReleaseSequence": 3000000,
+  "manifestPayloadSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "platform": "windows-11-x64-physical-tpm2",
+  "physicalTpm2": true,
+  "nvExtendCandidateSpecific": true,
+  "policyNvVerified": true,
+  "secureBootVerified": true,
+  "bitLockerGateVerified": true,
+  "oldSnapshotRejected": true,
+  "sameGenerationAlternateCandidateRejected": true,
+  "powerLossMatrixPassed": true,
+  "versionFloorBefore": 0,
+  "versionFloorAfter": 3000000,
+  "tpmNvName": "000b0000000000000000000000000000000000000000000000000000000000000000",
+  "policyNvDigest": "0000000000000000000000000000000000000000000000000000000000000000",
+  "anchorBefore": "0000000000000000000000000000000000000000000000000000000000000000",
+  "candidateDigest": "0000000000000000000000000000000000000000000000000000000000000000",
+  "anchorAfter": "0000000000000000000000000000000000000000000000000000000000000000",
+  "reports": [
+    {
+      "path": "tpm/physical-tpm-release-floor-report.json",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 1
+    },
+    {
+      "path": "platform/windows-11-security-gate-report.json",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "size": 1
+    }
+  ]
+}

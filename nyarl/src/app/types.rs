@@ -1,21 +1,36 @@
-use crate::store::storage::AppStorage;
 use crate::crypto::mls_group::MlsGroupState;
-use crate::network::node::{NetCmd, NetEvent};
-use tokio::sync::mpsc;
-use std::collections::HashMap;
-use std::sync::Arc;
+use crate::network::node::{NetCmd, NetEvent, UserMsg};
+use crate::store::storage::AppStorage;
 use parking_lot::Mutex as ParkingMutex;
-use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use zeroize::Zeroizing;
 
 /// 文件进度类型
 pub type FileProgress = Arc<ParkingMutex<Option<(String, u64, u64, bool)>>>;
 
 /// 应用初始化结果类型
-pub type AppInitResult = (AppStorage, Option<tokio::runtime::Handle>, mpsc::UnboundedSender<NetCmd>, mpsc::UnboundedReceiver<NetEvent>, String, String, String, [u8; 32], Vec<Message>);
+pub type AppInitResult = (
+    AppStorage,
+    Option<tokio::runtime::Handle>,
+    mpsc::UnboundedSender<NetCmd>,
+    mpsc::UnboundedReceiver<NetEvent>,
+    String,
+    String,
+    String,
+    [u8; 32],
+    Vec<Message>,
+);
 
 #[derive(Clone)]
-pub enum MsgDir { Sent, Received, System }
+pub enum MsgDir {
+    Sent,
+    Received,
+    System,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
@@ -29,8 +44,18 @@ pub struct Message {
 
 impl Message {
     pub fn from_parts(dir: MsgDir, sender: &str, text: &str, time: String) -> Self {
-        let dir_str = match dir { MsgDir::Sent => "Sent", MsgDir::Received => "Received", MsgDir::System => "System" };
-        Self { dir: dir_str.to_owned(), sender: sender.to_owned(), text: text.to_owned(), time, room_id: None }
+        let dir_str = match dir {
+            MsgDir::Sent => "Sent",
+            MsgDir::Received => "Received",
+            MsgDir::System => "System",
+        };
+        Self {
+            dir: dir_str.to_owned(),
+            sender: sender.to_owned(),
+            text: text.to_owned(),
+            time,
+            room_id: None,
+        }
     }
 }
 
@@ -42,6 +67,12 @@ pub struct FileReceive {
     pub part_path: std::path::PathBuf,
     pub file: Option<std::fs::File>,
     pub received_count: u32,
+    pub received_chunks: HashSet<u32>,
+    pub room_id: Option<[u8; 32]>,
+    pub file_id: Option<[u8; 16]>,
+    pub decrypt_key: Option<[u8; 32]>,
+    pub expected_size: Option<u64>,
+    pub expected_root: Option<[u8; 32]>,
 }
 
 /// 网络相关字段
@@ -54,7 +85,7 @@ pub struct AppNet {
     pub port: u16,
     pub cmd_tx: Option<mpsc::UnboundedSender<NetCmd>>,
     pub event_rx: Option<mpsc::UnboundedReceiver<NetEvent>>,
-    pub user_tx: Option<mpsc::UnboundedSender<crate::network::node::UserMsg>>,
+    pub user_tx: Option<crate::network::node::SessionRouter>,
     pub status_text: String,
     pub has_1v1: bool,
 }
@@ -83,8 +114,6 @@ pub struct AppAuth {
     pub ob_compression_level: String,
     pub ob_self_destruct: bool,
     pub ob_auth_error: String,
-    pub mnemonic_saved: bool,
-    pub recovery_passphrase_set: bool,
     pub pin_enabled: bool,
     pub pin_hash: [u8; 32],
     pub pin_locked_permanent: bool,
@@ -97,7 +126,12 @@ pub struct AppRoom {
     pub selected_room: Option<usize>,
     pub peer_key_packages: HashMap<String, Vec<u8>>,
     pub message_cache: HashMap<[u8; 32], Vec<Message>>,
-    pub room_relays: HashMap<[u8; 32], String>,  // room_id → relay_addr
+    pub room_relays: HashMap<[u8; 32], String>, // room_id → relay_addr
+    pub room_relay_fingerprints: HashMap<[u8; 32], [u8; 32]>, // room_id → tls fingerprint
+    /// Relay-authenticated identities allowed to complete the room's MLS join flow.
+    pub authorized_mls_peers: HashMap<([u8; 32], String), [u8; 32]>,
+    /// MLS control messages waiting for a matching authenticated 1v1 session.
+    pub pending_peer_messages: Vec<(String, UserMsg)>,
 }
 
 /// 配置相关字段
@@ -122,7 +156,7 @@ pub struct App {
     pub runtime: Option<tokio::runtime::Handle>,
     pub setup_pending: bool,
     pub(crate) setup_shared: Option<Arc<ParkingMutex<Option<SetupPayload>>>>,
-    pub mnemonic_phrase: Option<String>,
+    pub(crate) pending_identity_seed: Option<Zeroizing<[u8; 32]>>,
 
     // 子结构体
     pub net: AppNet,
@@ -144,29 +178,44 @@ pub(crate) struct SetupPayload {
     pub(crate) identity_pk_bytes: [u8; 32],
     pub(crate) messages: Vec<Message>,
     pub(crate) error: Option<String>,
-    pub(crate) mnemonic_phrase: Option<String>,
+    pub(crate) pending_identity_seed: Option<Zeroizing<[u8; 32]>>,
     pub(crate) is_first: bool,
 }
 
 impl SetupPayload {
     pub(crate) fn success(tuple: AppInitResult) -> Self {
         Self {
-            storage: Some(Arc::new(tuple.0)), runtime: tuple.1, cmd_tx: Some(tuple.2), event_rx: Some(tuple.3),
-            peer_id_hex: tuple.4, safety_code: tuple.5, identity_pk_hex: tuple.6,
-            identity_pk_bytes: tuple.7, messages: tuple.8,
+            storage: Some(Arc::new(tuple.0)),
+            runtime: tuple.1,
+            cmd_tx: Some(tuple.2),
+            event_rx: Some(tuple.3),
+            peer_id_hex: tuple.4,
+            safety_code: tuple.5,
+            identity_pk_hex: tuple.6,
+            identity_pk_bytes: tuple.7,
+            messages: tuple.8,
             error: None,
-            mnemonic_phrase: None,
+            pending_identity_seed: None,
             is_first: false,
         }
     }
-    pub(crate) fn error_with(storage: Option<Arc<AppStorage>>, runtime: Option<tokio::runtime::Handle>, e: String) -> Self {
+    pub(crate) fn error_with(
+        storage: Option<Arc<AppStorage>>,
+        runtime: Option<tokio::runtime::Handle>,
+        e: String,
+    ) -> Self {
         Self {
-            storage, runtime, cmd_tx: None, event_rx: None,
-            peer_id_hex: String::new(), safety_code: String::new(),
-            identity_pk_hex: String::new(), identity_pk_bytes: [0u8; 32],
+            storage,
+            runtime,
+            cmd_tx: None,
+            event_rx: None,
+            peer_id_hex: String::new(),
+            safety_code: String::new(),
+            identity_pk_hex: String::new(),
+            identity_pk_bytes: [0u8; 32],
             messages: Vec::new(),
             error: Some(e),
-            mnemonic_phrase: None,
+            pending_identity_seed: None,
             is_first: false,
         }
     }

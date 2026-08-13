@@ -16,11 +16,16 @@
 
 use crate::crypto::sealed_box;
 use crate::error::PqcError;
+use base64::Engine as _;
 use hkdf::Hkdf;
 use sha2::Sha256;
-use base64::Engine as _;
+
+pub use crate::room_protocol::{
+    format_room_create_code, format_room_invite_code, parse_room_invite, ParsedRoomCode,
+};
 
 const INVITE_VERSION: u8 = 1;
+const INVITE_KEY_MASTER: &[u8] = b"nyarl-invite-format-key-v2";
 
 /// 解码后的邀请信息
 pub struct InviteInfo {
@@ -34,11 +39,12 @@ pub struct InviteInfo {
     pub relay: String,
 }
 
-/// 派生邀请码加密密钥（从数据密钥派生，所有客户端一致）
+/// 派生邀请码格式密钥。
+///
+/// 这个密钥只用于防止格式混淆和普通篡改，不承担端到端保密。邀请码必须能被
+/// 还没有本地 `data_key` 的新联系人解码，因此不能依赖当前用户的解锁密钥。
 fn invite_key() -> Result<[u8; 32], PqcError> {
-    let master = crate::auth::passphrase::get_data_key()
-        .unwrap_or_default();
-    let hkdf = Hkdf::<Sha256>::new(None, &master);
+    let hkdf = Hkdf::<Sha256>::new(None, INVITE_KEY_MASTER);
     let mut key = [0u8; 32];
     hkdf.expand(b"invite-key", &mut key)
         .map_err(|e| PqcError::Crypto(format!("invite key derivation failed: {e}")))?;
@@ -65,11 +71,21 @@ pub fn encode_invite(
 
     let is_room = room_id.is_some();
     let mut flags: u8 = 0;
-    if is_room { flags |= 0x01; }
-    if addr_v4.is_some() { flags |= 0x02; }
-    if addr_v6.is_some() { flags |= 0x04; }
+    if is_room {
+        flags |= 0x01;
+    }
+    if addr_v4.is_some() {
+        flags |= 0x02;
+    }
+    if addr_v6.is_some() {
+        flags |= 0x04;
+    }
 
-    let mut payload = Vec::with_capacity(108_usize.checked_add(relay.len()).expect("中继地址长度溢出"));
+    let mut payload = Vec::with_capacity(
+        108_usize
+            .checked_add(relay.len())
+            .expect("中继地址长度溢出"),
+    );
     payload.push(INVITE_VERSION);
     payload.push(flags);
     payload.extend_from_slice(creator_pk);
@@ -79,10 +95,14 @@ pub fn encode_invite(
     payload.extend_from_slice(&port.to_le_bytes());
     payload.extend_from_slice(&room_id.unwrap_or([0u8; 32]));
     let relay_bytes = relay.as_bytes();
-    payload.extend_from_slice(&u16::try_from(relay_bytes.len()).expect("中继地址过长").to_le_bytes());
+    payload.extend_from_slice(
+        &u16::try_from(relay_bytes.len())
+            .expect("中继地址过长")
+            .to_le_bytes(),
+    );
     payload.extend_from_slice(relay_bytes);
 
-    let key = invite_key().unwrap_or_default();
+    let key = invite_key().expect("invite key derivation should not fail");
     let ct = sealed_box::seal(&key, &payload);
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&ct)
 }
@@ -97,16 +117,19 @@ pub fn decode_invite(code: &str) -> Result<InviteInfo, String> {
         .decode(code)
         .map_err(|_e| "邀请码格式无效（非 base64url）".to_owned())?;
 
-    let key = invite_key().unwrap_or_default();
-    let plain = sealed_box::open(&key, &raw)
-        .map_err(|_e| "邀请码解密失败（可能已损坏）".to_owned())?;
+    let key = invite_key().map_err(|e| format!("邀请码密钥派生失败: {e:?}"))?;
+    let plain =
+        sealed_box::open(&key, &raw).map_err(|_e| "邀请码解密失败（可能已损坏）".to_owned())?;
 
     if plain.len() < 108 {
         return Err("邀请码数据不完整".to_owned());
     }
 
     if *plain.first().ok_or("邀请码数据不完整")? != INVITE_VERSION {
-        return Err(format!("不支持的邀请码版本: {}", *plain.first().ok_or("邀请码数据不完整")?));
+        return Err(format!(
+            "不支持的邀请码版本: {}",
+            *plain.first().ok_or("邀请码数据不完整")?
+        ));
     }
 
     let flags = *plain.get(1).ok_or("邀请码数据不完整")?;
@@ -131,21 +154,33 @@ pub fn decode_invite(code: &str) -> Result<InviteInfo, String> {
     }
 
     let port = u16::from_le_bytes(
-        plain.get(74..76).ok_or("邀请码数据不完整")?.try_into().map_err(|_e| "端口解析失败".to_owned())?
+        plain
+            .get(74..76)
+            .ok_or("邀请码数据不完整")?
+            .try_into()
+            .map_err(|_e| "端口解析失败".to_owned())?,
     );
 
     let mut room_id = [0u8; 32];
     room_id.copy_from_slice(plain.get(76..108).ok_or("邀请码数据不完整")?);
 
-    let relay_len_bytes: [u8; 2] = plain.get(108..110)
+    let relay_len_bytes: [u8; 2] = plain
+        .get(108..110)
         .ok_or("邀请码数据不完整")?
         .try_into()
         .map_err(|_e| "中继地址长度解析失败".to_owned())?;
     let relay_len = usize::from(u16::from_le_bytes(relay_len_bytes));
 
-    let relay = if relay_len > 0 && plain.len() >= 110_usize.checked_add(relay_len).ok_or("中继地址长度溢出")? {
-        String::from_utf8(plain.get(110..110_usize.checked_add(relay_len).ok_or("中继地址长度溢出")?).ok_or("中继地址数据不完整")?.to_vec())
-            .map_err(|_e| "中继地址编码无效".to_owned())?
+    let relay = if relay_len > 0
+        && plain.len() >= 110_usize.checked_add(relay_len).ok_or("中继地址长度溢出")?
+    {
+        String::from_utf8(
+            plain
+                .get(110..110_usize.checked_add(relay_len).ok_or("中继地址长度溢出")?)
+                .ok_or("中继地址数据不完整")?
+                .to_vec(),
+        )
+        .map_err(|_e| "中继地址编码无效".to_owned())?
     } else {
         String::new()
     };
@@ -173,65 +208,21 @@ pub fn extract_direct_addr(info: &InviteInfo) -> Option<String> {
     if has_v4 {
         Some(format!(
             "{}.{}.{}.{}:{}",
-            info.addr_v4[0], info.addr_v4[1], info.addr_v4[2], info.addr_v4[3],
-            info.port
+            info.addr_v4[0], info.addr_v4[1], info.addr_v4[2], info.addr_v4[3], info.port
         ))
     } else if has_v6 {
         let v6_hex = hex::encode(info.addr_v6);
         // 分8组，每组4个hex字符
-        let groups: Vec<&str> = (0..8).filter_map(|i: usize| {
-            let start = i.checked_mul(4)?;
-            let end = i.checked_add(1)?.checked_mul(4)?;
-            v6_hex.get(start..end)
-        }).collect();
+        let groups: Vec<&str> = (0..8)
+            .filter_map(|i: usize| {
+                let start = i.checked_mul(4)?;
+                let end = i.checked_add(1)?.checked_mul(4)?;
+                v6_hex.get(start..end)
+            })
+            .collect();
         Some(format!("[{}]:{}", groups.join(":"), info.port))
     } else {
         None
-    }
-}
-
-/// 解析房间邀请码
-/// 格式: `host:port/room_id_hex/invite_token_hex`
-/// 或: `host:port/create_token_hex` (创建码)
-pub struct RoomInvite {
-    pub host: String,
-    pub port: u16,
-    pub room_id: Option<[u8; 32]>,
-    pub token: [u8; 16],
-    pub is_create_token: bool,  // true=创建码, false=邀请码
-}
-
-/// 解析房间邀请码或创建码
-///
-/// # Errors
-///
-/// 当输入格式无效、端口无法解析、`token` 或 `room_id` 长度错误时返回错误。
-pub fn parse_room_invite(input: &str) -> Result<RoomInvite, String> {
-    // 格式: host:port/room_id_hex/token_hex (邀请码)
-    // 或:   host:port/token_hex (创建码)
-
-    let parts: Vec<&str> = input.split('/').collect();
-    if parts.len() == 2 {
-        // host:port/token
-        let (host, port_str) = (*parts.first().ok_or("无效格式")?).rsplit_once(':').ok_or("无效格式")?;
-        let port: u16 = port_str.parse().map_err(|_e| "端口无效".to_owned())?;
-        let token = hex::decode(*parts.get(1).ok_or("无效格式")?).map_err(|_e| "token 无效".to_owned())?;
-        if token.len() != 16 { return Err("token 长度无效".into()); }
-        let mut t = [0u8; 16]; t.copy_from_slice(&token);
-        Ok(RoomInvite { host: host.to_owned(), port, room_id: None, token: t, is_create_token: true })
-    } else if parts.len() == 3 {
-        // host:port/room_id/token
-        let (host, port_str) = (*parts.first().ok_or("无效格式")?).rsplit_once(':').ok_or("无效格式")?;
-        let port: u16 = port_str.parse().map_err(|_e| "端口无效".to_owned())?;
-        let room_id = hex::decode(*parts.get(1).ok_or("无效格式")?).map_err(|_e| "room_id 无效".to_owned())?;
-        if room_id.len() != 32 { return Err("room_id 长度无效".into()); }
-        let mut rid = [0u8; 32]; rid.copy_from_slice(&room_id);
-        let token = hex::decode(*parts.get(2).ok_or("无效格式")?).map_err(|_e| "token 无效".to_owned())?;
-        if token.len() != 16 { return Err("token 长度无效".into()); }
-        let mut t = [0u8; 16]; t.copy_from_slice(&token);
-        Ok(RoomInvite { host: host.to_owned(), port, room_id: Some(rid), token: t, is_create_token: false })
-    } else {
-        Err("无效格式".into())
     }
 }
 
@@ -262,25 +253,6 @@ mod tests {
         assert_eq!(info.room_id, rid);
         assert_eq!(info.relay, "relay.example.com:9000");
     }
-
-    #[test]
-    fn test_parse_room_invite_join() {
-        let result = parse_room_invite("relay.example.com:9000/aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344/deadbeef01020304deadbeef01020304").unwrap();
-        assert_eq!(result.host, "relay.example.com");
-        assert_eq!(result.port, 9000);
-        assert!(result.room_id.is_some());
-        assert!(!result.is_create_token);
-    }
-
-    #[test]
-    fn test_parse_room_invite_create() {
-        let result = parse_room_invite("127.0.0.1:9000/deadbeef01020304deadbeef01020304").unwrap();
-        assert_eq!(result.host, "127.0.0.1");
-        assert_eq!(result.port, 9000);
-        assert!(result.room_id.is_none());
-        assert!(result.is_create_token);
-    }
-
 
     #[test]
     fn test_invalid_base64() {

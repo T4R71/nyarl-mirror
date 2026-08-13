@@ -1,11 +1,11 @@
-pub mod lock;
-pub mod types;
+pub mod commands;
+pub mod events;
 pub mod helpers;
+pub mod lock;
 pub mod runtime;
 pub mod setup;
-pub mod events;
-pub mod commands;
+pub mod types;
 
-pub use types::*;
-pub use types::App;
 pub use events::handle_net_event;
+pub use types::App;
+pub use types::*;

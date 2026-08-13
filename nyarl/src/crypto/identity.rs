@@ -16,7 +16,10 @@ impl Identity {
         let signing_key = SigningKey::from_bytes(&seed);
         let verifying_key = signing_key.verifying_key();
         seed.zeroize();
-        Self { signing_key, verifying_key }
+        Self {
+            signing_key,
+            verifying_key,
+        }
     }
 
     /// 从 32 字节种子恢复身份
@@ -27,7 +30,10 @@ impl Identity {
     pub fn from_seed(seed: &[u8; 32]) -> Result<Self, PqcError> {
         let signing_key = SigningKey::from_bytes(seed);
         let verifying_key = signing_key.verifying_key();
-        Ok(Self { signing_key, verifying_key })
+        Ok(Self {
+            signing_key,
+            verifying_key,
+        })
     }
 
     pub fn to_seed(&self) -> Zeroizing<[u8; 32]> {
@@ -39,9 +45,13 @@ impl Identity {
         crate::crypto::kdf::peer_id_from_pk(self.verifying_key.as_bytes())
     }
 
-    pub fn peer_id_hex(&self) -> String { hex::encode(&self.peer_id()[..16]) }
+    pub fn peer_id_hex(&self) -> String {
+        hex::encode(&self.peer_id()[..16])
+    }
 
-    pub fn sign(&self, message: &[u8]) -> Signature { self.signing_key.sign(message) }
+    pub fn sign(&self, message: &[u8]) -> Signature {
+        self.signing_key.sign(message)
+    }
 
     /// 计算安全码: `BLAKE2b512(pk)[..16]` hex
     ///

@@ -25,7 +25,6 @@ pub fn is_tpm_available() -> bool {
     }
 }
 
-
 /// 用 TPM 密封 32 字节敏感数据（如身份种子）
 ///
 /// 返回不透明的密封 blob，只能在本机 TPM 上用 unseal 解开
@@ -87,11 +86,9 @@ mod inner {
         Ok(true)
     }
 
-    /// 打开或创建持久化的 TPM RSA 密钥
-    fn open_or_create_key(provider: usize) -> Result<usize, PqcError> {
+    /// Open the existing persistent TPM RSA key without creating a replacement.
+    fn open_existing_key(provider: usize) -> Result<usize, PqcError> {
         let mut key_handle: usize = 0;
-
-        // 先尝试打开已有密钥
         let status = unsafe {
             NCryptOpenKey(
                 provider,
@@ -105,8 +102,19 @@ mod inner {
         if status == 0 {
             return Ok(key_handle);
         }
+        Err(PqcError::Crypto(format!(
+            "TPM: existing sealing key is unavailable: 0x{status:X}"
+        )))
+    }
+
+    /// 打开或创建持久化的 TPM RSA 密钥
+    fn open_or_create_key(provider: usize) -> Result<usize, PqcError> {
+        if let Ok(key_handle) = open_existing_key(provider) {
+            return Ok(key_handle);
+        }
 
         // 密钥不存在，创建一个 RSA-2048 存储密钥
+        let mut key_handle: usize = 0;
         let status = unsafe {
             NCryptCreatePersistedKey(
                 provider,
@@ -175,7 +183,13 @@ mod inner {
     /// TPM seal: 用 RSA-2048 OAEP 加密 32 字节
     pub fn tpm_seal_impl(plaintext: &[u8; 32]) -> Result<Vec<u8>, PqcError> {
         let provider = open_provider()?;
-        let key = open_or_create_key(provider)?;
+        let key = match open_or_create_key(provider) {
+            Ok(key) => key,
+            Err(error) => {
+                unsafe { NCryptFreeObject(provider) };
+                return Err(error);
+            }
+        };
 
         let plain_len = u32::try_from(plaintext.len()).unwrap_or(u32::MAX);
 
@@ -208,7 +222,7 @@ mod inner {
                 plaintext.as_ptr(),
                 plain_len,
                 std::ptr::null_mut(),
-            output.as_mut_ptr(),
+                output.as_mut_ptr(),
                 output_size,
                 &mut output_size,
                 NCRYPT_SILENT_FLAG | NCRYPT_PAD_OAEP_FLAG,
@@ -231,7 +245,13 @@ mod inner {
     /// TPM unseal: 用 RSA-2048 OAEP 解密
     pub fn tpm_unseal_impl(sealed: &[u8]) -> Result<[u8; 32], PqcError> {
         let provider = open_provider()?;
-        let key = open_or_create_key(provider)?;
+        let key = match open_existing_key(provider) {
+            Ok(key) => key,
+            Err(error) => {
+                unsafe { NCryptFreeObject(provider) };
+                return Err(error);
+            }
+        };
 
         let sealed_len = u32::try_from(sealed.len()).unwrap_or(u32::MAX);
 
@@ -263,7 +283,7 @@ mod inner {
                 sealed.as_ptr(),
                 sealed_len,
                 std::ptr::null_mut(),
-            output.as_mut_ptr(),
+                output.as_mut_ptr(),
                 output_size,
                 &mut output_size,
                 NCRYPT_SILENT_FLAG | NCRYPT_PAD_OAEP_FLAG,

@@ -4,28 +4,31 @@
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
-use ratatui::{
-    Terminal,
-    backend::CrosstermBackend,
-    layout::{Constraint, Direction, Layout},
-    style::{Modifier, Style},
-    text::{Line, Span},
-    widgets::{Block, Borders, Paragraph, Wrap},
-    Frame,
-};
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use crossterm::event::{EnableMouseCapture, DisableMouseCapture};
+use ratatui::{
+    backend::CrosstermBackend,
+    layout::{Constraint, Direction, Layout},
+    style::{Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Paragraph, Wrap},
+    Frame, Terminal,
+};
 
 use crate::ui::theme;
 
 // ── 后台事件 ──
 
 enum IpcEvent {
-    Message { sender: String, text: String, time: String },
+    Message {
+        sender: String,
+        text: String,
+        time: String,
+    },
     System(String),
     Title(String),
     Shutdown,
@@ -33,8 +36,15 @@ enum IpcEvent {
 
 fn now_time() -> String {
     let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-    format!("{:02}:{:02}:{:02}", (secs / 3600) % 24, (secs / 60) % 60, secs % 60)
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    format!(
+        "{:02}:{:02}:{:02}",
+        (secs / 3600) % 24,
+        (secs / 60) % 60,
+        secs % 60
+    )
 }
 
 /// 工具栏选中索引
@@ -43,18 +53,32 @@ struct ToolbarState {
 }
 
 impl ToolbarState {
-    fn new() -> Self { Self { selected: 0 } }
-    fn count(&self, is_room: bool) -> usize {
-        if is_room { 6 } else { 4 }
+    fn new() -> Self {
+        Self { selected: 0 }
     }
-    fn left(&mut self) { self.selected = self.selected.saturating_sub(1); }
+    fn count(&self, is_room: bool) -> usize {
+        if is_room {
+            6
+        } else {
+            4
+        }
+    }
+    fn left(&mut self) {
+        self.selected = self.selected.saturating_sub(1);
+    }
     fn right(&mut self, is_room: bool) {
         let max = self.count(is_room).saturating_sub(1);
-        if self.selected < max { self.selected = self.selected.saturating_add(1); }
+        if self.selected < max {
+            self.selected = self.selected.saturating_add(1);
+        }
     }
 }
 
-pub fn run_chat_window(ipc_port: u16, auth_token: &str, target: &str) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run_chat_window(
+    ipc_port: u16,
+    auth_token: &str,
+    target: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     let is_room = target.len() == 64;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -68,7 +92,9 @@ pub fn run_chat_window(ipc_port: u16, auth_token: &str, target: &str) -> Result<
             .await
             .map_err(|e| format!("IPC connect: {e}"))?;
 
-        // 2. 认证
+        // 2. 声明 target 后使用该 target 的一次性 token 认证
+        let hello = serde_json::json!({"type": "hello", "target": target});
+        crate::ipc::write_frame(&mut stream, &serde_json::to_vec(&hello).unwrap()).await?;
         crate::ipc::write_frame(&mut stream, auth_token.as_bytes()).await?;
         let ack_data = crate::ipc::read_frame(&mut stream).await?;
         let ack: serde_json::Value = serde_json::from_slice(&ack_data)?;
@@ -76,11 +102,7 @@ pub fn run_chat_window(ipc_port: u16, auth_token: &str, target: &str) -> Result<
             return Err("Auth failed".to_owned().into());
         }
 
-        // 3. 发送 hello
-        let hello = serde_json::json!({"type": "hello", "target": target});
-        crate::ipc::write_frame(&mut stream, &serde_json::to_vec(&hello).unwrap()).await?;
-
-        // 4. 读取初始 title + history（共 2 帧）
+        // 3. 读取初始 title + history（共 2 帧）
         let mut messages: Vec<crate::app::Message> = Vec::new();
         let mut window_title = String::new();
         let mut got_title = false;
@@ -338,9 +360,9 @@ fn render_chat_window(f: &mut Frame, ctx: &ChatWindowCtx<'_>) {
     let main_layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),    // 工具栏
-            Constraint::Min(1),       // 消息
-            Constraint::Length(3),    // 输入
+            Constraint::Length(1), // 工具栏
+            Constraint::Min(1),    // 消息
+            Constraint::Length(3), // 输入
         ])
         .split(area);
 
@@ -353,10 +375,14 @@ fn render_chat_window(f: &mut Frame, ctx: &ChatWindowCtx<'_>) {
     let mut spans: Vec<Span> = Vec::new();
     let sep = Span::styled(" │ ", Style::default().fg(theme::BORDER_SUBTLE));
     for (i, label) in button_keys.iter().enumerate() {
-        if i > 0 { spans.push(sep.clone()); }
+        if i > 0 {
+            spans.push(sep.clone());
+        }
         let style = if !ctx.input_focused {
             if i == ctx.toolbar.selected {
-                Style::default().fg(theme::ACCENT_GLOW).add_modifier(Modifier::REVERSED)
+                Style::default()
+                    .fg(theme::ACCENT_GLOW)
+                    .add_modifier(Modifier::REVERSED)
             } else {
                 Style::default().fg(theme::TEXT_SECONDARY)
             }
@@ -372,7 +398,11 @@ fn render_chat_window(f: &mut Frame, ctx: &ChatWindowCtx<'_>) {
     );
 
     // ── 消息列表 ──
-    let title_text = if ctx.title.is_empty() { " 聊天 ".to_owned() } else { format!(" {} ", ctx.title) };
+    let title_text = if ctx.title.is_empty() {
+        " 聊天 ".to_owned()
+    } else {
+        format!(" {} ", ctx.title)
+    };
     let msg_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme::ACCENT_GLOW))
@@ -385,40 +415,73 @@ fn render_chat_window(f: &mut Frame, ctx: &ChatWindowCtx<'_>) {
             "System" => {
                 lines.push(Line::from(Span::styled(
                     format!("══ {} ══", msg.text),
-                    Style::default().fg(theme::MSG_SYSTEM).add_modifier(Modifier::ITALIC),
+                    Style::default()
+                        .fg(theme::MSG_SYSTEM)
+                        .add_modifier(Modifier::ITALIC),
                 )));
             }
             _ => {
                 let is_me = msg.dir == "Sent";
-                let sender_color = if is_me { theme::ACCENT_GLOW } else { theme::TEXT_PRIMARY };
+                let sender_color = if is_me {
+                    theme::ACCENT_GLOW
+                } else {
+                    theme::TEXT_PRIMARY
+                };
                 let prefix = if is_me { "我" } else { &msg.sender };
                 lines.push(Line::from(vec![
-                    Span::styled(format!("[{}] ", msg.time), Style::default().fg(theme::TEXT_MUTED)),
-                    Span::styled(format!("{prefix} "), Style::default().fg(sender_color).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        format!("[{}] ", msg.time),
+                        Style::default().fg(theme::TEXT_MUTED),
+                    ),
+                    Span::styled(
+                        format!("{prefix} "),
+                        Style::default()
+                            .fg(sender_color)
+                            .add_modifier(Modifier::BOLD),
+                    ),
                     Span::styled(&msg.text, Style::default().fg(theme::TEXT_PRIMARY)),
                 ]));
             }
         }
     }
     if lines.is_empty() {
-        lines.push(Line::from(Span::styled("暂无消息", Style::default().fg(theme::TEXT_MUTED))));
+        lines.push(Line::from(Span::styled(
+            "暂无消息",
+            Style::default().fg(theme::TEXT_MUTED),
+        )));
     }
     let visible_lines = usize::from(inner.height).saturating_sub(1);
     let max_scroll = lines.len().saturating_sub(visible_lines);
     let scroll = ctx.scroll_offset.min(max_scroll);
     f.render_widget(
-        Paragraph::new(lines).block(msg_block).scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0)).wrap(Wrap { trim: false }),
+        Paragraph::new(lines)
+            .block(msg_block)
+            .scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0))
+            .wrap(Wrap { trim: false }),
         *main_layout.get(1).expect("layout has 3 rows"),
     );
 
     // ── 输入栏 ──
-    let border_color = if ctx.input_focused { theme::ACCENT_GLOW } else { theme::BORDER_SUBTLE };
+    let border_color = if ctx.input_focused {
+        theme::ACCENT_GLOW
+    } else {
+        theme::BORDER_SUBTLE
+    };
     let input_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border_color))
-        .title(format!(" {} ", if ctx.input_focused { "输入 (Tab切换工具栏)" } else { "输入" }));
+        .title(format!(
+            " {} ",
+            if ctx.input_focused {
+                "输入 (Tab切换工具栏)"
+            } else {
+                "输入"
+            }
+        ));
     f.render_widget(
-        Paragraph::new(ctx.input_text.to_owned()).block(input_block).style(Style::default().fg(theme::TEXT_PRIMARY)),
+        Paragraph::new(ctx.input_text.to_owned())
+            .block(input_block)
+            .style(Style::default().fg(theme::TEXT_PRIMARY)),
         *main_layout.get(2).expect("layout has 3 rows"),
     );
 }

@@ -3,6 +3,7 @@
 !/.github/
 !/.vscode/
 !/README.md
+!/run_tests.ps1
 !/nyarl/
 
 # nyarl-test 全是构建产物，不放行

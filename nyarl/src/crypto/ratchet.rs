@@ -1,11 +1,11 @@
-use crate::error::PqcError;
-use crate::crypto::sealed_box;
 use crate::crypto::kdf;
-use zeroize::Zeroizing;
+use crate::crypto::sealed_box;
+use crate::error::PqcError;
 use dryoc::dryocsecretbox::Nonce;
+use zeroize::Zeroizing;
 
+use std::collections::{HashSet, VecDeque};
 use zeroize::Zeroize as _;
-use std::collections::{VecDeque, HashSet};
 
 /// PQ 棘轮间隔（每 N 条消息做一次 ML-KEM 封装）
 /// 较大值降低 CPU 开销，较小值获得更强后量子前向安全
@@ -27,6 +27,13 @@ const MAX_SEEN_IDS: usize = 1000;
 /// 每次重放保护清理时的裁剪数量（保留最近 500 个）
 const TRIM_SEEN_IDS: usize = 500;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RatchetRole {
+    Initiator,
+    Responder,
+}
+
+#[derive(Clone)]
 pub struct RatchetState {
     pub root_key: Zeroizing<[u8; 32]>,
     pub chain_key_send: Zeroizing<[u8; 32]>,
@@ -60,6 +67,8 @@ pub struct RatchetOutput {
 }
 
 impl RatchetState {
+    /// Compatibility constructor for callers that only create a one-sided state.
+    /// Production handshakes must use `new_with_role` so TX/RX chains are paired.
     pub fn new(
         root_key: Zeroizing<[u8; 32]>,
         chain_key: Zeroizing<[u8; 32]>,
@@ -67,21 +76,57 @@ impl RatchetState {
         our_dh_pk: [u8; 32],
         peer_dh_pk: [u8; 32],
     ) -> Result<Self, PqcError> {
-        // FIX P0-5: 从同一个 chain_key 派生出两个方向独立的链密钥
-        // 防止双方首条响应消息使用相同 msg_key + nonce 导致 AEAD nonce 复用
-        let mut chain_key_send = Zeroizing::new([0u8; 32]);
-        kdf::hkdf_expand_into(&*chain_key, b"nyarl-chain-send-v3", &mut *chain_key_send)?;
-        let mut chain_key_recv = Zeroizing::new([0u8; 32]);
-        kdf::hkdf_expand_into(&*chain_key, b"nyarl-chain-recv-v3", &mut *chain_key_recv)?;
+        Self::new_with_role(
+            root_key,
+            chain_key,
+            our_dh_sk,
+            our_dh_pk,
+            peer_dh_pk,
+            RatchetRole::Initiator,
+        )
+    }
+
+    pub fn new_with_role(
+        root_key: Zeroizing<[u8; 32]>,
+        chain_key: Zeroizing<[u8; 32]>,
+        our_dh_sk: Zeroizing<[u8; 32]>,
+        our_dh_pk: [u8; 32],
+        peer_dh_pk: [u8; 32],
+        role: RatchetRole,
+    ) -> Result<Self, PqcError> {
+        let mut initiator_to_responder = Zeroizing::new([0u8; 32]);
+        kdf::hkdf_expand_into(
+            &*chain_key,
+            b"nyarl-chain-initiator-to-responder-v3",
+            &mut *initiator_to_responder,
+        )?;
+        let mut responder_to_initiator = Zeroizing::new([0u8; 32]);
+        kdf::hkdf_expand_into(
+            &*chain_key,
+            b"nyarl-chain-responder-to-initiator-v3",
+            &mut *responder_to_initiator,
+        )?;
+        let (chain_key_send, chain_key_recv) = match role {
+            RatchetRole::Initiator => (initiator_to_responder, responder_to_initiator),
+            RatchetRole::Responder => (responder_to_initiator, initiator_to_responder),
+        };
         let peer_dh_known = peer_dh_pk.iter().any(|&b| b != 0);
         Ok(Self {
-            root_key, chain_key_send, chain_key_recv,
-            dh_sk: our_dh_sk, dh_pk: our_dh_pk, peer_dh_pk,
+            root_key,
+            chain_key_send,
+            chain_key_recv,
+            dh_sk: our_dh_sk,
+            dh_pk: our_dh_pk,
+            peer_dh_pk,
             peer_dh_known,
-            send_counter: 0, recv_counter: 0, prev_send_counter: 0,
+            send_counter: 0,
+            recv_counter: 0,
+            prev_send_counter: 0,
             pq_ss: Zeroizing::new([0u8; 32]),
             pq_dk_seed: Zeroizing::new([0u8; 64]),
-            peer_pq_pk: Vec::new(), pq_send_counter: 0, pq_recv_counter: 0,
+            peer_pq_pk: Vec::new(),
+            pq_send_counter: 0,
+            pq_recv_counter: 0,
             // P2-2: 重放保护 —— send_msg_id 从随机值开始，防重放攻击者预判
             send_msg_id: rand::random::<u64>(),
             seen_msg_ids: VecDeque::with_capacity(MAX_SEEN_IDS),
@@ -90,10 +135,35 @@ impl RatchetState {
         })
     }
 
+    /// Install the per-session ML-KEM material authenticated by the handshake.
+    pub fn initialize_pq(
+        &mut self,
+        our_dk_seed: &[u8],
+        peer_public_key: &[u8],
+    ) -> Result<(), PqcError> {
+        if our_dk_seed.len() != self.pq_dk_seed.len() {
+            return Err(PqcError::Crypto(
+                "invalid ML-KEM decapsulation seed length".into(),
+            ));
+        }
+        if peer_public_key.is_empty() {
+            return Err(PqcError::Crypto("empty peer ML-KEM public key".into()));
+        }
+        self.pq_dk_seed.copy_from_slice(our_dk_seed);
+        self.peer_pq_pk = peer_public_key.to_vec();
+        Ok(())
+    }
+
+    pub fn is_pq_initialized(&self) -> bool {
+        self.pq_dk_seed.iter().any(|&byte| byte != 0) && !self.peer_pq_pk.is_empty()
+    }
+
     /// 记录已接收的消息 ID，查重 + 滑动窗口
     fn record_seen(&mut self, id: u64) -> Result<(), PqcError> {
         if !self.seen_set.insert(id) {
-            return Err(PqcError::Crypto("replay attack: message ID already seen".into()));
+            return Err(PqcError::Crypto(
+                "replay attack: message ID already seen".into(),
+            ));
         }
         self.seen_msg_ids.push_back(id);
         if self.seen_msg_ids.len() > MAX_SEEN_IDS {
@@ -113,7 +183,8 @@ impl RatchetState {
         // P2-2: 在 plaintext 头部嵌入 8 字节 message_id（小端序）
         let id = self.send_msg_id;
         self.send_msg_id = self.send_msg_id.wrapping_add(1);
-        let cap = 8_usize.checked_add(plaintext.len())
+        let cap = 8_usize
+            .checked_add(plaintext.len())
             .ok_or_else(|| PqcError::Crypto("plaintext too large".into()))?;
         let mut msg_plain = Vec::with_capacity(cap);
         msg_plain.extend_from_slice(&id.to_le_bytes());
@@ -128,76 +199,140 @@ impl RatchetState {
         // 随机重验证：达到阈值时强制触发 PQ 棘轮，刷新 root_key
         if self.send_counter >= self.rehandshake_at && !self.peer_pq_pk.is_empty() {
             self.pq_send_counter = PQ_INTERVAL; // 强制触发下方 pq_ct 生成
-            self.rehandshake_at = self.send_counter.saturating_add(
-                rand::random_range(REHANDSHAKE_MIN..REHANDSHAKE_MAX)
-            );
+            self.rehandshake_at = self
+                .send_counter
+                .saturating_add(rand::random_range(REHANDSHAKE_MIN..REHANDSHAKE_MAX));
         }
 
         let new_dh_pk = if self.peer_dh_known {
             let (new_sk, new_pk) = crate::crypto::random_x25519_keypair();
             self.dh_ratchet(*new_sk, new_pk)?;
             Some(new_pk)
-        } else { None };
+        } else {
+            None
+        };
 
         let pq_ct = if self.pq_send_counter >= PQ_INTERVAL && !self.peer_pq_pk.is_empty() {
             let (ct, ss) = crate::crypto::pq_kem::pq_encapsulate(&self.peer_pq_pk)?;
             self.pq_ratchet(ss.as_slice())?;
             self.pq_send_counter = 0;
             Some(ct)
-        } else { None };
+        } else {
+            None
+        };
 
         // FIX P0-6: new_dh_pk 为 None 时不发送 DH pk（由 flag 位 0x02 标记）
         // 旧代码用 [0u8; 32] 作为哨兵，接收方会将全零 pk 解释为新 DH 公钥，
         // 触发 X25519(0, pk) 的零输出 DH 计算，导致密钥状态被污染
-        Ok(RatchetOutput { ciphertext, new_dh_pk, pq_ct })
+        Ok(RatchetOutput {
+            ciphertext,
+            new_dh_pk,
+            pq_ct,
+        })
     }
 
     /// # Errors
     /// 解密或密钥派生失败时返回 `PqcError`
     pub fn decrypt(&mut self, data: &[u8]) -> Result<Vec<u8>, PqcError> {
-        if data.is_empty() { return Err(PqcError::Crypto("too short".into())); }
+        // Run every receive-side mutation on a candidate state. An invalid AEAD,
+        // replay, malformed PQ payload, or failed DH/PQ update must not consume a
+        // receive-chain key and desynchronize the next valid message.
+        let mut candidate = self.clone();
+        let plaintext = candidate.decrypt_inner(data)?;
+        *self = candidate;
+        Ok(plaintext)
+    }
+
+    fn decrypt_inner(&mut self, data: &[u8]) -> Result<Vec<u8>, PqcError> {
+        if data.is_empty() {
+            return Err(PqcError::Crypto("too short".into()));
+        }
         let flags = *data.first().ok_or(PqcError::Crypto("too short".into()))?;
+        if flags & !0x03 != 0 {
+            return Err(PqcError::Crypto("unknown ratchet flags".into()));
+        }
         let has_pq = (flags & 0x01) != 0;
         let has_new_dh = (flags & 0x02) != 0;
         let mut tail = data.len();
 
         let pq_ct = if has_pq {
-            if data.len() < 1 + 2 { return Err(PqcError::Crypto("pq flag no data".into())); }
-            tail = tail.checked_sub(2).ok_or(PqcError::Crypto("pq flag no data".into()))?;
-            let pq_len_raw = u16::from_le_bytes(data.get(tail..tail.checked_add(2).ok_or(PqcError::Crypto("overflow".into()))?).ok_or(PqcError::Crypto("truncated".into()))?.try_into()
-                .map_err(|_e| PqcError::Crypto("pq len parse".into()))?);
+            if data.len() < 1 + 2 {
+                return Err(PqcError::Crypto("pq flag no data".into()));
+            }
+            tail = tail
+                .checked_sub(2)
+                .ok_or(PqcError::Crypto("pq flag no data".into()))?;
+            let pq_len_raw = u16::from_le_bytes(
+                data.get(
+                    tail..tail
+                        .checked_add(2)
+                        .ok_or(PqcError::Crypto("overflow".into()))?,
+                )
+                .ok_or(PqcError::Crypto("truncated".into()))?
+                .try_into()
+                .map_err(|_e| PqcError::Crypto("pq len parse".into()))?,
+            );
             let pq_len = usize::from(pq_len_raw);
-            let total_prefix = 1_usize.checked_add(2).and_then(|x| x.checked_add(pq_len)).ok_or(PqcError::Crypto("overflow".into()))?;
-            if data.len() < total_prefix { return Err(PqcError::Crypto("pq ct truncated".into())); }
-            let start = tail.checked_sub(pq_len).ok_or(PqcError::Crypto("pq ct truncated".into()))?;
-            let ct = data.get(start..tail).ok_or(PqcError::Crypto("truncated".into()))?.to_vec();
+            let total_prefix = 1_usize
+                .checked_add(2)
+                .and_then(|x| x.checked_add(pq_len))
+                .ok_or(PqcError::Crypto("overflow".into()))?;
+            if data.len() < total_prefix {
+                return Err(PqcError::Crypto("pq ct truncated".into()));
+            }
+            let start = tail
+                .checked_sub(pq_len)
+                .ok_or(PqcError::Crypto("pq ct truncated".into()))?;
+            let ct = data
+                .get(start..tail)
+                .ok_or(PqcError::Crypto("truncated".into()))?
+                .to_vec();
             tail = start;
             Some(ct)
-        } else { None };
+        } else {
+            None
+        };
 
         // FIX P0-6: 根据 flag 位判断是否有新 DH pk，而不是总是从尾部取 32 字节
         if has_new_dh {
-            if data.len() < 1 + 32 { return Err(PqcError::Crypto("no dh pk".into())); }
-            let pk_start = tail.checked_sub(32).ok_or(PqcError::Crypto("no dh pk".into()))?;
+            if data.len() < 1 + 32 {
+                return Err(PqcError::Crypto("no dh pk".into()));
+            }
+            let pk_start = tail
+                .checked_sub(32)
+                .ok_or(PqcError::Crypto("no dh pk".into()))?;
             // 先读取 pk 但不立即棘轮——需要先用旧链密钥解密
             // Double Ratchet 协议：携带新 DH pk 的消息是用旧链密钥加密的
-            let peer_pk_bytes: [u8; 32] = data.get(pk_start..tail).ok_or(PqcError::Crypto("peer dh pk parse".into()))?.try_into()
+            let peer_pk_bytes: [u8; 32] = data
+                .get(pk_start..tail)
+                .ok_or(PqcError::Crypto("peer dh pk parse".into()))?
+                .try_into()
                 .map_err(|_e| PqcError::Crypto("peer dh pk parse".into()))?;
-            let ciphertext = data.get(1..pk_start).ok_or(PqcError::Crypto("ciphertext truncated".into()))?;
+            let ciphertext = data
+                .get(1..pk_start)
+                .ok_or(PqcError::Crypto("ciphertext truncated".into()))?;
 
             // 用旧 chain_key_recv 派生 msg_key + nonce（带对称棘轮自推进）
             let (msg_key, nonce) = self.derive_message_key_recv()?;
 
             // 用旧 chain_key_recv 解密
             let nonce_bytes: &[u8] = nonce.as_ref();
-            let nonce_arr: [u8; 24] = nonce_bytes.try_into().map_err(|_e| PqcError::Crypto("nonce 解析失败".into()))?;
-            let mut plaintext = sealed_box::open_with_nonce(&msg_key, &nonce_arr, ciphertext)?;
+            let nonce_arr: [u8; 24] = nonce_bytes
+                .try_into()
+                .map_err(|_e| PqcError::Crypto("nonce 解析失败".into()))?;
+            let ct_body = ciphertext
+                .get(24..)
+                .ok_or(PqcError::Crypto("ciphertext too short".into()))?;
+            let mut plaintext = sealed_box::open_with_nonce(&msg_key, &nonce_arr, ct_body)?;
             self.recv_counter = self.recv_counter.wrapping_add(1);
             self.pq_recv_counter = self.pq_recv_counter.wrapping_add(1);
 
             // P2-2: 提取 message_id 并查重
             let msg_id = {
-                let id_bytes: [u8; 8] = plaintext.get(..8).ok_or(PqcError::Crypto("msg_id parse".into()))?.try_into()
+                let id_bytes: [u8; 8] = plaintext
+                    .get(..8)
+                    .ok_or(PqcError::Crypto("msg_id parse".into()))?
+                    .try_into()
                     .map_err(|_e| PqcError::Crypto("msg_id parse".into()))?;
                 u64::from_le_bytes(id_bytes)
             };
@@ -226,17 +361,27 @@ impl RatchetState {
         } else {
             // 无新 DH pk：直接解密，对称棘轮在 derive_message_key_recv 中已自推进
             let (msg_key, nonce) = self.derive_message_key_recv()?;
-            let ciphertext = data.get(1..tail).ok_or(PqcError::Crypto("ciphertext truncated".into()))?;
+            let ciphertext = data
+                .get(1..tail)
+                .ok_or(PqcError::Crypto("ciphertext truncated".into()))?;
 
             let nonce_bytes: &[u8] = nonce.as_ref();
-            let nonce_arr: [u8; 24] = nonce_bytes.try_into().map_err(|_e| PqcError::Crypto("nonce 解析失败".into()))?;
-            let mut plaintext = sealed_box::open_with_nonce(&msg_key, &nonce_arr, ciphertext)?;
+            let nonce_arr: [u8; 24] = nonce_bytes
+                .try_into()
+                .map_err(|_e| PqcError::Crypto("nonce 解析失败".into()))?;
+            let ct_body = ciphertext
+                .get(24..)
+                .ok_or(PqcError::Crypto("ciphertext too short".into()))?;
+            let mut plaintext = sealed_box::open_with_nonce(&msg_key, &nonce_arr, ct_body)?;
             self.recv_counter = self.recv_counter.wrapping_add(1);
             self.pq_recv_counter = self.pq_recv_counter.wrapping_add(1);
 
             // P2-2: 提取 message_id 并查重
             let msg_id = {
-                let id_bytes: [u8; 8] = plaintext.get(..8).ok_or(PqcError::Crypto("msg_id parse".into()))?.try_into()
+                let id_bytes: [u8; 8] = plaintext
+                    .get(..8)
+                    .ok_or(PqcError::Crypto("msg_id parse".into()))?
+                    .try_into()
                     .map_err(|_e| PqcError::Crypto("msg_id parse".into()))?;
                 u64::from_le_bytes(id_bytes)
             };
@@ -255,16 +400,16 @@ impl RatchetState {
 
     pub fn serialize_output(out: &RatchetOutput) -> Vec<u8> {
         // FIX P0-6: 用 flag 位 0x02 标记是否有新 DH pk，不再用 [0u8; 32] 作为哨兵
-        let flags: u8 = (u8::from(out.pq_ct.is_some()))
-                      | (if out.new_dh_pk.is_some() { 0x02 } else { 0x00 });
+        let flags: u8 =
+            (u8::from(out.pq_ct.is_some())) | (if out.new_dh_pk.is_some() { 0x02 } else { 0x00 });
         let mut data = vec![flags];
         data.extend_from_slice(&out.ciphertext);
         if let Some(ref pk) = out.new_dh_pk {
             data.extend_from_slice(pk);
         }
         if let Some(ref pq) = out.pq_ct {
-            data.extend_from_slice(&(u16::try_from(pq.len()).unwrap_or(u16::MAX)).to_le_bytes());
             data.extend_from_slice(pq);
+            data.extend_from_slice(&(u16::try_from(pq.len()).unwrap_or(u16::MAX)).to_le_bytes());
         }
         data
     }
@@ -286,13 +431,26 @@ impl RatchetState {
     }
 
     /// 基础 `msg_key` + nonce 派生（纯函数，无副作用）
-    fn derive_msg_key_impl(chain_key: &[u8; 32], counter: u32) -> Result<(Zeroizing<[u8; 32]>, Nonce), PqcError> {
+    fn derive_msg_key_impl(
+        chain_key: &[u8; 32],
+        counter: u32,
+    ) -> Result<(Zeroizing<[u8; 32]>, Nonce), PqcError> {
         let mut msg_key = Zeroizing::new([0u8; 32]);
-        kdf::hkdf_expand_salted_into(chain_key, &counter.to_le_bytes(), b"nyarl-msg-key-v3", &mut *msg_key)?;
+        kdf::hkdf_expand_salted_into(
+            chain_key,
+            &counter.to_le_bytes(),
+            b"nyarl-msg-key-v3",
+            &mut *msg_key,
+        )?;
         // FIX P0-3: 构造完整 24 字节 Nonce: [counter:4][HKDF 派生 20 字节]
         // 确保 Nonce 唯一性，防止 XChaCha20-Poly1305 复用
         let mut nonce_deriver = [0u8; 20];
-        kdf::hkdf_expand_salted_into(chain_key, &counter.to_le_bytes(), b"nyarl-nonce-v3", &mut nonce_deriver)?;
+        kdf::hkdf_expand_salted_into(
+            chain_key,
+            &counter.to_le_bytes(),
+            b"nyarl-nonce-v3",
+            &mut nonce_deriver,
+        )?;
         let mut nonce_bytes = [0u8; 24];
         nonce_bytes[..4].copy_from_slice(&counter.to_le_bytes());
         nonce_bytes[4..].copy_from_slice(&nonce_deriver);
@@ -368,13 +526,17 @@ impl RatchetState {
         data.extend_from_slice(&self.prev_send_counter.to_le_bytes());
         data.extend_from_slice(&*self.pq_ss);
         data.extend_from_slice(&*self.pq_dk_seed);
-        data.extend_from_slice(&(u16::try_from(self.peer_pq_pk.len()).unwrap_or(u16::MAX)).to_le_bytes());
+        data.extend_from_slice(
+            &(u16::try_from(self.peer_pq_pk.len()).unwrap_or(u16::MAX)).to_le_bytes(),
+        );
         data.extend_from_slice(&self.peer_pq_pk);
         data.extend_from_slice(&self.pq_send_counter.to_le_bytes());
         data.extend_from_slice(&self.pq_recv_counter.to_le_bytes());
         // P2-2: 序列化重放保护字段
         data.extend_from_slice(&self.send_msg_id.to_le_bytes());
-        data.extend_from_slice(&(u32::try_from(self.seen_msg_ids.len()).unwrap_or(u32::MAX)).to_le_bytes());
+        data.extend_from_slice(
+            &(u32::try_from(self.seen_msg_ids.len()).unwrap_or(u32::MAX)).to_le_bytes(),
+        );
         for id in &self.seen_msg_ids {
             data.extend_from_slice(&id.to_le_bytes());
         }
@@ -392,39 +554,58 @@ impl RatchetState {
     /// 解密失败或数据损坏时返回 `PqcError`
     pub fn deserialize_encrypted(wrap_key: &[u8; 32], encrypted: &[u8]) -> Result<Self, PqcError> {
         fn read32(data: &[u8], p: &mut usize) -> Result<[u8; 32], PqcError> {
-            let end = p.checked_add(32).ok_or(PqcError::Format("棘轮状态解析: 溢出".into()))?;
+            let end = p
+                .checked_add(32)
+                .ok_or(PqcError::Format("棘轮状态解析: 溢出".into()))?;
             if end > data.len() {
                 return Err(PqcError::Format("棘轮状态解析: 数据不足".into()));
             }
-            let v: [u8; 32] = data.get(*p..end).ok_or(PqcError::Format("棘轮状态解析: 切片越界".into()))?.try_into()
+            let v: [u8; 32] = data
+                .get(*p..end)
+                .ok_or(PqcError::Format("棘轮状态解析: 切片越界".into()))?
+                .try_into()
                 .map_err(|_e| PqcError::Format("棘轮状态解析: 数组转换失败".into()))?;
             *p = end;
             Ok(v)
         }
         fn read_u32(data: &[u8], p: &mut usize) -> Result<u32, PqcError> {
-            let end = p.checked_add(4).ok_or(PqcError::Format("棘轮状态解析: 溢出".into()))?;
+            let end = p
+                .checked_add(4)
+                .ok_or(PqcError::Format("棘轮状态解析: 溢出".into()))?;
             if end > data.len() {
                 return Err(PqcError::Format("棘轮状态解析: u32 数据不足".into()));
             }
-            let v = u32::from_le_bytes(data.get(*p..end).ok_or(PqcError::Format("棘轮状态解析: 切片越界".into()))?.try_into()
-                .map_err(|_e| PqcError::Format("棘轮状态解析: u32 失败".into()))?);
+            let v = u32::from_le_bytes(
+                data.get(*p..end)
+                    .ok_or(PqcError::Format("棘轮状态解析: 切片越界".into()))?
+                    .try_into()
+                    .map_err(|_e| PqcError::Format("棘轮状态解析: u32 失败".into()))?,
+            );
             *p = end;
             Ok(v)
         }
         fn read_u16(data: &[u8], p: &mut usize) -> Result<u16, PqcError> {
-            let end = p.checked_add(2).ok_or(PqcError::Format("棘轮状态解析: 溢出".into()))?;
+            let end = p
+                .checked_add(2)
+                .ok_or(PqcError::Format("棘轮状态解析: 溢出".into()))?;
             if end > data.len() {
                 return Err(PqcError::Format("棘轮状态解析: 数据不足".into()));
             }
-            let v = u16::from_le_bytes(data.get(*p..end).ok_or(PqcError::Format("棘轮状态解析: 切片越界".into()))?.try_into()
-                .map_err(|_e| PqcError::Format("棘轮状态解析: u16 失败".into()))?);
+            let v = u16::from_le_bytes(
+                data.get(*p..end)
+                    .ok_or(PqcError::Format("棘轮状态解析: 切片越界".into()))?
+                    .try_into()
+                    .map_err(|_e| PqcError::Format("棘轮状态解析: u16 失败".into()))?,
+            );
             *p = end;
             Ok(v)
         }
 
         let data = sealed_box::open(wrap_key, encrypted)?;
 
-        if data.len() < 32*7 + 64 + 4*5 + 2 + 8 + 4 + 4 { return Err(PqcError::Format("棘轮状态损坏".into())); }
+        if data.len() < 32 * 7 + 64 + 4 * 5 + 2 + 8 + 4 + 4 {
+            return Err(PqcError::Format("棘轮状态损坏".into()));
+        }
         let mut pos = 0;
         let root_key = Zeroizing::new(read32(&data, &mut pos)?);
         let chain_key_send = Zeroizing::new(read32(&data, &mut pos)?);
@@ -437,52 +618,97 @@ impl RatchetState {
         let recv_counter = read_u32(&data, &mut pos)?;
         let prev_send_counter = read_u32(&data, &mut pos)?;
         if send_counter > 1_000_000 || recv_counter > 1_000_000 || prev_send_counter > 1_000_000 {
-            return Err(PqcError::Format("棘轮计数器异常（超过 1,000,000 上限，疑似状态损坏或攻击）".into()));
+            return Err(PqcError::Format(
+                "棘轮计数器异常（超过 1,000,000 上限，疑似状态损坏或攻击）".into(),
+            ));
         }
         let pq_ss = Zeroizing::new(read32(&data, &mut pos)?);
         let mut pq_dk_seed = Zeroizing::new([0u8; 64]);
-        let seed_end = pos.checked_add(64).ok_or(PqcError::Format("棘轮状态解析: 溢出".into()))?;
+        let seed_end = pos
+            .checked_add(64)
+            .ok_or(PqcError::Format("棘轮状态解析: 溢出".into()))?;
         if seed_end > data.len() {
             return Err(PqcError::Format("棘轮状态解析: pq_dk_seed 不足".into()));
         }
-        pq_dk_seed.copy_from_slice(data.get(pos..seed_end).ok_or(PqcError::Format("棘轮状态解析: pq_dk_seed 切片越界".into()))?);
+        pq_dk_seed.copy_from_slice(
+            data.get(pos..seed_end)
+                .ok_or(PqcError::Format("棘轮状态解析: pq_dk_seed 切片越界".into()))?,
+        );
         pos = seed_end;
 
         let ppk_len = usize::from(read_u16(&data, &mut pos)?);
-        let ppk_end = pos.checked_add(ppk_len).ok_or(PqcError::Format("棘轮状态解析: ppk 溢出".into()))?;
-        let ppk_check = ppk_end.checked_add(8).ok_or(PqcError::Format("棘轮状态解析: ppk_check 溢出".into()))?;
-        if data.len() < ppk_check { return Err(PqcError::Format("PQ 状态损坏".into())); }
-        let peer_pq_pk = data.get(pos..ppk_end).ok_or(PqcError::Format("棘轮状态解析: ppk 切片越界".into()))?.to_vec();
+        let ppk_end = pos
+            .checked_add(ppk_len)
+            .ok_or(PqcError::Format("棘轮状态解析: ppk 溢出".into()))?;
+        let ppk_check = ppk_end
+            .checked_add(8)
+            .ok_or(PqcError::Format("棘轮状态解析: ppk_check 溢出".into()))?;
+        if data.len() < ppk_check {
+            return Err(PqcError::Format("PQ 状态损坏".into()));
+        }
+        let peer_pq_pk = data
+            .get(pos..ppk_end)
+            .ok_or(PqcError::Format("棘轮状态解析: ppk 切片越界".into()))?
+            .to_vec();
         pos = ppk_end;
         let pq_send_counter = read_u32(&data, &mut pos)?;
         let pq_recv_counter = read_u32(&data, &mut pos)?;
         let peer_dh_known = peer_dh_pk.iter().any(|&b| b != 0);
 
         // P2-2: 反序列化重放保护字段（严格解析，拒绝不完整数据）
-        let sid_end = pos.checked_add(8).ok_or(PqcError::Format("棘轮状态解析: 溢出".into()))?;
+        let sid_end = pos
+            .checked_add(8)
+            .ok_or(PqcError::Format("棘轮状态解析: 溢出".into()))?;
         if sid_end > data.len() {
             return Err(PqcError::Format("棘轮状态解析: send_msg_id 不足".into()));
         }
-        let send_msg_id = u64::from_le_bytes(data.get(pos..sid_end).ok_or(PqcError::Format("棘轮状态解析: send_msg_id 切片越界".into()))?.try_into()
-            .map_err(|_e| PqcError::Format("棘轮状态解析: send_msg_id 转换失败".into()))?);
+        let send_msg_id = u64::from_le_bytes(
+            data.get(pos..sid_end)
+                .ok_or(PqcError::Format(
+                    "棘轮状态解析: send_msg_id 切片越界".into(),
+                ))?
+                .try_into()
+                .map_err(|_e| PqcError::Format("棘轮状态解析: send_msg_id 转换失败".into()))?,
+        );
         pos = sid_end;
 
-        let slen_end = pos.checked_add(4).ok_or(PqcError::Format("棘轮状态解析: 溢出".into()))?;
+        let slen_end = pos
+            .checked_add(4)
+            .ok_or(PqcError::Format("棘轮状态解析: 溢出".into()))?;
         if slen_end > data.len() {
-            return Err(PqcError::Format("棘轮状态解析: seen_msg_ids 长度不足".into()));
+            return Err(PqcError::Format(
+                "棘轮状态解析: seen_msg_ids 长度不足".into(),
+            ));
         }
-        let seen_len = usize::try_from(u32::from_le_bytes(data.get(pos..slen_end).ok_or(PqcError::Format("棘轮状态解析: seen_len 切片越界".into()))?.try_into()
-            .map_err(|_e| PqcError::Format("棘轮状态解析: seen_len 转换失败".into()))?)).unwrap_or(0);
+        let seen_len = usize::try_from(u32::from_le_bytes(
+            data.get(pos..slen_end)
+                .ok_or(PqcError::Format("棘轮状态解析: seen_len 切片越界".into()))?
+                .try_into()
+                .map_err(|_e| PqcError::Format("棘轮状态解析: seen_len 转换失败".into()))?,
+        ))
+        .unwrap_or(0);
         pos = slen_end;
         let mut seen_msg_ids = VecDeque::with_capacity(seen_len.min(MAX_SEEN_IDS));
         let mut seen_set = HashSet::with_capacity(seen_len.min(MAX_SEEN_IDS));
         for _ in 0..seen_len.min(MAX_SEEN_IDS) {
-            let se_end = pos.checked_add(8).ok_or(PqcError::Format("棘轮状态解析: 溢出".into()))?;
+            let se_end = pos
+                .checked_add(8)
+                .ok_or(PqcError::Format("棘轮状态解析: 溢出".into()))?;
             if se_end > data.len() {
-                return Err(PqcError::Format("棘轮状态解析: seen_msg_ids 元素数据不足".into()));
+                return Err(PqcError::Format(
+                    "棘轮状态解析: seen_msg_ids 元素数据不足".into(),
+                ));
             }
-            let id = u64::from_le_bytes(data.get(pos..se_end).ok_or(PqcError::Format("棘轮状态解析: seen_msg_id 元素切片越界".into()))?.try_into()
-                .map_err(|_e| PqcError::Format("棘轮状态解析: seen_msg_id 元素转换失败".into()))?);
+            let id = u64::from_le_bytes(
+                data.get(pos..se_end)
+                    .ok_or(PqcError::Format(
+                        "棘轮状态解析: seen_msg_id 元素切片越界".into(),
+                    ))?
+                    .try_into()
+                    .map_err(|_e| {
+                        PqcError::Format("棘轮状态解析: seen_msg_id 元素转换失败".into())
+                    })?,
+            );
             pos = se_end;
             seen_set.insert(id);
             seen_msg_ids.push_back(id);
@@ -492,12 +718,24 @@ impl RatchetState {
         let rehandshake_at = read_u32(&data, &mut pos)?;
 
         Ok(Self {
-            root_key, chain_key_send, chain_key_recv,
-            dh_sk, dh_pk, peer_dh_pk, peer_dh_known,
-            send_counter, recv_counter, prev_send_counter,
-            pq_ss, pq_dk_seed, peer_pq_pk,
-            pq_send_counter, pq_recv_counter,
-            send_msg_id, seen_msg_ids, seen_set,
+            root_key,
+            chain_key_send,
+            chain_key_recv,
+            dh_sk,
+            dh_pk,
+            peer_dh_pk,
+            peer_dh_known,
+            send_counter,
+            recv_counter,
+            prev_send_counter,
+            pq_ss,
+            pq_dk_seed,
+            peer_pq_pk,
+            pq_send_counter,
+            pq_recv_counter,
+            send_msg_id,
+            seen_msg_ids,
+            seen_set,
             rehandshake_at,
         })
     }
@@ -516,8 +754,19 @@ mod tests {
         let our_sk = Zeroizing::new([0x01u8; 32]);
         let our_pk = [0x02u8; 32];
         let peer_pk = [0x03u8; 32];
-        let r = RatchetState::new(root, chain, our_sk, our_pk, peer_pk).unwrap();
-        assert_ne!(r.chain_key_send, r.chain_key_recv, "send/recv chain keys must differ");
+        let r = RatchetState::new_with_role(
+            root,
+            chain,
+            our_sk,
+            our_pk,
+            peer_pk,
+            RatchetRole::Initiator,
+        )
+        .unwrap();
+        assert_ne!(
+            r.chain_key_send, r.chain_key_recv,
+            "send/recv chain keys must differ"
+        );
         assert!(r.peer_dh_known);
         assert_eq!(r.dh_pk, our_pk);
         assert_eq!(r.send_counter, 0);
@@ -534,12 +783,17 @@ mod tests {
         let sk = Zeroizing::new([0x01u8; 32]);
         let pk = [0x02u8; 32];
         let peer_pk = [0x00u8; 32]; // 全零=不触发 DH 棘轮
-        let mut state = RatchetState::new(root, chain, sk, pk, peer_pk).unwrap();
+        let mut state =
+            RatchetState::new_with_role(root, chain, sk, pk, peer_pk, RatchetRole::Initiator)
+                .unwrap();
 
         let plain = b"Hello Nyarl!";
         let out = state.encrypt(plain).unwrap();
         assert!(!out.ciphertext.is_empty());
-        assert!(out.new_dh_pk.is_none(), "peer_dh_known=false 时不应有新 DH pk");
+        assert!(
+            out.new_dh_pk.is_none(),
+            "peer_dh_known=false 时不应有新 DH pk"
+        );
 
         // 验证序列化/反序列化不 panic
         let wire = RatchetState::serialize_output(&out);
@@ -554,7 +808,9 @@ mod tests {
         let sk = Zeroizing::new([0x01u8; 32]);
         let pk = [0x02u8; 32];
         let peer_pk = [0x00u8; 32];
-        let mut state = RatchetState::new(root, chain, sk, pk, peer_pk).unwrap();
+        let mut state =
+            RatchetState::new_with_role(root, chain, sk, pk, peer_pk, RatchetRole::Initiator)
+                .unwrap();
 
         let save = Zeroizing::new(*state.chain_key_send);
         _ = state.encrypt(b"msg1").unwrap();
@@ -573,26 +829,37 @@ mod tests {
         let pk = [0x02u8; 32];
         let peer_pk = [0x00u8; 32]; // 全零 = 不触发 DH 棘轮
 
-        let mut alice = RatchetState::new(
-            Zeroizing::new(*root), Zeroizing::new(*chain),
-            Zeroizing::new(*sk), pk, peer_pk,
-        ).unwrap();
+        let mut alice = RatchetState::new_with_role(
+            Zeroizing::new(*root),
+            Zeroizing::new(*chain),
+            Zeroizing::new(*sk),
+            pk,
+            peer_pk,
+            RatchetRole::Initiator,
+        )
+        .unwrap();
 
-        // 记录 Alice encrypt 前的 send_chain 值，Bob 解密时需要
-        let send_before = Zeroizing::new(*alice.chain_key_send);
+        let mut bob = RatchetState::new_with_role(
+            Zeroizing::new(*root),
+            Zeroizing::new(*chain),
+            Zeroizing::new(*sk),
+            pk,
+            peer_pk,
+            RatchetRole::Responder,
+        )
+        .unwrap();
+        assert_eq!(alice.chain_key_send, bob.chain_key_recv);
+        assert_eq!(alice.chain_key_recv, bob.chain_key_send);
 
         let msg1 = b"Hello Bob!";
         let out1 = alice.encrypt(msg1).unwrap();
         let wire1 = RatchetState::serialize_output(&out1);
-
-        // Bob 用 encrypt 前的 key 解密
-        let mut bob = RatchetState::new(
-            Zeroizing::new(*root), Zeroizing::new(*chain),
-            Zeroizing::new(*sk), pk, peer_pk,
-        ).unwrap();
-        bob.chain_key_recv = send_before;
         let decrypted = bob.decrypt(&wire1).unwrap();
         assert_eq!(decrypted, msg1);
+
+        let reply = bob.encrypt(b"Hello Alice!").unwrap();
+        let reply_wire = RatchetState::serialize_output(&reply);
+        assert_eq!(alice.decrypt(&reply_wire).unwrap(), b"Hello Alice!");
     }
 
     /// P2-2: 测试 `record_seen` 查重逻辑
@@ -603,10 +870,15 @@ mod tests {
         let sk = Zeroizing::new([0x01u8; 32]);
         let pk = [0x02u8; 32];
         let peer_pk = [0x00u8; 32];
-        let mut bob = RatchetState::new(
-            Zeroizing::new(*root), Zeroizing::new(*chain),
-            Zeroizing::new(*sk), pk, peer_pk,
-        ).unwrap();
+        let mut bob = RatchetState::new_with_role(
+            Zeroizing::new(*root),
+            Zeroizing::new(*chain),
+            Zeroizing::new(*sk),
+            pk,
+            peer_pk,
+            RatchetRole::Responder,
+        )
+        .unwrap();
 
         // 首次记录应成功
         assert!(bob.record_seen(42).is_ok());
@@ -624,7 +896,9 @@ mod tests {
         let sk = Zeroizing::new([0x01u8; 32]);
         let pk = [0x02u8; 32];
         let peer_pk = [0x03u8; 32];
-        let state = RatchetState::new(root, chain, sk, pk, peer_pk).unwrap();
+        let state =
+            RatchetState::new_with_role(root, chain, sk, pk, peer_pk, RatchetRole::Initiator)
+                .unwrap();
 
         let wrap_key = [0xDEu8; 32];
         let enc = state.serialize_encrypted(&wrap_key).unwrap();
@@ -641,5 +915,94 @@ mod tests {
         // P2-2: 验证重放保护字段序列化正确
         assert_eq!(restored.send_msg_id, state.send_msg_id);
         assert_eq!(restored.seen_msg_ids, state.seen_msg_ids);
+    }
+
+    #[test]
+    fn failed_authentication_does_not_advance_receive_state() {
+        let root = Zeroizing::new([0x11u8; 32]);
+        let chain = Zeroizing::new([0x22u8; 32]);
+        let sk = Zeroizing::new([0x33u8; 32]);
+        let peer_pk = [0u8; 32];
+        let mut alice = RatchetState::new_with_role(
+            Zeroizing::new(*root),
+            Zeroizing::new(*chain),
+            Zeroizing::new(*sk),
+            [0x44u8; 32],
+            peer_pk,
+            RatchetRole::Initiator,
+        )
+        .unwrap();
+        let mut bob = RatchetState::new_with_role(
+            root,
+            chain,
+            sk,
+            [0x55u8; 32],
+            peer_pk,
+            RatchetRole::Responder,
+        )
+        .unwrap();
+
+        let wire = RatchetState::serialize_output(&alice.encrypt(b"valid").unwrap());
+        let mut tampered = wire.clone();
+        let byte = tampered.get_mut(30).expect("ciphertext byte");
+        *byte ^= 0x80;
+
+        let recv_chain_before = *bob.chain_key_recv;
+        let recv_counter_before = bob.recv_counter;
+        assert!(bob.decrypt(&tampered).is_err());
+        assert_eq!(*bob.chain_key_recv, recv_chain_before);
+        assert_eq!(bob.recv_counter, recv_counter_before);
+        assert_eq!(bob.decrypt(&wire).unwrap(), b"valid");
+    }
+
+    #[test]
+    fn pq_state_is_initialized_and_wire_layout_roundtrips() {
+        let root = Zeroizing::new([0x61u8; 32]);
+        let chain = Zeroizing::new([0x62u8; 32]);
+        let (alice_pq_dk, alice_pq_pk) = crate::crypto::pq_kem::pq_generate_keypair().unwrap();
+        let (bob_pq_dk, bob_pq_pk) = crate::crypto::pq_kem::pq_generate_keypair().unwrap();
+        let mut alice = RatchetState::new_with_role(
+            Zeroizing::new(*root),
+            Zeroizing::new(*chain),
+            Zeroizing::new([0x63u8; 32]),
+            [0x64u8; 32],
+            [0u8; 32],
+            RatchetRole::Initiator,
+        )
+        .unwrap();
+        let mut bob = RatchetState::new_with_role(
+            root,
+            chain,
+            Zeroizing::new([0x65u8; 32]),
+            [0x66u8; 32],
+            [0u8; 32],
+            RatchetRole::Responder,
+        )
+        .unwrap();
+        alice.initialize_pq(&alice_pq_dk, &bob_pq_pk).unwrap();
+        bob.initialize_pq(&bob_pq_dk, &alice_pq_pk).unwrap();
+        assert!(alice.is_pq_initialized());
+        assert!(bob.is_pq_initialized());
+
+        for index in 0..PQ_INTERVAL {
+            let payload = format!("pq-message-{index}");
+            let out = alice.encrypt(payload.as_bytes()).unwrap();
+            if index + 1 == PQ_INTERVAL {
+                let pq_len = out.pq_ct.as_ref().expect("PQ ciphertext").len();
+                let wire = RatchetState::serialize_output(&out);
+                let encoded_len = u16::from_le_bytes(
+                    wire[wire.len() - 2..]
+                        .try_into()
+                        .expect("trailing PQ length"),
+                );
+                assert_eq!(usize::from(encoded_len), pq_len);
+                assert_eq!(bob.decrypt(&wire).unwrap(), payload.as_bytes());
+            } else {
+                assert!(out.pq_ct.is_none());
+                let wire = RatchetState::serialize_output(&out);
+                assert_eq!(bob.decrypt(&wire).unwrap(), payload.as_bytes());
+            }
+        }
+        assert_eq!(alice.root_key, bob.root_key);
     }
 }

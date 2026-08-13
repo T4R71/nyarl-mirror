@@ -1,13 +1,13 @@
-pub mod identity;
-pub mod prekey;
+pub mod file_integrity;
 pub mod handshake;
-pub mod ratchet;
+pub mod identity;
+pub mod kdf;
 pub mod message;
 pub mod mls_group;
-pub mod sealed_box;
-pub mod kdf;
 pub mod pq_kem;
-pub mod file_integrity;
+pub mod prekey;
+pub mod ratchet;
+pub mod sealed_box;
 
 use rand::RngCore as _;
 use zeroize::Zeroizing;

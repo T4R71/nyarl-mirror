@@ -6,10 +6,17 @@
 //! - 房间查询 → 返回房间进程端口
 //! - CLI 管理界面
 
-use crate::network::relay::crypto::{relay_ecd_h, RelayDb};
+use crate::network::relay::crypto::{
+    derive_relay_key, relay_decrypt, relay_ecd_h, relay_encrypt, RelayDb,
+};
 use crate::network::relay::protocol::*;
 use crate::network::relay::room::{RoomProcessAuthorization, ROOM_PROCESS_READY_LINE};
 use crate::network::relay::{accept_relay_tls, load_relay_tls_identity};
+use crate::room_protocol::{
+    DevelopmentCreateCapabilityRecord, DevelopmentRoomCreateCapability,
+    SignedDevelopmentRoomGenesis, DEVELOPMENT_CREATE_CAPABILITY_TTL_MS,
+};
+use crate::store::config::TransportPolicy;
 use crate::network::transport;
 use blake2::Digest as _;
 use ed25519_dalek::{Signature, Verifier as _, VerifyingKey};
@@ -21,20 +28,88 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncBufReadExt as _;
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 
 const ROOM_READY_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECTION_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_MANAGER_CONNECTIONS: usize = 128;
 const MAX_ROOM_PROCESSES: u16 = 16;
+const MANAGER_ROOMS_KEY: &[u8] = b"relay:manager_rooms:v1";
+
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+struct PersistedRoomRecord {
+    room_id: [u8; 32],
+    creator: [u8; 32],
+    identity_pk: [u8; 32],
+    genesis: Vec<u8>,
+    config_json: String,
+}
 
 /// 房间信息（管理进程追踪）
 struct RoomInfo {
     port: u16,
+    genesis_hash: [u8; 32],
     child: Child,
 }
 
 struct ManagerState {
     rooms: Arc<Mutex<HashMap<[u8; 32], RoomInfo>>>,
     room_creations: Mutex<()>,
+}
+
+fn manager_records_key() -> Result<[u8; 32], String> {
+    let relay_key = derive_relay_key()?;
+    let mut key = [0u8; 32];
+    crate::crypto::kdf::hkdf_expand_into(
+        &relay_key,
+        b"nyarl-relay-manager-room-records-v1",
+        &mut key,
+    )
+    .map_err(|e| format!("derive manager records key: {e}"))?;
+    Ok(key)
+}
+
+fn load_persisted_room_records(db: &RelayDb) -> Result<Vec<PersistedRoomRecord>, String> {
+    let Some(ciphertext) = db.get(MANAGER_ROOMS_KEY)? else {
+        return Ok(Vec::new());
+    };
+    let key = manager_records_key()?;
+    let plaintext = relay_decrypt(&key, &ciphertext)
+        .ok_or_else(|| "decrypt manager room records failed".to_owned())?;
+    let records: Vec<PersistedRoomRecord> = serde_json::from_slice(&plaintext)
+        .map_err(|e| format!("parse manager room records: {e}"))?;
+    for record in &records {
+        let genesis = SignedDevelopmentRoomGenesis::decode(&record.genesis)
+            .map_err(|error| format!("invalid persisted genesis: {error}"))?;
+        if genesis.core.room_id != record.room_id {
+            return Err("persisted manager room genesis has a mismatched room id".into());
+        }
+    }
+    Ok(records)
+}
+
+fn save_persisted_room_records(
+    db: &RelayDb,
+    records: &[PersistedRoomRecord],
+) -> Result<(), String> {
+    let key = manager_records_key()?;
+    let plaintext =
+        serde_json::to_vec(records).map_err(|e| format!("encode manager room records: {e}"))?;
+    db.insert(MANAGER_ROOMS_KEY, &relay_encrypt(&key, &plaintext))
+}
+
+fn upsert_persisted_room_record(db: &RelayDb, record: PersistedRoomRecord) -> Result<(), String> {
+    let mut records = load_persisted_room_records(db)?;
+    records.retain(|existing| existing.room_id != record.room_id);
+    records.push(record);
+    save_persisted_room_records(db, &records)
+}
+
+fn remove_persisted_room_record(db: &RelayDb, room_id: &[u8; 32]) -> Result<(), String> {
+    let mut records = load_persisted_room_records(db)?;
+    records.retain(|existing| &existing.room_id != room_id);
+    save_persisted_room_records(db, &records)
 }
 
 fn prune_exited_rooms(rooms: &mut HashMap<[u8; 32], RoomInfo>) {
@@ -100,7 +175,10 @@ pub async fn run_manager(port: u16) -> Result<(), String> {
         rooms: Arc::clone(&rooms),
         room_creations: Mutex::new(()),
     });
+    let connection_limiter = Arc::new(Semaphore::new(MAX_MANAGER_CONNECTIONS));
     let room_port_base = 10_000u16.saturating_add((port % 3000).saturating_mul(16));
+
+    restore_persisted_rooms(&state, &db, room_port_base).await;
 
     // 启动 CLI
     let cli_rooms = rooms.clone();
@@ -112,14 +190,32 @@ pub async fn run_manager(port: u16) -> Result<(), String> {
     // 主循环
     loop {
         let (stream, addr) = listener.accept().await.map_err(|e| e.to_string())?;
+        let permit = match Arc::clone(&connection_limiter).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                eprintln!("[Manager] connection limit reached; rejecting {addr}");
+                drop(stream);
+                continue;
+            }
+        };
         let dispatch_state = Arc::clone(&state);
         let dispatch_db = Arc::clone(&db);
         let tls_identity = Arc::clone(&tls_identity);
         tokio::spawn(async move {
-            let stream = match accept_relay_tls(stream, &tls_identity).await {
-                Ok(stream) => stream,
-                Err(e) => {
+            let _permit = permit;
+            let stream = match tokio::time::timeout(
+                CONNECTION_HANDSHAKE_TIMEOUT,
+                accept_relay_tls(stream, &tls_identity),
+            )
+            .await
+            {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(e)) => {
                     eprintln!("[Manager] {addr} tls err: {e}");
+                    return;
+                }
+                Err(_) => {
+                    eprintln!("[Manager] {addr} tls timeout");
                     return;
                 }
             };
@@ -128,6 +224,7 @@ pub async fn run_manager(port: u16) -> Result<(), String> {
                 dispatch_state,
                 &dispatch_db,
                 room_port_base,
+                port,
                 tls_identity.fingerprint(),
             )
             .await
@@ -143,14 +240,20 @@ async fn dispatch_manager(
     state: Arc<ManagerState>,
     db: &RelayDb,
     room_port_base: u16,
+    manager_port: u16,
     tls_fingerprint: [u8; 32],
 ) -> Result<(), String> {
-    let tk = relay_ecd_h(&mut stream).await?;
+    let tk = tokio::time::timeout(CONNECTION_HANDSHAKE_TIMEOUT, relay_ecd_h(&mut stream))
+        .await
+        .map_err(|_| "manager ECDH timeout".to_owned())??;
 
-    let full_frame = match transport::recv(&mut stream, &tk).await {
-        Ok(b) if !b.is_empty() => b,
-        _ => return Ok(()),
-    };
+    let full_frame =
+        match tokio::time::timeout(FIRST_FRAME_TIMEOUT, transport::recv(&mut stream, &tk)).await {
+            Ok(Ok(b)) if !b.is_empty() => b,
+            Ok(Ok(_)) => return Ok(()),
+            Ok(Err(e)) => return Err(e.to_string()),
+            Err(_) => return Err("manager first frame timeout".into()),
+        };
 
     let cmd = *full_frame.first().ok_or("empty frame")?;
     let payload = full_frame.get(1..).unwrap_or(&[]);
@@ -164,6 +267,7 @@ async fn dispatch_manager(
                 &state,
                 db,
                 room_port_base,
+                manager_port,
                 tls_fingerprint,
             )
             .await?;
@@ -181,7 +285,7 @@ async fn dispatch_manager(
 }
 
 /// 处理创建房间请求（0x10）
-/// 格式: [my_id:32][room_id:32][identity_pk:32][create_token:16][sig:64][config_len:2?][config:?]
+/// 格式由 `parse_room_create_wire` 严格解析；旧格式不再接受。
 async fn handle_create_room(
     stream: &mut dyn crate::network::node::AsyncStream,
     tk: &[u8; 32],
@@ -189,53 +293,46 @@ async fn handle_create_room(
     state: &ManagerState,
     db: &RelayDb,
     room_port_base: u16,
+    manager_port: u16,
     tls_fingerprint: [u8; 32],
 ) -> Result<(), String> {
-    if payload.len() < 32 + 32 + 32 + 16 + 64 {
+    let request = parse_room_create_wire(payload)?;
+    let my_id = request.peer_id;
+    let room_id = request.room_id;
+    let identity_pk = request.identity_pk;
+    let create_token = request.create_token;
+    let config_bytes = request.config;
+    let capability = DevelopmentRoomCreateCapability::decode(request.capability)?;
+    let genesis = SignedDevelopmentRoomGenesis::decode(request.genesis)?;
+    let now_ms = crate::room_protocol::unix_time_ms()?;
+    capability.validate_at(now_ms)?;
+    if capability.token != create_token
+        || capability.relay_port != manager_port
+        || capability.relay_tls_fingerprint != tls_fingerprint
+        || genesis.core.room_id != room_id
+        || genesis.core.relay_tls_fingerprint != capability.relay_tls_fingerprint
+        || genesis.core.transport_policy != capability.transport_policy
+    {
         transport::send(stream, tk, &[STATUS_ERR])
             .await
-            .map_err(|e| e.to_string())?;
-        return Err("create_room payload too short".into());
+            .map_err(|error| error.to_string())?;
+        return Err("room creation capability or genesis binding mismatch".into());
     }
-
-    let my_id: [u8; 32] = (*payload.get(..32).ok_or("too short")?)
-        .try_into()
-        .map_err(|_e| "parse error".to_owned())?;
-    let room_id: [u8; 32] = (*payload.get(32..64).ok_or("too short")?)
-        .try_into()
-        .map_err(|_e| "parse error".to_owned())?;
-    let identity_pk: [u8; 32] = (*payload.get(64..96).ok_or("too short")?)
-        .try_into()
-        .map_err(|_e| "parse error".to_owned())?;
-    let create_token: [u8; 16] = (*payload.get(96..112).ok_or("too short")?)
-        .try_into()
-        .map_err(|_e| "parse error".to_owned())?;
-    let sig_bytes: [u8; 64] = (*payload.get(112..176).ok_or("too short")?)
-        .try_into()
-        .map_err(|_e| "parse error".to_owned())?;
-
-    let config_bytes = if payload.len() > 176 {
-        let config_len_bytes = payload.get(176..178).ok_or("config too short")?;
-        let config_len = usize::from(u16::from_le_bytes(
-            config_len_bytes.try_into().unwrap_or([0, 0]),
-        ));
-        if config_len > 0 {
-            payload
-                .get(178..178_usize.saturating_add(config_len))
-                .ok_or("config truncated")?
-        } else {
-            &[]
-        }
-    } else {
-        &[]
-    };
 
     if let Err(e) = verify_identity_signature(
         CMD_ROOM_CREATE,
         &my_id,
         &identity_pk,
-        &sig_bytes,
-        &[&my_id, &room_id, &identity_pk, &create_token, config_bytes],
+        &request.signature,
+        &[
+            &my_id,
+            &room_id,
+            &identity_pk,
+            &create_token,
+            request.capability,
+            request.genesis,
+            config_bytes,
+        ],
     ) {
         transport::send(stream, tk, &[STATUS_ERR])
             .await
@@ -254,12 +351,19 @@ async fn handle_create_room(
         "room_config": room_config,
         "creator": hex::encode(my_id),
         "identity_pk": hex::encode(identity_pk),
+        "genesis": hex::encode(genesis.encode()),
     })
     .to_string();
 
     // 单独串行化创建流程，使 token 校验/消耗、room_id 与端口选择保持原子语义；
     // `rooms` 仅在检查和最终插入时短暂持有，绝不跨 spawn/ready await。
     let _creation_guard = state.room_creations.lock().await;
+    let now_ms = crate::room_protocol::unix_time_ms()?;
+    let mut capability_record = db
+        .get(token_key.as_bytes())?
+        .ok_or_else(|| "invalid create token".to_owned())
+        .and_then(|encoded| DevelopmentCreateCapabilityRecord::decode(&encoded))?;
+    capability_record.validate_for_creation(&capability, now_ms)?;
     let room_port = {
         let mut lock = state.rooms.lock().await;
         prune_exited_rooms(&mut lock);
@@ -270,19 +374,6 @@ async fn handle_create_room(
                 .map_err(|e| e.to_string())?;
             return Err("room already exists".into());
         }
-        let token_valid = match db.get(token_key.as_bytes()) {
-            Ok(Some(v)) => v.len() == 1 && v.first().copied() == Some(0), // 0 = 未使用
-            _ => false,
-        };
-
-        if !token_valid {
-            drop(lock);
-            transport::send(stream, tk, &[STATUS_ERR])
-                .await
-                .map_err(|e| e.to_string())?;
-            return Err("invalid create token".into());
-        }
-
         let room_port = (0..MAX_ROOM_PROCESSES)
             .filter_map(|offset| room_port_base.checked_add(offset))
             .find(|candidate| lock.values().all(|info| info.port != *candidate));
@@ -300,33 +391,64 @@ async fn handle_create_room(
         room_port
     };
 
-    db.insert(token_key.as_bytes(), &[1u8])
-        .map_err(|e| e.to_string())?;
+    capability_record.consumed = true;
+    db.insert(token_key.as_bytes(), &capability_record.encode()?)?;
 
-    let authorization = RoomProcessAuthorization::new(room_id, my_id, identity_pk);
+    let persisted_record = PersistedRoomRecord {
+        room_id,
+        creator: my_id,
+        identity_pk,
+        genesis: genesis.encode(),
+        config_json: config_json.clone(),
+    };
+    if let Err(e) = upsert_persisted_room_record(db, persisted_record) {
+        capability_record.consumed = false;
+        let _ = capability_record
+            .encode()
+            .and_then(|encoded| db.insert(token_key.as_bytes(), &encoded));
+        transport::send(stream, tk, &[STATUS_ERR])
+            .await
+            .map_err(|send_err| send_err.to_string())?;
+        return Err(e);
+    }
+
+    let authorization =
+        RoomProcessAuthorization::new(room_id, my_id, identity_pk, genesis.clone());
     let mut child = match spawn_room_process(room_port, &room_id, &config_json, &authorization) {
         Ok(child) => child,
         Err(e) => {
-            let rollback = db.insert(token_key.as_bytes(), &[0u8]);
+            let record_rollback = remove_persisted_room_record(db, &room_id);
+            capability_record.consumed = false;
+            let rollback = capability_record
+                .encode()
+                .and_then(|encoded| db.insert(token_key.as_bytes(), &encoded));
             transport::send(stream, tk, &[STATUS_ERR])
                 .await
                 .map_err(|send_err| send_err.to_string())?;
-            return match rollback {
-                Ok(()) => Err(e),
-                Err(rollback_err) => Err(format!("{e}; token rollback failed: {rollback_err}")),
+            return match (rollback, record_rollback) {
+                (Ok(()), Ok(())) => Err(e),
+                (token_result, record_result) => Err(format!(
+                    "{e}; rollback failures: token={token_result:?}, record={record_result:?}"
+                )),
             };
         }
     };
     if let Err(e) = wait_for_room_ready(&mut child).await {
         let _ = child.kill();
         let _ = child.wait();
-        let rollback = db.insert(token_key.as_bytes(), &[0u8]);
+        let record_rollback = remove_persisted_room_record(db, &room_id);
+        capability_record.consumed = false;
+        let rollback = capability_record
+            .encode()
+            .and_then(|encoded| db.insert(token_key.as_bytes(), &encoded));
         transport::send(stream, tk, &[STATUS_ERR])
             .await
             .map_err(|send_err| send_err.to_string())?;
-        return match rollback {
-            Ok(()) => Err(e),
-            Err(rollback_err) => Err(format!("{e}; token rollback failed: {rollback_err}")),
+        return match (rollback, record_rollback) {
+            (Ok(()), Ok(())) => Err(e),
+            (token_result, record_result) => Err(format!(
+                "{e}; rollback failures: token={token_result:?}, record={record_result:?}"
+            )),
         };
     }
     {
@@ -335,6 +457,7 @@ async fn handle_create_room(
             room_id,
             RoomInfo {
                 port: room_port,
+                genesis_hash: genesis.hash(),
                 child,
             },
         );
@@ -357,7 +480,7 @@ async fn handle_create_room(
 }
 
 /// 处理查询房间请求（0x11）
-/// 格式: [my_id:32][room_id:32][identity_pk:32][invite_token:16][sig:64]
+/// 格式由 `parse_room_join_wire` 严格解析；旧格式不再接受。
 async fn handle_query_room(
     stream: &mut dyn crate::network::node::AsyncStream,
     tk: &[u8; 32],
@@ -365,45 +488,24 @@ async fn handle_query_room(
     rooms: &Arc<Mutex<HashMap<[u8; 32], RoomInfo>>>,
     tls_fingerprint: [u8; 32],
 ) -> Result<(), String> {
-    if payload.len() < 32 + 32 + 32 + 16 + 64 {
-        transport::send(stream, tk, &[STATUS_ERR])
-            .await
-            .map_err(|e| e.to_string())?;
-        return Err("query_room too short".into());
-    }
-
-    let my_id: [u8; 32] = payload
-        .get(..32)
-        .ok_or("too short")?
-        .try_into()
-        .map_err(|_e| "parse error".to_owned())?;
-    let room_id: [u8; 32] = payload
-        .get(32..64)
-        .ok_or("too short")?
-        .try_into()
-        .map_err(|_e| "parse error".to_owned())?;
-    let identity_pk: [u8; 32] = payload
-        .get(64..96)
-        .ok_or("too short")?
-        .try_into()
-        .map_err(|_e| "parse error".to_owned())?;
-    let invite_token: [u8; 16] = payload
-        .get(96..112)
-        .ok_or("too short")?
-        .try_into()
-        .map_err(|_e| "parse error".to_owned())?;
-    let sig_bytes: [u8; 64] = payload
-        .get(112..176)
-        .ok_or("too short")?
-        .try_into()
-        .map_err(|_e| "parse error".to_owned())?;
+    let request = parse_room_join_wire(payload)?;
+    let my_id = request.peer_id;
+    let room_id = request.room_id;
+    let identity_pk = request.identity_pk;
+    let invite_token = request.invite_token;
 
     if let Err(e) = verify_identity_signature(
         CMD_ROOM_JOIN,
         &my_id,
         &identity_pk,
-        &sig_bytes,
-        &[&my_id, &room_id, &identity_pk, &invite_token],
+        &request.signature,
+        &[
+            &my_id,
+            &room_id,
+            &identity_pk,
+            &invite_token,
+            &request.genesis_hash,
+        ],
     ) {
         transport::send(stream, tk, &[STATUS_ERR])
             .await
@@ -415,7 +517,9 @@ async fn handle_query_room(
     let port = {
         let mut lock = rooms.lock().await;
         prune_exited_rooms(&mut lock);
-        lock.get(&room_id).map(|info| info.port)
+        lock.get(&room_id).and_then(|info| {
+            (info.genesis_hash == request.genesis_hash).then_some(info.port)
+        })
     };
     match port {
         Some(port) => {
@@ -460,9 +564,85 @@ fn test_binary_sibling(current_exe: &std::path::Path) -> Option<std::path::PathB
         return None;
     }
     let profile_dir = deps_dir.parent()?;
-    let exe_name = if cfg!(windows) { "nyarl.exe" } else { "nyarl" };
+    let exe_name = if cfg!(windows) {
+        "nyarl-relay.exe"
+    } else {
+        "nyarl-relay"
+    };
     let candidate = profile_dir.join(exe_name);
     candidate.is_file().then_some(candidate)
+}
+
+async fn restore_persisted_rooms(state: &ManagerState, db: &RelayDb, room_port_base: u16) {
+    let records = match load_persisted_room_records(db) {
+        Ok(records) => records,
+        Err(e) => {
+            eprintln!("[Manager] 无法加载持久化房间记录: {e}");
+            return;
+        }
+    };
+
+    for (index, record) in records
+        .into_iter()
+        .take(usize::from(MAX_ROOM_PROCESSES))
+        .enumerate()
+    {
+        let Ok(offset) = u16::try_from(index) else {
+            break;
+        };
+        let Some(room_port) = room_port_base.checked_add(offset) else {
+            break;
+        };
+        let genesis = match SignedDevelopmentRoomGenesis::decode(&record.genesis) {
+            Ok(genesis) => genesis,
+            Err(error) => {
+                eprintln!("[Manager] 拒绝恢复缺失或无效 Genesis 的房间: {error}");
+                continue;
+            }
+        };
+        let authorization = RoomProcessAuthorization::new(
+            record.room_id,
+            record.creator,
+            record.identity_pk,
+            genesis.clone(),
+        );
+        let mut child = match spawn_room_process(
+            room_port,
+            &record.room_id,
+            &record.config_json,
+            &authorization,
+        ) {
+            Ok(child) => child,
+            Err(e) => {
+                eprintln!(
+                    "[Manager] 恢复房间 {} 失败: {e}",
+                    hex::encode(record.room_id)
+                );
+                continue;
+            }
+        };
+        if let Err(e) = wait_for_room_ready(&mut child).await {
+            let _ = child.kill();
+            let _ = child.wait();
+            eprintln!(
+                "[Manager] 恢复房间 {} 未就绪: {e}",
+                hex::encode(record.room_id)
+            );
+            continue;
+        }
+        state.rooms.lock().await.insert(
+            record.room_id,
+            RoomInfo {
+                port: room_port,
+                genesis_hash: genesis.hash(),
+                child,
+            },
+        );
+        eprintln!(
+            "[Manager] 已恢复房间 {} port={room_port}",
+            hex::encode(record.room_id)
+        );
+    }
 }
 
 /// spawn 房间子进程，通过仅传给直接子进程的环境块传递启动授权，stdout 仅承载 ready 信号。
@@ -514,9 +694,13 @@ async fn wait_for_room_ready(child: &mut std::process::Child) -> Result<(), Stri
 // ── CLI ──
 
 async fn cli_loop(rooms: Arc<Mutex<HashMap<[u8; 32], RoomInfo>>>, db: &RelayDb, port: u16) {
-    let tls_fingerprint = load_relay_tls_identity()
-        .map(|identity| identity.fingerprint())
-        .unwrap_or([0u8; 32]);
+    let tls_fingerprint = match load_relay_tls_identity() {
+        Ok(identity) => identity.fingerprint(),
+        Err(error) => {
+            eprintln!("[CLI] cannot load relay TLS identity: {error}");
+            return;
+        }
+    };
     let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
     let mut buf = String::new();
     loop {
@@ -548,7 +732,9 @@ async fn cli_loop(rooms: Arc<Mutex<HashMap<[u8; 32], RoomInfo>>>, db: &RelayDb, 
                         let items = db.scan_prefix(b"relay:create_token:").unwrap_or_default();
                         let mut count = 0u32;
                         for (_, v) in &items {
-                            if v.len() == 1 && v.first().copied() == Some(0) {
+                            if DevelopmentCreateCapabilityRecord::decode(v)
+                                .is_ok_and(|record| !record.consumed)
+                            {
                                 count = count.saturating_add(1);
                             }
                         }
@@ -561,29 +747,68 @@ async fn cli_loop(rooms: Arc<Mutex<HashMap<[u8; 32], RoomInfo>>>, db: &RelayDb, 
                             let mut generated = Vec::with_capacity(usize::try_from(n).unwrap_or(0));
                             for _ in 0..n {
                                 let mut token = [0u8; 16];
-                                rand::rng().fill_bytes(&mut token);
-                                generated.push(hex::encode(token));
+                                while token.iter().all(|byte| *byte == 0) {
+                                    rand::rng().fill_bytes(&mut token);
+                                }
+                                let issued_at_ms = match crate::room_protocol::unix_time_ms() {
+                                    Ok(now) => now,
+                                    Err(error) => {
+                                        eprintln!("[CLI] cannot issue room capability: {error}");
+                                        break;
+                                    }
+                                };
+                                let Some(expires_at_ms) = issued_at_ms
+                                    .checked_add(DEVELOPMENT_CREATE_CAPABILITY_TTL_MS)
+                                else {
+                                    eprintln!("[CLI] room capability expiry overflow");
+                                    break;
+                                };
+                                let capability = DevelopmentRoomCreateCapability {
+                                    relay_host: "127.0.0.1".to_owned(),
+                                    relay_port: port,
+                                    relay_tls_fingerprint: tls_fingerprint,
+                                    transport_policy: TransportPolicy::DirectLocalOnly,
+                                    issued_at_ms,
+                                    expires_at_ms,
+                                    token,
+                                };
+                                let record = DevelopmentCreateCapabilityRecord {
+                                    capability: capability.clone(),
+                                    consumed: false,
+                                };
                                 let key = format!("relay:create_token:{}", hex::encode(token));
-                                _ = db.insert(key.as_bytes(), &[0u8]);
+                                let encoded = match record.encode() {
+                                    Ok(encoded) => encoded,
+                                    Err(error) => {
+                                        eprintln!("[CLI] cannot encode room capability: {error}");
+                                        break;
+                                    }
+                                };
+                                if let Err(error) = db.insert(key.as_bytes(), &encoded) {
+                                    eprintln!("[CLI] cannot persist room capability: {error}");
+                                    break;
+                                }
+                                let code = match crate::format::format_room_create_code(
+                                    &capability.relay_host,
+                                    capability.relay_port,
+                                    &capability.relay_tls_fingerprint,
+                                    capability.transport_policy,
+                                    capability.issued_at_ms,
+                                    &capability.token,
+                                ) {
+                                    Ok(code) => code,
+                                    Err(error) => {
+                                        eprintln!("[CLI] cannot format room capability: {error}");
+                                        break;
+                                    }
+                                };
+                                generated.push((hex::encode(token), code));
                             }
-                            println!("[CLI] 已生成 {n} 个一次性创建码:");
-                            for token_hex in &generated {
+                            println!("[CLI] 已生成 {} 个一次性创建码:", generated.len());
+                            for (token_hex, code) in &generated {
                                 println!("  token={token_hex}");
-                                let token: [u8; 16] = hex::decode(token_hex)
-                                    .ok()
-                                    .and_then(|v| v.try_into().ok())
-                                    .unwrap_or([0u8; 16]);
-                                println!(
-                                    "  local_code={}",
-                                    crate::format::format_room_create_code(
-                                        "127.0.0.1",
-                                        port,
-                                        &tls_fingerprint,
-                                        &token
-                                    )
-                                );
+                                println!("  local_code={code}");
                             }
-                            println!("[CLI] 外网使用时把 local_code 的 127.0.0.1 替换为服务器地址");
                         } else {
                             println!("[CLI] 用法: gen <1-10000>");
                         }

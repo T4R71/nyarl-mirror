@@ -69,11 +69,56 @@ pub fn open(key: &[u8; 32], data: &[u8]) -> Result<Vec<u8>, PqcError> {
         return Err(PqcError::Crypto("密封数据太短".into()));
     }
     let mut nonce_bytes = [0u8; 24];
-    nonce_bytes.copy_from_slice(data.get(..24).ok_or_else(|| PqcError::Crypto("密封数据太短".into()))?);
+    nonce_bytes.copy_from_slice(
+        data.get(..24)
+            .ok_or_else(|| PqcError::Crypto("密封数据太短".into()))?,
+    );
     let nonce = Nonce::from(nonce_bytes);
     let k = Key::from(*key);
-    let boxed = DryocSecretBox::from_bytes(data.get(24..).ok_or_else(|| PqcError::Crypto("密封数据太短".into()))?)?;
+    let boxed = DryocSecretBox::from_bytes(
+        data.get(24..)
+            .ok_or_else(|| PqcError::Crypto("密封数据太短".into()))?,
+    )?;
     boxed
         .decrypt_to_vec(&nonce, &k)
         .map_err(|e| PqcError::Crypto(format!("解密失败: {e:?}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_seal_open_roundtrip() {
+        let key = [0xAAu8; 32];
+        let plain = b"nyarl sealed box test";
+        let ct = seal(&key, plain);
+        let decrypted = open(&key, &ct).unwrap();
+        assert_eq!(decrypted, plain);
+    }
+
+    #[test]
+    fn test_seal_open_empty() {
+        let key = [0xBBu8; 32];
+        let ct = seal(&key, b"");
+        let decrypted = open(&key, &ct).unwrap();
+        assert!(decrypted.is_empty());
+    }
+
+    #[test]
+    fn test_open_corrupted() {
+        let key = [0xCCu8; 32];
+        let ct = seal(&key, b"secret");
+        let mut corrupted = ct.clone();
+        if let Some(b) = corrupted.get_mut(30) {
+            *b ^= 0x01;
+        }
+        assert!(open(&key, &corrupted).is_err());
+    }
+
+    #[test]
+    fn test_open_too_short() {
+        let key = [0xDDu8; 32];
+        assert!(open(&key, &[0u8; 10]).is_err());
+    }
 }

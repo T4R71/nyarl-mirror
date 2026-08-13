@@ -314,6 +314,4 @@ stored = DryocSecretBox(nonce, machine_bind_key(), blob)
 - `src/auth/time.rs` — 可信时间验证
 - `src/app/lock.rs` — 应用锁定入口与状态衔接
 - `src/crypto/mls_group.rs` — MLS 群组加密
-- `src/crypto/pq_kem.rs` — ML-KEM-1024 封装
-- `src/crypto/file_integrity.rs` — 文件完整性
 - `src/error.rs` — PqcError 枚举

@@ -1,6 +1,7 @@
-use crate::error::PqcError;
-use crate::crypto::prekey::{PreKeyBundle, PreKey};
 use crate::crypto::identity::Identity;
+use crate::crypto::prekey::{PreKey, PreKeyBundle};
+use crate::crypto::ratchet::RatchetRole;
+use crate::error::PqcError;
 use ed25519_dalek::Verifier as _;
 
 use zeroize::Zeroizing;
@@ -8,9 +9,12 @@ use zeroize::Zeroizing;
 pub struct HandshakeResult {
     pub root_key: Zeroizing<[u8; 32]>,
     pub chain_key: Zeroizing<[u8; 32]>,
+    pub role: RatchetRole,
     pub our_ratchet_sk: Zeroizing<[u8; 32]>,
     pub our_ratchet_pk: [u8; 32],
     pub peer_ratchet_pk: [u8; 32],
+    pub our_pq_dk: Zeroizing<Vec<u8>>,
+    pub peer_pq_pk: Vec<u8>,
     pub initial_message: Vec<u8>,
 }
 
@@ -32,7 +36,8 @@ pub fn initiate_handshake(
     verify_payload.extend_from_slice(&bundle.nonce);
     let sig = ed25519_dalek::Signature::from_slice(&bundle.signature)
         .map_err(|_e| PqcError::Handshake("invalid prekey signature".into()))?;
-    peer_identity_pk.verify(&verify_payload, &sig)
+    peer_identity_pk
+        .verify(&verify_payload, &sig)
         .map_err(|_e| PqcError::Handshake("prekey signature verification failed".into()))?;
 
     let now = std::time::SystemTime::now()
@@ -62,8 +67,11 @@ pub fn initiate_handshake(
 
     let our_ratchet_sk = crate::crypto::random_x25519_scalar();
     let our_ratchet_pk = crate::crypto::x25519_pk_from_sk(&our_ratchet_sk);
+    let (our_pq_dk, our_pq_pk) = crate::crypto::pq_kem::pq_generate_keypair()?;
+    let our_pq_pk_len = u16::try_from(our_pq_pk.len())
+        .map_err(|_e| PqcError::Handshake("ratchet PQ public key too large".into()))?;
 
-    // 构建签名载荷：identity_pk || eph_pk || prekey_id || ct_kem_len || ct_kem || ratchet_pk
+    // Signed payload includes both classical and PQ ratchet public keys.
     let identity_pk_bytes = our_identity.verifying_key.as_bytes();
     let mut sig_payload = Vec::new();
     sig_payload.extend_from_slice(identity_pk_bytes);
@@ -73,9 +81,12 @@ pub fn initiate_handshake(
     sig_payload.extend_from_slice(&ct_len.to_le_bytes());
     sig_payload.extend_from_slice(ct_kem.as_slice());
     sig_payload.extend_from_slice(&our_ratchet_pk);
+    sig_payload.extend_from_slice(&our_pq_pk_len.to_le_bytes());
+    sig_payload.extend_from_slice(&our_pq_pk);
     let signature = our_identity.sign(&sig_payload);
 
-    // 消息格式: [identity_pk:32][eph_pk:32][prekey_id:4][ct_kem_len:2][ct_kem:N][ratchet_pk:32][sig_len:2][signature:64]
+    // [identity_pk:32][eph_pk:32][prekey_id:4][ct_kem_len:2][ct_kem:N]
+    // [ratchet_pk:32][ratchet_pq_pk_len:2][ratchet_pq_pk:N][sig_len:2][signature:64]
     let mut initial_message = Vec::new();
     initial_message.extend_from_slice(identity_pk_bytes);
     initial_message.extend_from_slice(&eph_pk.to_bytes());
@@ -83,13 +94,25 @@ pub fn initiate_handshake(
     initial_message.extend_from_slice(&ct_len.to_le_bytes());
     initial_message.extend_from_slice(ct_kem.as_slice());
     initial_message.extend_from_slice(&our_ratchet_pk);
+    initial_message.extend_from_slice(&our_pq_pk_len.to_le_bytes());
+    initial_message.extend_from_slice(&our_pq_pk);
     let sig_bytes = signature.to_bytes();
     initial_message.extend_from_slice(&u16::try_from(sig_bytes.len()).unwrap_or(0).to_le_bytes());
     initial_message.extend_from_slice(&sig_bytes);
 
     // 发起方此时还不知道对端的棘轮公钥，将在收到首条消息时通过 DH 棘轮更新
     // 设置 peer_ratchet_pk 为全零，RatchetState::decrypt 中检测到变化时会触发首次 DH 计算
-    Ok(HandshakeResult { root_key, chain_key, our_ratchet_sk, our_ratchet_pk, peer_ratchet_pk: [0u8; 32], initial_message })
+    Ok(HandshakeResult {
+        root_key,
+        chain_key,
+        role: RatchetRole::Initiator,
+        our_ratchet_sk,
+        our_ratchet_pk,
+        peer_ratchet_pk: [0u8; 32],
+        our_pq_dk,
+        peer_pq_pk: bundle.mlkem_public.clone(),
+        initial_message,
+    })
 }
 
 /// # 错误
@@ -101,11 +124,16 @@ pub fn complete_handshake(
     prekey: &PreKey,
     initiator_pk: &ed25519_dalek::VerifyingKey,
 ) -> Result<HandshakeResult, PqcError> {
-    // 消息格式: [identity_pk:32][eph_pk:32][prekey_id:4][ct_kem_len:2][ct_kem:N][ratchet_pk:32][sig_len:2][signature:64]
+    // [identity_pk:32][eph_pk:32][prekey_id:4][ct_kem_len:2][ct_kem:N]
+    // [ratchet_pk:32][ratchet_pq_pk_len:2][ratchet_pq_pk:N][sig_len:2][signature:64]
     let mut pos: usize = 0;
 
     let msg_identity_pk_bytes: [u8; 32] = handshake_msg
-        .get(pos..pos.checked_add(32).ok_or_else(|| PqcError::Handshake("pos overflow".into()))?)
+        .get(
+            pos..pos
+                .checked_add(32)
+                .ok_or_else(|| PqcError::Handshake("pos overflow".into()))?,
+        )
         .ok_or_else(|| PqcError::Handshake("handshake truncated".into()))?
         .try_into()
         .map_err(|_e| PqcError::Handshake("failed to parse identity pk".into()))?;
@@ -113,62 +141,137 @@ pub fn complete_handshake(
     if msg_identity_pk_bytes != *initiator_pk.as_bytes() {
         return Err(PqcError::Handshake("identity pk mismatch".into()));
     }
-    pos = pos.checked_add(32).ok_or_else(|| PqcError::Handshake("pos overflow".into()))?;
+    pos = pos
+        .checked_add(32)
+        .ok_or_else(|| PqcError::Handshake("pos overflow".into()))?;
 
     let eph_pk_bytes: [u8; 32] = handshake_msg
-        .get(pos..pos.checked_add(32).ok_or_else(|| PqcError::Handshake("pos overflow".into()))?)
+        .get(
+            pos..pos
+                .checked_add(32)
+                .ok_or_else(|| PqcError::Handshake("pos overflow".into()))?,
+        )
         .ok_or_else(|| PqcError::Handshake("handshake truncated".into()))?
         .try_into()
         .map_err(|_e| PqcError::Handshake("failed to parse eph pk".into()))?;
-    pos = pos.checked_add(32).ok_or_else(|| PqcError::Handshake("pos overflow".into()))?;
+    pos = pos
+        .checked_add(32)
+        .ok_or_else(|| PqcError::Handshake("pos overflow".into()))?;
 
-    let prekey_id = u32::from_le_bytes(handshake_msg
-        .get(pos..pos.checked_add(4).ok_or_else(|| PqcError::Handshake("pos overflow".into()))?)
-        .ok_or_else(|| PqcError::Handshake("handshake truncated".into()))?
-        .try_into()
-        .map_err(|_e| PqcError::Handshake("failed to parse prekey id".into()))?);
-    pos = pos.checked_add(4).ok_or_else(|| PqcError::Handshake("pos overflow".into()))?;
+    let prekey_id = u32::from_le_bytes(
+        handshake_msg
+            .get(
+                pos..pos
+                    .checked_add(4)
+                    .ok_or_else(|| PqcError::Handshake("pos overflow".into()))?,
+            )
+            .ok_or_else(|| PqcError::Handshake("handshake truncated".into()))?
+            .try_into()
+            .map_err(|_e| PqcError::Handshake("failed to parse prekey id".into()))?,
+    );
+    pos = pos
+        .checked_add(4)
+        .ok_or_else(|| PqcError::Handshake("pos overflow".into()))?;
 
-    let ct_kem_len = usize::from(u16::from_le_bytes(handshake_msg
-        .get(pos..pos.checked_add(2).ok_or_else(|| PqcError::Handshake("pos overflow".into()))?)
-        .ok_or_else(|| PqcError::Handshake("handshake truncated".into()))?
-        .try_into()
-        .map_err(|_e| PqcError::Handshake("failed to parse KEM ct len".into()))?));
-    pos = pos.checked_add(2).ok_or_else(|| PqcError::Handshake("pos overflow".into()))?;
+    let ct_kem_len = usize::from(u16::from_le_bytes(
+        handshake_msg
+            .get(
+                pos..pos
+                    .checked_add(2)
+                    .ok_or_else(|| PqcError::Handshake("pos overflow".into()))?,
+            )
+            .ok_or_else(|| PqcError::Handshake("handshake truncated".into()))?
+            .try_into()
+            .map_err(|_e| PqcError::Handshake("failed to parse KEM ct len".into()))?,
+    ));
+    pos = pos
+        .checked_add(2)
+        .ok_or_else(|| PqcError::Handshake("pos overflow".into()))?;
 
-    let ct_kem_end = pos.checked_add(ct_kem_len).ok_or_else(|| PqcError::Handshake("pos overflow".into()))?;
-    if ct_kem_end.checked_add(32 + 2 + 64).is_none_or(|total_end| total_end > handshake_msg.len()) {
+    let ct_kem_end = pos
+        .checked_add(ct_kem_len)
+        .ok_or_else(|| PqcError::Handshake("pos overflow".into()))?;
+    if ct_kem_end
+        .checked_add(32 + 2 + 1 + 2 + 64)
+        .is_none_or(|total_end| total_end > handshake_msg.len())
+    {
         return Err(PqcError::Handshake("incomplete handshake message".into()));
     }
-    let ct_kem = handshake_msg.get(pos..ct_kem_end)
+    let ct_kem = handshake_msg
+        .get(pos..ct_kem_end)
         .ok_or_else(|| PqcError::Handshake("handshake truncated".into()))?;
-    pos = pos.checked_add(ct_kem_len).ok_or_else(|| PqcError::Handshake("pos overflow".into()))?;
+    pos = pos
+        .checked_add(ct_kem_len)
+        .ok_or_else(|| PqcError::Handshake("pos overflow".into()))?;
 
     let peer_ratchet_pk: [u8; 32] = handshake_msg
-        .get(pos..pos.checked_add(32).ok_or_else(|| PqcError::Handshake("pos overflow".into()))?)
+        .get(
+            pos..pos
+                .checked_add(32)
+                .ok_or_else(|| PqcError::Handshake("pos overflow".into()))?,
+        )
         .ok_or_else(|| PqcError::Handshake("handshake truncated".into()))?
         .try_into()
         .map_err(|_e| PqcError::Handshake("failed to parse ratchet pk".into()))?;
-    pos = pos.checked_add(32).ok_or_else(|| PqcError::Handshake("pos overflow".into()))?;
+    pos = pos
+        .checked_add(32)
+        .ok_or_else(|| PqcError::Handshake("pos overflow".into()))?;
 
-    let sig_len = usize::from(u16::from_le_bytes(handshake_msg
-        .get(pos..pos.checked_add(2).ok_or_else(|| PqcError::Handshake("pos overflow".into()))?)
-        .ok_or_else(|| PqcError::Handshake("handshake truncated".into()))?
-        .try_into()
-        .map_err(|_e| PqcError::Handshake("failed to parse sig len".into()))?));
-    pos = pos.checked_add(2).ok_or_else(|| PqcError::Handshake("pos overflow".into()))?;
+    let peer_pq_pk_len = usize::from(u16::from_le_bytes(
+        handshake_msg
+            .get(
+                pos..pos
+                    .checked_add(2)
+                    .ok_or_else(|| PqcError::Handshake("pos overflow".into()))?,
+            )
+            .ok_or_else(|| PqcError::Handshake("handshake truncated".into()))?
+            .try_into()
+            .map_err(|_e| PqcError::Handshake("failed to parse PQ key len".into()))?,
+    ));
+    pos = pos
+        .checked_add(2)
+        .ok_or_else(|| PqcError::Handshake("pos overflow".into()))?;
+    if peer_pq_pk_len == 0 {
+        return Err(PqcError::Handshake("empty ratchet PQ public key".into()));
+    }
+    let peer_pq_pk_end = pos
+        .checked_add(peer_pq_pk_len)
+        .ok_or_else(|| PqcError::Handshake("pos overflow".into()))?;
+    let peer_pq_pk = handshake_msg
+        .get(pos..peer_pq_pk_end)
+        .ok_or_else(|| PqcError::Handshake("ratchet PQ public key truncated".into()))?
+        .to_vec();
+    pos = peer_pq_pk_end;
 
-    let sig_end = pos.checked_add(sig_len).ok_or_else(|| PqcError::Handshake("pos overflow".into()))?;
-    if sig_end > handshake_msg.len() {
+    let sig_len = usize::from(u16::from_le_bytes(
+        handshake_msg
+            .get(
+                pos..pos
+                    .checked_add(2)
+                    .ok_or_else(|| PqcError::Handshake("pos overflow".into()))?,
+            )
+            .ok_or_else(|| PqcError::Handshake("handshake truncated".into()))?
+            .try_into()
+            .map_err(|_e| PqcError::Handshake("failed to parse sig len".into()))?,
+    ));
+    pos = pos
+        .checked_add(2)
+        .ok_or_else(|| PqcError::Handshake("pos overflow".into()))?;
+
+    let sig_end = pos
+        .checked_add(sig_len)
+        .ok_or_else(|| PqcError::Handshake("pos overflow".into()))?;
+    if sig_end != handshake_msg.len() {
         return Err(PqcError::Handshake("incomplete signature".into()));
     }
     let signature = ed25519_dalek::Signature::from_slice(
-        handshake_msg.get(pos..sig_end)
-            .ok_or_else(|| PqcError::Handshake("handshake truncated".into()))?
+        handshake_msg
+            .get(pos..sig_end)
+            .ok_or_else(|| PqcError::Handshake("handshake truncated".into()))?,
     )
-        .map_err(|_e| PqcError::Handshake("failed to parse signature".into()))?;
+    .map_err(|_e| PqcError::Handshake("failed to parse signature".into()))?;
 
-    // 验证签名: identity_pk || eph_pk || prekey_id || ct_kem_len || ct_kem || ratchet_pk
+    // Verify the exact signed handshake transcript.
     let mut sig_payload = Vec::new();
     sig_payload.extend_from_slice(&msg_identity_pk_bytes);
     sig_payload.extend_from_slice(&eph_pk_bytes);
@@ -176,7 +279,14 @@ pub fn complete_handshake(
     sig_payload.extend_from_slice(&u16::try_from(ct_kem_len).unwrap_or(0).to_le_bytes());
     sig_payload.extend_from_slice(ct_kem);
     sig_payload.extend_from_slice(&peer_ratchet_pk);
-    initiator_pk.verify(&sig_payload, &signature)
+    sig_payload.extend_from_slice(
+        &u16::try_from(peer_pq_pk_len)
+            .map_err(|_e| PqcError::Handshake("ratchet PQ public key too large".into()))?
+            .to_le_bytes(),
+    );
+    sig_payload.extend_from_slice(&peer_pq_pk);
+    initiator_pk
+        .verify(&sig_payload, &signature)
         .map_err(|_e| PqcError::Handshake("handshake signature verification failed".into()))?;
 
     // 检查 PreKey 是否过期（1 小时有效期）
@@ -205,7 +315,17 @@ pub fn complete_handshake(
     let our_ratchet_sk = crate::crypto::random_x25519_scalar();
     let our_ratchet_pk = crate::crypto::x25519_pk_from_sk(&our_ratchet_sk);
 
-    Ok(HandshakeResult { root_key, chain_key, our_ratchet_sk, our_ratchet_pk, peer_ratchet_pk, initial_message: Vec::new() })
+    Ok(HandshakeResult {
+        root_key,
+        chain_key,
+        role: RatchetRole::Responder,
+        our_ratchet_sk,
+        our_ratchet_pk,
+        peer_ratchet_pk,
+        our_pq_dk: Zeroizing::new(prekey.mlkem_secret.as_slice().to_vec()),
+        peer_pq_pk,
+        initial_message: Vec::new(),
+    })
 }
 
 #[cfg(test)]
@@ -226,11 +346,7 @@ mod tests {
         let (bundle, prekey) = pool.take_bundle(&bob_id).unwrap();
 
         // Alice 发起握手
-        let init_result = initiate_handshake(
-            &alice_id,
-            &bob_id.verifying_key,
-            &bundle,
-        ).unwrap();
+        let init_result = initiate_handshake(&alice_id, &bob_id.verifying_key, &bundle).unwrap();
 
         // Bob 完成握手
         let complete_result = complete_handshake(
@@ -238,11 +354,18 @@ mod tests {
             &bob_id,
             &prekey,
             &alice_id.verifying_key,
-        ).unwrap();
+        )
+        .unwrap();
 
         // 双方应协商出相同的 root_key
         assert_eq!(*init_result.root_key, *complete_result.root_key);
         assert_eq!(*init_result.chain_key, *complete_result.chain_key);
+        assert_eq!(init_result.role, RatchetRole::Initiator);
+        assert_eq!(complete_result.role, RatchetRole::Responder);
+        assert_eq!(init_result.peer_pq_pk, prekey.mlkem_public);
+        assert!(!complete_result.peer_pq_pk.is_empty());
+        assert_eq!(init_result.our_pq_dk.len(), 64);
+        assert_eq!(complete_result.our_pq_dk.len(), 64);
     }
 
     #[test]

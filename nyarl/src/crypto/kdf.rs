@@ -13,6 +13,16 @@ pub const ROOM_MSG_INFO_LABEL: &[u8] = b"nyarl-room-msg-v1";
 /// MLS 房间 PQ 棘轮派生标签
 pub const ROOM_RATCHET_INFO_LABEL: &[u8] = b"nyarl-room-ratchet-v1";
 
+const DATA_KEY_INFO_LABEL: &[u8] = b"nyarl-data-key-v3";
+const LOGIN_VERIFIER_INFO_LABEL: &[u8] = b"nyarl-login-verifier-v3";
+const LOGIN_PASSPHRASE_FACTOR_INFO_LABEL: &[u8] = b"nyarl-login-passphrase-factor-v1";
+const LOGIN_DEVICE_BOUND_SEED_INFO_LABEL: &[u8] = b"nyarl-login-device-bound-seed-v1";
+const ROOM_TRANSPORT_POLICY_INFO_LABEL: &[u8] = b"nyarl-room-transport-policy-v1";
+const LEGACY_CONFIG_KEY_INFO_PREFIX: &[u8] = b"nyarl-config-v4:";
+const CONFIG_STORAGE_KEY_INFO_PREFIX: &[u8] = b"nyarl-config-storage-key-v1:";
+
+pub(crate) type LoginSubkeys = (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>);
+
 /// HKDF-SHA256 扩展：从主密钥派生长度为 `key_len` 的派生密钥
 ///
 /// `info` 用作上下文分离，防止不同用途的密钥产生关联
@@ -68,7 +78,10 @@ pub fn derive_room_message_key(
     epoch_id: &[u8],
     counter: u32,
 ) -> Result<Zeroizing<[u8; 32]>, PqcError> {
-    let cap = epoch_id.len().saturating_add(4).saturating_add(ROOM_MSG_INFO_LABEL.len());
+    let cap = epoch_id
+        .len()
+        .saturating_add(4)
+        .saturating_add(ROOM_MSG_INFO_LABEL.len());
     let mut info = Vec::with_capacity(cap);
     info.extend_from_slice(epoch_id);
     info.extend_from_slice(&counter.to_le_bytes());
@@ -105,6 +118,134 @@ pub fn hkdf_expand_salted_into(
     hkdf.expand(info, output)
         .map_err(|_e| PqcError::Crypto("HKDF expand 失败".into()))?;
     Ok(())
+}
+
+/// Derive the local data key from an identity seed.
+///
+/// # Errors
+///
+/// Returns an error when HKDF expansion fails.
+pub fn derive_data_key(identity_seed: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, PqcError> {
+    let mut data_key = Zeroizing::new([0u8; 32]);
+    hkdf_expand_into(identity_seed, DATA_KEY_INFO_LABEL, data_key.as_mut())?;
+    Ok(data_key)
+}
+
+fn config_key_info(prefix: &[u8], hostname: &[u8]) -> Result<Vec<u8>, PqcError> {
+    if hostname.is_empty() {
+        return Err(PqcError::Crypto(
+            "configuration key hostname is empty".into(),
+        ));
+    }
+    let capacity = prefix
+        .len()
+        .checked_add(hostname.len())
+        .ok_or_else(|| PqcError::Crypto("configuration key context is too large".into()))?;
+    let mut info = Vec::with_capacity(capacity);
+    info.extend_from_slice(prefix);
+    info.extend_from_slice(hostname);
+    Ok(info)
+}
+
+/// Derive the key used by the legacy fail-open configuration API.
+///
+/// This helper preserves the existing on-disk key derivation until all callers
+/// move atomically to the strict configuration API.
+///
+/// # Errors
+///
+/// Returns an error when the hostname context is invalid or HKDF fails.
+pub(crate) fn derive_legacy_config_key(
+    data_key: &[u8; 32],
+    hostname: &[u8],
+) -> Result<Zeroizing<[u8; 32]>, PqcError> {
+    let info = config_key_info(LEGACY_CONFIG_KEY_INFO_PREFIX, hostname)?;
+    let mut config_key = Zeroizing::new([0u8; 32]);
+    hkdf_expand_into(data_key, &info, config_key.as_mut())?;
+    Ok(config_key)
+}
+
+/// Derive the authenticated key for the strict configuration record.
+///
+/// A fresh per-record salt prevents two persisted versions of the same
+/// configuration from sharing an encryption key. The hostname remains part of
+/// the established machine-binding context.
+///
+/// # Errors
+///
+/// Returns an error when the hostname context is invalid or HKDF fails.
+pub(crate) fn derive_config_storage_key(
+    data_key: &[u8; 32],
+    salt: &[u8; 16],
+    hostname: &[u8],
+) -> Result<Zeroizing<[u8; 32]>, PqcError> {
+    let info = config_key_info(CONFIG_STORAGE_KEY_INFO_PREFIX, hostname)?;
+    let mut config_key = Zeroizing::new([0u8; 32]);
+    hkdf_expand_salted_into(data_key, salt, &info, config_key.as_mut())?;
+    Ok(config_key)
+}
+
+/// Split the Argon2id login output into an authentication verifier and a
+/// passphrase factor used only for device-bound seed wrapping.
+///
+/// # Errors
+///
+/// Returns an error when HKDF expansion fails.
+pub(crate) fn derive_login_subkeys(base_key: &[u8; 32]) -> Result<LoginSubkeys, PqcError> {
+    let mut verifier = Zeroizing::new([0u8; 32]);
+    let mut passphrase_factor = Zeroizing::new([0u8; 32]);
+    hkdf_expand_into(base_key, LOGIN_VERIFIER_INFO_LABEL, verifier.as_mut())?;
+    hkdf_expand_into(
+        base_key,
+        LOGIN_PASSPHRASE_FACTOR_INFO_LABEL,
+        passphrase_factor.as_mut(),
+    )?;
+    Ok((verifier, passphrase_factor))
+}
+
+/// Combine the application passphrase factor with a TPM-protected random
+/// device secret. Neither factor alone can derive the identity-seed wrap key.
+///
+/// # Errors
+///
+/// Returns an error when HKDF expansion fails.
+pub(crate) fn derive_device_bound_login_seed_key(
+    passphrase_factor: &[u8; 32],
+    device_secret: &[u8; 32],
+) -> Result<Zeroizing<[u8; 32]>, PqcError> {
+    let mut seed_wrap_key = Zeroizing::new([0u8; 32]);
+    hkdf_expand_salted_into(
+        passphrase_factor,
+        device_secret,
+        LOGIN_DEVICE_BOUND_SEED_INFO_LABEL,
+        seed_wrap_key.as_mut(),
+    )?;
+    Ok(seed_wrap_key)
+}
+
+/// Derive the authenticated-storage key for one room's transport policy.
+///
+/// The room identifier is part of the HKDF context so a policy record cannot
+/// be copied between rooms without authentication failing.
+///
+/// # Errors
+///
+/// Returns an error when HKDF expansion fails.
+pub(crate) fn derive_room_transport_policy_key(
+    data_key: &[u8; 32],
+    room_id: &[u8; 32],
+) -> Result<Zeroizing<[u8; 32]>, PqcError> {
+    let mut info = Vec::with_capacity(
+        ROOM_TRANSPORT_POLICY_INFO_LABEL
+            .len()
+            .saturating_add(room_id.len()),
+    );
+    info.extend_from_slice(ROOM_TRANSPORT_POLICY_INFO_LABEL);
+    info.extend_from_slice(room_id);
+
+    let mut policy_key = Zeroizing::new([0u8; 32]);
+    hkdf_expand_into(data_key, &info, policy_key.as_mut())?;
+    Ok(policy_key)
 }
 
 /// `派生传输层加密密钥：BLAKE2b(shared_secret` || "nyarl-transport-v1")
@@ -180,6 +321,58 @@ mod tests {
         let k_a = hkdf_expand_32(&master, b"domain-a").unwrap();
         let k_b = hkdf_expand_32(&master, b"domain-b").unwrap();
         assert_ne!(k_a, k_b, "不同 info 应产生不同密钥");
+    }
+
+    #[test]
+    fn login_seed_key_requires_both_factors() {
+        let passphrase_factor = [0x31; 32];
+        let device_secret = [0x72; 32];
+        let key = derive_device_bound_login_seed_key(&passphrase_factor, &device_secret).unwrap();
+        let changed_passphrase =
+            derive_device_bound_login_seed_key(&[0x32; 32], &device_secret).unwrap();
+        let changed_device =
+            derive_device_bound_login_seed_key(&passphrase_factor, &[0x73; 32]).unwrap();
+
+        assert_ne!(*key, *changed_passphrase);
+        assert_ne!(*key, *changed_device);
+    }
+
+    #[test]
+    fn room_transport_policy_key_is_room_scoped() {
+        let data_key = [0x91; 32];
+        let room_a = [0xA1; 32];
+        let room_b = [0xB2; 32];
+
+        let key_a = derive_room_transport_policy_key(&data_key, &room_a).unwrap();
+        let key_b = derive_room_transport_policy_key(&data_key, &room_b).unwrap();
+
+        assert_ne!(*key_a, *key_b);
+    }
+
+    #[test]
+    fn config_storage_key_is_salt_and_host_scoped() {
+        let data_key = [0x45; 32];
+        let salt_a = [0x11; 16];
+        let salt_b = [0x22; 16];
+
+        let key_a = derive_config_storage_key(&data_key, &salt_a, b"host-a").unwrap();
+        let key_b = derive_config_storage_key(&data_key, &salt_b, b"host-a").unwrap();
+        let key_c = derive_config_storage_key(&data_key, &salt_a, b"host-b").unwrap();
+
+        assert_ne!(*key_a, *key_b);
+        assert_ne!(*key_a, *key_c);
+        assert!(derive_config_storage_key(&data_key, &salt_a, b"").is_err());
+    }
+
+    #[test]
+    fn legacy_config_key_remains_deterministic_and_host_scoped() {
+        let data_key = [0x56; 32];
+        let key_a = derive_legacy_config_key(&data_key, b"host-a").unwrap();
+        let key_b = derive_legacy_config_key(&data_key, b"host-a").unwrap();
+        let key_c = derive_legacy_config_key(&data_key, b"host-b").unwrap();
+
+        assert_eq!(*key_a, *key_b);
+        assert_ne!(*key_a, *key_c);
     }
 
     #[test]

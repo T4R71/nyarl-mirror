@@ -44,14 +44,22 @@ use crate::process::{nyarl_bin_path, open_relay_db, CMD_ROOM_JOIN, STATUS_ERR, S
 use crate::relay::{
     ecdh_handshake, file_delete, file_download, file_list, file_resume, file_upload_data,
     file_upload_done, file_upload_init, generate_identity, invite_gen, recv_frame, recv_raw_msg,
-    relay_create_room, relay_create_room_with_config, relay_query_room, room_create, room_join,
-    room_send_msg, send_frame, sign, sign_relay_command, AnyStream, DriverStream,
+    register_create_capability, registered_create_capability, relay_create_room,
+    relay_create_room_with_config, relay_query_room, room_create, room_join, room_send_msg,
+    send_frame, sign, sign_relay_command, AnyStream, DriverStream,
 };
 use blake2::Digest;
 use nyarl::format::{format_room_create_code, format_room_invite_code, parse_room_invite};
 use nyarl::network::tls::{
-    connect_tls_pinned, format_fingerprint_hex, Fingerprint, TlsCertIdentity,
+    connect_tls_pinned, Fingerprint, TlsCertIdentity,
 };
+use nyarl::room_protocol::{
+    DevelopmentCreateCapabilityRecord, DevelopmentRoomCreateCapability,
+    DevelopmentRoomGenesisCore, DevelopmentRoomInvite, DevelopmentRoomInviteCore,
+    ParsedRoomCode, SignedDevelopmentRoomGenesis, DEVELOPMENT_CREATE_CAPABILITY_TTL_MS,
+    DEVELOPMENT_INVITE_TTL_MS,
+};
+use nyarl::store::config::TransportPolicy;
 use rand::RngCore;
 use sha2::{Digest as Sha2Digest, Sha256};
 
@@ -221,7 +229,7 @@ async fn start_relay_with_env(
         .copied()
         .map(|token| (token, vec![0u8]))
         .collect::<Vec<_>>();
-    start_relay_with_token_values_and_env(port, &token_values, env).await
+    start_relay_with_token_values_and_env_impl(port, &token_values, env, true).await
 }
 
 async fn start_relay_with_token_values(
@@ -236,18 +244,49 @@ async fn start_relay_with_token_values_and_env(
     tokens: &[([u8; 16], Vec<u8>)],
     env: &[(&str, &str)],
 ) -> Result<RelayInstance, String> {
+    start_relay_with_token_values_and_env_impl(port, tokens, env, false).await
+}
+
+async fn start_relay_with_token_values_and_env_impl(
+    port: u16,
+    tokens: &[([u8; 16], Vec<u8>)],
+    env: &[(&str, &str)],
+    seed_strict_records: bool,
+) -> Result<RelayInstance, String> {
     let dir = format!("tmp_r{port}");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
     ensure_relay_tls_identity(&dir)?;
+    let fingerprint = read_relay_fingerprint(&dir)?;
 
     let conf_path = write_test_config(&dir, port, "relay-server")?;
 
     let db_sub = format!("{dir}/relay-manager-data");
     let db = open_relay_db(&db_sub)?;
     for (token, value) in tokens {
+        let issued_at_ms = nyarl::room_protocol::unix_time_ms()?;
+        let capability = DevelopmentRoomCreateCapability {
+            relay_host: "127.0.0.1".to_owned(),
+            relay_port: port,
+            relay_tls_fingerprint: fingerprint,
+            transport_policy: TransportPolicy::DirectLocalOnly,
+            issued_at_ms,
+            expires_at_ms: issued_at_ms
+                .checked_add(DEVELOPMENT_CREATE_CAPABILITY_TTL_MS)
+                .ok_or_else(|| "driver capability expiry overflow".to_owned())?,
+            token: *token,
+        };
+        register_create_capability(capability.clone())?;
         let k = format!("relay:create_token:{}", hex::encode(token));
-        db.insert(k.as_bytes(), value)?;
+        if seed_strict_records {
+            let record = DevelopmentCreateCapabilityRecord {
+                capability,
+                consumed: false,
+            };
+            db.insert(k.as_bytes(), &record.encode()?)?;
+        } else {
+            db.insert(k.as_bytes(), value)?;
+        }
     }
     drop(db);
 
@@ -519,136 +558,25 @@ pub mod a_startup {
             let _ = output.status.code();
             Ok::<_, String>(())
         });
-    }
-}
 
-/// 启动 nyarl cli，发送命令列表，返回 stdout（末尾自动加 quit）
-async fn cli_cmd(port: u16, commands: &[&str]) -> Result<String, String> {
-    let dir = format!("tmp_cli_{port}");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
-    let conf_path = write_test_config(&dir, port, "direct")?;
-    std::fs::create_dir_all(format!("{dir}/nyarl-data-{port}"))
-        .map_err(|e| format!("mkdir data: {e}"))?;
-
-    let bin = nyarl_bin_path();
-    let input = commands.join("\n") + "\nquit\n";
-
-    let mut child = tokio::process::Command::new(&bin)
-        .args(["cli"])
-        .current_dir(&dir)
-        .env("NYARL_CONF", config_env_value(&conf_path))
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("spawn: {e}"))?;
-
-    {
-        use tokio::io::AsyncWriteExt;
-        if let Some(ref mut stdin) = child.stdin {
-            stdin
-                .write_all(input.as_bytes())
-                .await
-                .map_err(|e| format!("write: {e}"))?;
-            stdin.flush().await.map_err(|e| format!("flush: {e}"))?;
-        }
-    }
-
-    let output = child
-        .wait_with_output()
-        .await
-        .map_err(|e| format!("wait: {e}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    let _ = std::fs::remove_dir_all(&dir);
-    if !output.status.success() {
-        return Err(format!("exit={:?} stderr={}", output.status.code(), stderr));
-    }
-    Ok(stdout)
-}
-
-pub mod b_cli {
-    use super::*;
-    pub async fn run(results: Results) {
-        println!("\n=== 二、CLI 本地操作 ===");
-        test!(results, "B1 CLI 启动与退出", async {
-            let out = cli_cmd(53001, &[]).await?;
-            if !out.contains("Nyarl CLI") {
-                return Err("no startup banner".into());
+        test!(results, "A3 客户端调试 CLI 已禁用", async {
+            let port = alloc_port();
+            let dir = format!("tmp_no_client_cli_{port}");
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
+            let output = std::process::Command::new(crate::process::nyarl_bin_path())
+                .arg("cli")
+                .current_dir(&dir)
+                .output()
+                .map_err(|e| format!("execute: {e}"))?;
+            let _ = std::fs::remove_dir_all(&dir);
+            if output.status.success() {
+                return Err("client debug CLI was accepted".into());
             }
-            Ok::<_, String>(())
-        });
-        test!(results, "B2 status 命令", async {
-            let out = cli_cmd(53002, &["status"]).await?;
-            if !out.contains("Identity") && !out.contains("PeerID") {
-                return Err("status missing identity".into());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if !stderr.contains("Unsupported command-line arguments") {
+                return Err(format!("unexpected rejection output: {stderr}"));
             }
-            Ok::<_, String>(())
-        });
-        test!(results, "B3 rooms 命令", async {
-            let out = cli_cmd(53003, &["rooms"]).await?;
-            if !out.contains("rooms")
-                && !out.contains("房间")
-                && !out.contains("群组")
-                && !out.contains("local")
-                && !out.contains("本地群组")
-            {
-                return Err("rooms output unexpected".into());
-            }
-            Ok::<_, String>(())
-        });
-        test!(results, "B4 send 消息", async {
-            let out = cli_cmd(53004, &["send hello"]).await?;
-            if !out.contains("Sending") && !out.contains("send") {
-                return Err("send output unexpected".into());
-            }
-            Ok::<_, String>(())
-        });
-        test!(results, "B5 history 命令", async {
-            // 先发消息再看 history
-            let out = cli_cmd(53005, &["send test_msg", "history"]).await?;
-            if !out.contains("test_msg") {
-                return Err("history missing sent msg".into());
-            }
-            Ok::<_, String>(())
-        });
-        test!(results, "B6 无效命令不崩溃", async {
-            let out = cli_cmd(53006, &["nonexistent_cmd_xyz"]).await?;
-            if !out.contains("Unknown") {
-                return Err("should show unknown cmd".into());
-            }
-            Ok::<_, String>(())
-        });
-        test!(results, "B7 room create + switch", async {
-            let out = cli_cmd(53007, &["room create TestRoom", "switch 0"]).await?;
-            if !out.contains("switch") && !out.contains("TestRoom") {
-                return Err("room create/switch failed".into());
-            }
-            Ok::<_, String>(())
-        });
-        test!(results, "B8 多条消息 + history 顺序", async {
-            let out = cli_cmd(53008, &["send msg_a", "send msg_b", "history"]).await?;
-            let a_pos = out.find("msg_a").unwrap_or(usize::MAX);
-            let b_pos = out.find("msg_b").unwrap_or(usize::MAX);
-            if a_pos == usize::MAX || b_pos == usize::MAX {
-                return Err("messages not in history".into());
-            }
-            if a_pos > b_pos {
-                return Err("message order wrong".into());
-            }
-            Ok::<_, String>(())
-        });
-        test!(results, "B9 空 send 不崩溃", async {
-            let out = cli_cmd(53009, &["send"]).await?;
-            if !out.contains("Usage") && !out.contains("send") {
-                return Err("empty send should show usage".into());
-            }
-            Ok::<_, String>(())
-        });
-        test!(results, "B10 无效 switch 索引", async {
-            let out = cli_cmd(53010, &["switch 999"]).await?;
-            // 不应该崩溃，可能提示或静默
             Ok::<_, String>(())
         });
     }
@@ -701,7 +629,7 @@ pub mod c_relay_manager {
             pid.copy_from_slice(&my_id[..32]);
             let rid = room_id(b'D');
             match relay_create_room(&mut stream, &key, &pid, &rid, &pk, &bad_token).await {
-                Ok(_) => Err::<(), String>(format!("should have failed")),
+                Ok(_) => Err::<(), String>("should have failed".to_string()),
                 Err(_) => Ok(()),
             }
         });
@@ -719,7 +647,7 @@ pub mod c_relay_manager {
                 let (mut s, k) = relay_connect(port).await?;
                 let r1 = relay_create_room(&mut s, &k, &pid, &room_id(b'E'), &pk, &token).await?;
                 if r1 == 0 {
-                    return Err(format!("zero port"));
+                    return Err("zero port".to_string());
                 }
             }
             // 第二次用相同 token → 应该失败
@@ -983,151 +911,135 @@ pub mod c_relay_manager {
             }
             Ok::<_, String>(())
         });
-        test!(results, "C19 ready 等待不阻塞查询且并发创建唯一", async {
-            let port = alloc_port();
-            let token_a = gen_token();
-            let token_b = gen_token();
-            let shared_token = gen_token();
-            let same_room_token_a = gen_token();
-            let same_room_token_b = gen_token();
-            let _relay = start_relay_with_env(
-                port,
-                &[
-                    token_a,
-                    token_b,
-                    shared_token,
-                    same_room_token_a,
-                    same_room_token_b,
-                ],
-                &[("NYARL_TEST_ROOM_READY_DELAY_MS", "1500")],
-            )
-            .await?;
-            let (_seed, pk) = generate_identity();
-            let pid = peer_id_from_pk(&pk);
-            let rid_a = room_id(b'X');
-            let rid_b = room_id(b'Y');
-            let missing = room_id(b'Z');
-            let invite_token = gen_token();
-
-            let create_a = async {
-                let (mut stream, key) = relay_connect(port).await?;
-                relay_create_room(&mut stream, &key, &pid, &rid_a, &pk, &token_a).await
-            };
-            let create_b = async {
-                let (mut stream, key) = relay_connect(port).await?;
-                relay_create_room(&mut stream, &key, &pid, &rid_b, &pk, &token_b).await
-            };
-            let query = async {
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                let started = std::time::Instant::now();
-                let (mut stream, key) = relay_connect(port).await?;
-                let result = relay_query_room(
-                    &mut stream,
-                    &key,
-                    &pid,
-                    &missing,
-                    &pk,
-                    &invite_token,
+        test!(
+            results,
+            "C19 ready 等待不阻塞查询且并发创建唯一",
+            async {
+                let port = alloc_port();
+                let token_a = gen_token();
+                let token_b = gen_token();
+                let shared_token = gen_token();
+                let same_room_token_a = gen_token();
+                let same_room_token_b = gen_token();
+                let _relay = start_relay_with_env(
+                    port,
+                    &[
+                        token_a,
+                        token_b,
+                        shared_token,
+                        same_room_token_a,
+                        same_room_token_b,
+                    ],
+                    &[("NYARL_TEST_ROOM_READY_DELAY_MS", "1500")],
                 )
-                .await;
-                if !matches!(result, Err(ref error) if error.contains("not found")) {
-                    return Err(format!("unexpected query result: {result:?}"));
+                .await?;
+                let (_seed, pk) = generate_identity();
+                let pid = peer_id_from_pk(&pk);
+                let rid_a = room_id(b'X');
+                let rid_b = room_id(b'Y');
+                let missing = room_id(b'Z');
+                let invite_token = gen_token();
+
+                let create_a = async {
+                    let (mut stream, key) = relay_connect(port).await?;
+                    relay_create_room(&mut stream, &key, &pid, &rid_a, &pk, &token_a).await
+                };
+                let create_b = async {
+                    let (mut stream, key) = relay_connect(port).await?;
+                    relay_create_room(&mut stream, &key, &pid, &rid_b, &pk, &token_b).await
+                };
+                let query = async {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    let started = std::time::Instant::now();
+                    let (mut stream, key) = relay_connect(port).await?;
+                    let result =
+                        relay_query_room(&mut stream, &key, &pid, &missing, &pk, &invite_token)
+                            .await;
+                    if !matches!(result, Err(ref error) if error.contains("not found")) {
+                        return Err(format!("unexpected query result: {result:?}"));
+                    }
+                    if started.elapsed() >= std::time::Duration::from_millis(900) {
+                        return Err(format!(
+                            "query blocked by room ready wait for {:?}",
+                            started.elapsed()
+                        ));
+                    }
+                    Ok::<_, String>(())
+                };
+
+                let (port_a, port_b, ()) = tokio::try_join!(create_a, create_b, query)?;
+                if port_a == port_b {
+                    return Err(format!("concurrent rooms reused port {port_a}"));
                 }
-                if started.elapsed() >= std::time::Duration::from_millis(900) {
+
+                let shared_rid_a = room_id(b'U');
+                let shared_rid_b = room_id(b'V');
+                let same_token_a = async {
+                    let (mut stream, key) = relay_connect(port).await?;
+                    relay_create_room(&mut stream, &key, &pid, &shared_rid_a, &pk, &shared_token)
+                        .await
+                };
+                let same_token_b = async {
+                    let (mut stream, key) = relay_connect(port).await?;
+                    relay_create_room(&mut stream, &key, &pid, &shared_rid_b, &pk, &shared_token)
+                        .await
+                };
+                let (same_token_a, same_token_b) = tokio::join!(same_token_a, same_token_b);
+                if usize::from(same_token_a.is_ok()) + usize::from(same_token_b.is_ok()) != 1 {
                     return Err(format!(
-                        "query blocked by room ready wait for {:?}",
-                        started.elapsed()
+                        "same token success count was not one: {same_token_a:?}, {same_token_b:?}"
                     ));
                 }
+
+                let shared_room_id = room_id(b'T');
+                let same_room_a = async {
+                    let (mut stream, key) = relay_connect(port).await?;
+                    relay_create_room(
+                        &mut stream,
+                        &key,
+                        &pid,
+                        &shared_room_id,
+                        &pk,
+                        &same_room_token_a,
+                    )
+                    .await
+                };
+                let same_room_b = async {
+                    let (mut stream, key) = relay_connect(port).await?;
+                    relay_create_room(
+                        &mut stream,
+                        &key,
+                        &pid,
+                        &shared_room_id,
+                        &pk,
+                        &same_room_token_b,
+                    )
+                    .await
+                };
+                let (same_room_a, same_room_b) = tokio::join!(same_room_a, same_room_b);
+                if usize::from(same_room_a.is_ok()) + usize::from(same_room_b.is_ok()) != 1 {
+                    return Err(format!(
+                        "same room success count was not one: {same_room_a:?}, {same_room_b:?}"
+                    ));
+                }
+
+                let (mut duplicate_stream, duplicate_key) = relay_connect(port).await?;
+                if relay_create_room(
+                    &mut duplicate_stream,
+                    &duplicate_key,
+                    &pid,
+                    &room_id(b'W'),
+                    &pk,
+                    &token_a,
+                )
+                .await
+                .is_ok()
+                {
+                    return Err("concurrent create token was reusable".into());
+                }
                 Ok::<_, String>(())
-            };
-
-            let (port_a, port_b, ()) = tokio::try_join!(create_a, create_b, query)?;
-            if port_a == port_b {
-                return Err(format!("concurrent rooms reused port {port_a}"));
             }
-
-            let shared_rid_a = room_id(b'U');
-            let shared_rid_b = room_id(b'V');
-            let same_token_a = async {
-                let (mut stream, key) = relay_connect(port).await?;
-                relay_create_room(
-                    &mut stream,
-                    &key,
-                    &pid,
-                    &shared_rid_a,
-                    &pk,
-                    &shared_token,
-                )
-                .await
-            };
-            let same_token_b = async {
-                let (mut stream, key) = relay_connect(port).await?;
-                relay_create_room(
-                    &mut stream,
-                    &key,
-                    &pid,
-                    &shared_rid_b,
-                    &pk,
-                    &shared_token,
-                )
-                .await
-            };
-            let (same_token_a, same_token_b) = tokio::join!(same_token_a, same_token_b);
-            if usize::from(same_token_a.is_ok()) + usize::from(same_token_b.is_ok()) != 1 {
-                return Err(format!(
-                    "same token success count was not one: {same_token_a:?}, {same_token_b:?}"
-                ));
-            }
-
-            let shared_room_id = room_id(b'T');
-            let same_room_a = async {
-                let (mut stream, key) = relay_connect(port).await?;
-                relay_create_room(
-                    &mut stream,
-                    &key,
-                    &pid,
-                    &shared_room_id,
-                    &pk,
-                    &same_room_token_a,
-                )
-                .await
-            };
-            let same_room_b = async {
-                let (mut stream, key) = relay_connect(port).await?;
-                relay_create_room(
-                    &mut stream,
-                    &key,
-                    &pid,
-                    &shared_room_id,
-                    &pk,
-                    &same_room_token_b,
-                )
-                .await
-            };
-            let (same_room_a, same_room_b) = tokio::join!(same_room_a, same_room_b);
-            if usize::from(same_room_a.is_ok()) + usize::from(same_room_b.is_ok()) != 1 {
-                return Err(format!(
-                    "same room success count was not one: {same_room_a:?}, {same_room_b:?}"
-                ));
-            }
-
-            let (mut duplicate_stream, duplicate_key) = relay_connect(port).await?;
-            if relay_create_room(
-                &mut duplicate_stream,
-                &duplicate_key,
-                &pid,
-                &room_id(b'W'),
-                &pk,
-                &token_a,
-            )
-            .await
-            .is_ok()
-            {
-                return Err("concurrent create token was reusable".into());
-            }
-            Ok::<_, String>(())
-        });
+        );
     }
 }
 
@@ -1207,12 +1119,12 @@ pub mod d_room_process {
             drop((s, k));
 
             if !wait_port(rp, 5).await {
-                return Err(format!("room port not ready"));
+                return Err("room port not ready".to_string());
             }
 
             let (mut s2, k2) = relay_connect(rp).await?;
             match room_join(&mut s2, &k2, &pid, &rid, &pk, &bad_inv).await {
-                Ok(_) => Err::<(), String>(format!("bad invite should fail")),
+                Ok(_) => Err::<(), String>("bad invite should fail".to_string()),
                 Err(_) => Ok(()),
             }
         });
@@ -1726,10 +1638,10 @@ pub mod d_room_process {
                 .await
                 .map_err(|e| format!("charlie recv: {e}"))?;
             if rb != b"broadcast" {
-                return Err(format!("bob got unexpected"));
+                return Err("bob got unexpected".to_string());
             }
             if rc != b"broadcast" {
-                return Err(format!("charlie got unexpected"));
+                return Err("charlie got unexpected".to_string());
             }
             Ok::<_, String>(())
         });
@@ -1889,7 +1801,7 @@ pub mod e_file_transfer {
             let (mut s, k) = relay_connect(room.room_port).await?;
             let got = file_download(&mut s, &k, &room.seed, &room.pid, &room.rid, &fid, 0).await?;
             if got != data {
-                return Err(format!("download mismatch"));
+                return Err("download mismatch".to_string());
             }
             Ok::<_, String>(())
         });
@@ -2151,7 +2063,7 @@ pub mod f_network {
             let rp_a = relay_create_room(&mut s, &k, &a_pid, &rid_a, &alice_pk, &t1).await?;
             drop((s, k));
             if !wait_port(rp_a, 5).await {
-                return Err(format!("rp_a not ready"));
+                return Err("rp_a not ready".to_string());
             }
 
             // Room B
@@ -2159,7 +2071,7 @@ pub mod f_network {
             let rp_b = relay_create_room(&mut s, &k, &b_pid, &rid_b, &bob_pk, &t2).await?;
             drop((s, k));
             if !wait_port(rp_b, 5).await {
-                return Err(format!("rp_b not ready"));
+                return Err("rp_b not ready".to_string());
             }
 
             // Alice 加入 A，Bob 加入 B
@@ -2224,7 +2136,7 @@ pub mod f_network {
             let rp = relay_create_room(&mut s, &k, &a_pid, &rid, &alice_pk, &token).await?;
             drop((s, k));
             if !wait_port(rp, 5).await {
-                return Err(format!("rp not ready"));
+                return Err("rp not ready".to_string());
             }
 
             let (mut sa, ka) = relay_connect(rp).await?;
@@ -2267,10 +2179,10 @@ pub mod f_network {
                 .await
                 .map_err(|e| format!("charlie: {e}"))?;
             if r1 != b"broadcast_msg" {
-                return Err(format!("bob got wrong"));
+                return Err("bob got wrong".to_string());
             }
             if r2 != b"broadcast_msg" {
-                return Err(format!("charlie got wrong"));
+                return Err("charlie got wrong".to_string());
             }
             Ok(())
         });
@@ -2289,7 +2201,7 @@ pub mod f_network {
             let rp = relay_create_room(&mut s, &k, &a_pid, &rid, &alice_pk, &token).await?;
             drop((s, k));
             if !wait_port(rp, 5).await {
-                return Err(format!("rp not ready"));
+                return Err("rp not ready".to_string());
             }
 
             // Eve（未加入）尝试发送
@@ -2308,7 +2220,7 @@ pub mod f_network {
             let (mut se, ke) = relay_connect(rp).await?;
             if let Ok(ack) = room_send_msg(&mut se, &ke, &e_pid, &rid, &sig, text).await {
                 if ack == STATUS_OK {
-                    return Err(format!("non-member send accepted"));
+                    return Err("non-member send accepted".to_string());
                 }
             }
             Ok(())
@@ -2328,7 +2240,7 @@ pub mod f_network {
             let rp = relay_create_room(&mut s, &k, &a_pid, &rid, &alice_pk, &token).await?;
             drop((s, k));
             if !wait_port(rp, 5).await {
-                return Err(format!("rp not ready"));
+                return Err("rp not ready".to_string());
             }
 
             let (mut sa, ka) = relay_connect(rp).await?;
@@ -2384,7 +2296,7 @@ pub mod f_network {
             let rp = relay_create_room(&mut s, &k, &a_pid, &rid, &alice_pk, &token).await?;
             drop((s, k));
             if !wait_port(rp, 5).await {
-                return Err(format!("rp not ready"));
+                return Err("rp not ready".to_string());
             }
 
             let (mut sa, ka) = relay_connect(rp).await?;
@@ -2418,7 +2330,7 @@ pub mod f_network {
                 .await
                 .map_err(|e| format!("bob recv: {e}"))?;
             if r != b"fire_and_forget" {
-                return Err(format!("wrong msg"));
+                return Err("wrong msg".to_string());
             }
             Ok(())
         });
@@ -2448,7 +2360,7 @@ pub mod f_network {
             drop((s, k));
 
             if !wait_port(rp1, 5).await || !wait_port(rp2, 5).await {
-                return Err(format!("port not ready"));
+                return Err("port not ready".to_string());
             }
 
             // Room1: Alice 发→收
@@ -2509,7 +2421,7 @@ pub mod f_network {
             .await?;
             drop((s, k));
             if !wait_port(rp, 5).await {
-                return Err(format!("rp not ready"));
+                return Err("rp not ready".to_string());
             }
 
             // Alice 生成 invite 给 Bob
@@ -2556,7 +2468,7 @@ pub mod f_network {
             let rp = relay_create_room(&mut s, &k, &a_pid, &rid, &alice_pk, &token).await?;
             drop((s, k));
             if !wait_port(rp, 5).await {
-                return Err(format!("rp not ready"));
+                return Err("rp not ready".to_string());
             }
 
             let (mut sa, ka) = relay_connect(rp).await?;
@@ -2624,7 +2536,7 @@ pub mod f_network {
             let rp2 = relay_create_room(&mut s2, &k2, &c_pid, &rid2, &charlie_pk, &t2).await?;
             drop((s2, k2));
             if !wait_port(rp1, 5).await || !wait_port(rp2, 5).await {
-                return Err(format!("port not ready"));
+                return Err("port not ready".to_string());
             }
 
             // Setup Room1
@@ -2671,10 +2583,10 @@ pub mod f_network {
                 .await
                 .map_err(|e| format!("dave: {e}"))?;
             if r1 != b"room1_msg" {
-                return Err(format!("bob got wrong"));
+                return Err("bob got wrong".to_string());
             }
             if r2 != b"room2_msg" {
-                return Err(format!("dave got wrong"));
+                return Err("dave got wrong".to_string());
             }
             Ok(())
         });
@@ -3070,9 +2982,6 @@ pub mod g_concurrency {
 
             let mut tasks = Vec::new();
             for _ in 0..20 {
-                let rid = rid;
-                let pk = pk;
-                let pid = pid;
                 tasks.push(tokio::spawn(async move {
                     let (mut s, k) = relay_connect(port).await?;
                     relay_query_room(&mut s, &k, &pid, &rid, &pk, &[0u8; 16]).await
@@ -3107,7 +3016,7 @@ pub mod h_persistence {
             let rp = relay_create_room(&mut s, &k, &pid, &rid, &pk, &token).await?;
             drop((s, k));
             if !wait_port(rp, 5).await {
-                return Err(format!("rp not ready"));
+                return Err("rp not ready".to_string());
             }
 
             let (mut sa, ka) = relay_connect(rp).await?;
@@ -3135,7 +3044,7 @@ pub mod h_persistence {
             let rp = relay_create_room(&mut s, &k, &pid, &rid, &pk, &token).await?;
             drop((s, k));
             if !wait_port(rp, 5).await {
-                return Err(format!("rp not ready"));
+                return Err("rp not ready".to_string());
             }
 
             let (mut sa, ka) = relay_connect(rp).await?;
@@ -3191,7 +3100,7 @@ pub mod h_persistence {
             let rp = relay_create_room(&mut s, &k, &pid, &rid, &pk, &token).await?;
             drop((s, k));
             if !wait_port(rp, 5).await {
-                return Err(format!("rp not ready"));
+                return Err("rp not ready".to_string());
             }
 
             // 发 5 条
@@ -3238,7 +3147,7 @@ pub mod h_persistence {
             let rp = relay_create_room(&mut s, &k, &pid, &rid, &pk, &token).await?;
             drop((s, k));
             if !wait_port(rp, 5).await {
-                return Err(format!("rp not ready"));
+                return Err("rp not ready".to_string());
             }
 
             // 发 2 条
@@ -3276,7 +3185,7 @@ pub mod h_persistence {
             if r1.get(32..) != Some(b"hist1".as_slice())
                 || r2.get(32..) != Some(b"hist2".as_slice())
             {
-                return Err(format!("history mismatch"));
+                return Err("history mismatch".to_string());
             }
             Ok(())
         });
@@ -3294,7 +3203,7 @@ pub mod h_persistence {
             let rp = relay_create_room(&mut s, &k, &pid, &rid, &pk, &token).await?;
             drop((s, k));
             if !wait_port(rp, 5).await {
-                return Err(format!("rp not ready"));
+                return Err("rp not ready".to_string());
             }
 
             // 发 3 条
@@ -3352,7 +3261,7 @@ pub mod h_persistence {
             let rp = relay_create_room(&mut s, &k, &pid, &rid, &pk, &token).await?;
             drop((s, k));
             if !wait_port(rp, 5).await {
-                return Err(format!("rp not ready"));
+                return Err("rp not ready".to_string());
             }
 
             // 发 2 条
@@ -3397,7 +3306,7 @@ pub mod h_persistence {
             let rp = relay_create_room(&mut s, &k, &pid, &rid, &pk, &token).await?;
             drop((s, k));
             if !wait_port(rp, 5).await {
-                return Err(format!("rp not ready"));
+                return Err("rp not ready".to_string());
             }
 
             // Alice 发消息，同时有新成员加入
@@ -3443,7 +3352,7 @@ pub mod h_persistence {
             let rp = relay_create_room(&mut s, &k, &pid, &rid, &pk, &token).await?;
             drop((s, k));
             if !wait_port(rp, 5).await {
-                return Err(format!("rp not ready"));
+                return Err("rp not ready".to_string());
             }
 
             let mut sig_data = Vec::new();
@@ -3484,7 +3393,7 @@ pub mod h_persistence {
             let rp = relay_create_room(&mut s, &k, &pid, &rid, &pk, &token).await?;
             drop((s, k));
             if !wait_port(rp, 5).await {
-                return Err(format!("rp not ready"));
+                return Err("rp not ready".to_string());
             }
 
             // 分批发消息，每次间隔一个新成员加入验证 count
@@ -3532,7 +3441,7 @@ pub mod h_persistence {
             let rp = relay_create_room(&mut s, &k, &pid, &rid, &pk, &token).await?;
             drop((s, k));
             if !wait_port(rp, 5).await {
-                return Err(format!("rp not ready"));
+                return Err("rp not ready".to_string());
             }
 
             // 按顺序发 3 条
@@ -3569,7 +3478,7 @@ pub mod h_persistence {
                     let _r3 = recv_frame(&mut sb, &kb).await;
                 }
                 if r.get(32..) != Some(b"alpha".as_slice()) {
-                    return Err(format!("order: expected alpha"));
+                    return Err("order: expected alpha".to_string());
                 }
             }
             Ok(())
@@ -3597,7 +3506,7 @@ pub mod h_persistence {
             let rp2 = relay_create_room(&mut s2, &k2, &pid2, &rid2, &pk2, &t2).await?;
             drop((s2, k2));
             if !wait_port(rp1, 5).await || !wait_port(rp2, 5).await {
-                return Err(format!("port ready"));
+                return Err("port ready".to_string());
             }
 
             // Room1 发 3 条, Room2 发 1 条
@@ -3667,7 +3576,7 @@ pub mod h_persistence {
             let rp = relay_create_room(&mut s, &k, &pid, &rid, &pk, &token).await?;
             drop((s, k));
             if !wait_port(rp, 5).await {
-                return Err(format!("rp not ready"));
+                return Err("rp not ready".to_string());
             }
 
             // Alice 生成 invite
@@ -3782,17 +3691,6 @@ pub mod p_performance {
 
     pub async fn run(results: Results) {
         println!("\n=== 性能基准 ===");
-
-        test!(results, "P1 CLI 启动+status 延迟", async {
-            let port = alloc_port();
-            let start = std::time::Instant::now();
-            let out = cli_cmd(port, &["status"]).await?;
-            if !out.contains("Identity") && !out.contains("PeerID") {
-                return Err("status missing identity".into());
-            }
-            check_elapsed("cli status", start.elapsed(), 5_000)?;
-            Ok::<_, String>(())
-        });
 
         test!(results, "P2 relay-server 启动到端口就绪", async {
             let port = alloc_port();
@@ -4445,12 +4343,23 @@ pub mod k_security_codes_tls {
     pub async fn run(results: Results) {
         println!("\n=== 十一、房间码/TLS 钉扎安全 ===");
 
-        test!(results, "K1 创建码包含 tls 前缀", async {
+        test!(results, "K1 创建码认证绑定 TLS 指纹", async {
             let token = [0x11u8; 16];
             let fp = sample_fp(0x22);
-            let code = format_room_create_code("127.0.0.1", 9000, &fp, &token);
-            if !code.contains(&format!("tls-{}", format_fingerprint_hex(&fp))) {
-                return Err(format!("missing tls fingerprint in create code: {code}"));
+            let issued_at_ms = nyarl::room_protocol::unix_time_ms()?;
+            let code = format_room_create_code(
+                "127.0.0.1",
+                9000,
+                &fp,
+                TransportPolicy::DirectLocalOnly,
+                issued_at_ms,
+                &token,
+            )?;
+            let ParsedRoomCode::DevelopmentCreate(parsed) = parse_room_invite(&code)? else {
+                return Err("create capability parsed as invite".into());
+            };
+            if parsed.relay_tls_fingerprint != fp {
+                return Err("fingerprint mismatch".into());
             }
             Ok::<_, String>(())
         });
@@ -4459,16 +4368,34 @@ pub mod k_security_codes_tls {
             let token = [0x33u8; 16];
             let fp = sample_fp(0x44);
             let rid = [0x55u8; 32];
-            let code = format_room_invite_code("relay.example.com", 9443, &fp, &rid, &token);
-            let parsed = parse_room_invite(&code)?;
-            if parsed.tls_fingerprint != fp {
+            let signer = ed25519_dalek::SigningKey::from_bytes(&[0x66; 32]);
+            let genesis_core = DevelopmentRoomGenesisCore::new(
+                rid,
+                fp,
+                TransportPolicy::TorRequired,
+                signer.verifying_key().to_bytes(),
+            )?;
+            let genesis = SignedDevelopmentRoomGenesis::sign(genesis_core, &signer)?;
+            let issued_at_ms = nyarl::room_protocol::unix_time_ms()?;
+            let core = DevelopmentRoomInviteCore::new(
+                &genesis,
+                "relay.example.com".to_owned(),
+                9443,
+                fp,
+                token,
+                issued_at_ms,
+                issued_at_ms + DEVELOPMENT_INVITE_TTL_MS,
+            )?;
+            let invite = DevelopmentRoomInvite::sign(genesis, core, &signer)?;
+            let code = format_room_invite_code(&invite)?;
+            let ParsedRoomCode::DevelopmentInvite(parsed) = parse_room_invite(&code)? else {
+                return Err("invite parsed as create capability".into());
+            };
+            if parsed.core.relay_tls_fingerprint != fp {
                 return Err("fingerprint mismatch".into());
             }
-            if parsed.room_id != Some(rid) {
+            if parsed.core.room_id != rid {
                 return Err("room id mismatch".into());
-            }
-            if parsed.is_create_token {
-                return Err("invite parsed as create token".into());
             }
             Ok::<_, String>(())
         });
@@ -4476,7 +4403,7 @@ pub mod k_security_codes_tls {
         test!(results, "K3 旧版创建码被拒绝", async {
             let err =
                 parse_room_invite("127.0.0.1:9000/deadbeef01020304deadbeef01020304").unwrap_err();
-            if !err.contains("TLS 指纹") {
+            if !err.contains("legacy") {
                 return Err(format!("unexpected error: {err}"));
             }
             Ok::<_, String>(())
@@ -4487,7 +4414,7 @@ pub mod k_security_codes_tls {
                 "127.0.0.1:9000/2222222222222222222222222222222222222222222222222222222222222222/aabbccdd11223344aabbccdd11223344aabbccdd11223344aabbccdd11223344/deadbeef01020304deadbeef01020304",
             )
             .unwrap_err();
-            if !err.contains("前缀") {
+            if !err.contains("legacy") {
                 return Err(format!("unexpected error: {err}"));
             }
             Ok::<_, String>(())
@@ -4526,6 +4453,15 @@ pub mod k_security_codes_tls {
             let pid = peer_id_from_pk(&pk);
             let rid = room_id(b'K');
             let relay_addr = format!("127.0.0.1:{port}");
+            let capability = registered_create_capability(&token)?;
+            let room_signer = ed25519_dalek::SigningKey::from_bytes(&[0x68; 32]);
+            let genesis_core = DevelopmentRoomGenesisCore::new(
+                rid,
+                fingerprint,
+                TransportPolicy::DirectLocalOnly,
+                room_signer.verifying_key().to_bytes(),
+            )?;
+            let genesis = SignedDevelopmentRoomGenesis::sign(genesis_core, &room_signer)?;
 
             let mut wrong_fingerprint = fingerprint;
             wrong_fingerprint[0] ^= 0xff;
@@ -4537,9 +4473,9 @@ pub mod k_security_codes_tls {
                     &pid,
                     &rid,
                     &pk,
-                    &token,
+                    &capability,
                     &identity,
-                    false,
+                    &genesis,
                 ),
             )
             .await
@@ -4548,7 +4484,7 @@ pub mod k_security_codes_tls {
                 return Err("wrong TLS fingerprint was accepted".into());
             }
 
-            let (_room_stream, history) = tokio::time::timeout(
+            let (_room_stream, history, endpoint) = tokio::time::timeout(
                 std::time::Duration::from_secs(15),
                 nyarl::network::relay::relay_create_room(
                     &relay_addr,
@@ -4556,9 +4492,9 @@ pub mod k_security_codes_tls {
                     &pid,
                     &rid,
                     &pk,
-                    &token,
+                    &capability,
                     &identity,
-                    false,
+                    &genesis,
                 ),
             )
             .await
@@ -4566,6 +4502,9 @@ pub mod k_security_codes_tls {
             .map_err(|e| format!("pinned TLS two-stage room creation failed: {e}"))?;
             if !history.is_empty() {
                 return Err(format!("new room returned {} history items", history.len()));
+            }
+            if endpoint.is_empty() {
+                return Err("manager returned an empty room endpoint".into());
             }
             Ok::<_, String>(())
         });

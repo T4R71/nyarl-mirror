@@ -17,6 +17,9 @@ use crate::network::node::AsyncStream;
 use crate::network::tls::{
     accept_tls_server, connect_tls_pinned, Fingerprint, FingerprintAlgorithm, TlsCertIdentity,
 };
+use crate::room_protocol::{
+    DevelopmentRoomCreateCapability, DevelopmentRoomInviteCore, SignedDevelopmentRoomGenesis,
+};
 
 /// 文件上传元数据（用于减少 `relay_file_upload_init` 参数数量）
 pub struct FileUploadMeta<'a> {
@@ -84,10 +87,86 @@ pub(crate) async fn connect_relay_tls(
         .map_err(|e| format!("relay tls connect: {e}"))
 }
 
+fn format_relay_endpoint(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 fn relay_signature(identity: &Identity, cmd: u8, parts: &[&[u8]]) -> [u8; 64] {
     identity
         .sign(&protocol::signature_message(cmd, parts))
         .to_bytes()
+}
+
+fn room_create_request(
+    my_id: &[u8; 32],
+    room_id: &[u8; 32],
+    identity_pk: &[u8; 32],
+    capability: &DevelopmentRoomCreateCapability,
+    genesis: &SignedDevelopmentRoomGenesis,
+    identity: &Identity,
+    config: &[u8],
+) -> Result<Vec<u8>, String> {
+    let capability_bytes = capability.encode()?;
+    let genesis_bytes = genesis.encode();
+    let capability_len = u16::try_from(capability_bytes.len())
+        .map_err(|_| "room creation capability is too large".to_owned())?;
+    let genesis_len =
+        u16::try_from(genesis_bytes.len()).map_err(|_| "room genesis is too large".to_owned())?;
+    let config_len =
+        u16::try_from(config.len()).map_err(|_| "room configuration is too large".to_owned())?;
+    let signature = relay_signature(
+        identity,
+        protocol::CMD_ROOM_CREATE,
+        &[
+            my_id,
+            room_id,
+            identity_pk,
+            &capability.token,
+            &capability_bytes,
+            &genesis_bytes,
+            config,
+        ],
+    );
+    let mut request = vec![protocol::CMD_ROOM_CREATE];
+    request.extend_from_slice(my_id);
+    request.extend_from_slice(room_id);
+    request.extend_from_slice(identity_pk);
+    request.extend_from_slice(&capability.token);
+    request.extend_from_slice(&capability_len.to_le_bytes());
+    request.extend_from_slice(&capability_bytes);
+    request.extend_from_slice(&genesis_len.to_le_bytes());
+    request.extend_from_slice(&genesis_bytes);
+    request.extend_from_slice(&signature);
+    request.extend_from_slice(&config_len.to_le_bytes());
+    request.extend_from_slice(config);
+    Ok(request)
+}
+
+fn room_join_request(
+    my_id: &[u8; 32],
+    room_id: &[u8; 32],
+    identity_pk: &[u8; 32],
+    invite_token: &[u8; 16],
+    genesis_hash: &[u8; 32],
+    identity: &Identity,
+) -> Vec<u8> {
+    let signature = relay_signature(
+        identity,
+        protocol::CMD_ROOM_JOIN,
+        &[my_id, room_id, identity_pk, invite_token, genesis_hash],
+    );
+    let mut request = vec![protocol::CMD_ROOM_JOIN];
+    request.extend_from_slice(my_id);
+    request.extend_from_slice(room_id);
+    request.extend_from_slice(identity_pk);
+    request.extend_from_slice(invite_token);
+    request.extend_from_slice(genesis_hash);
+    request.extend_from_slice(&signature);
+    request
 }
 
 // -- 公共客户端 API --
@@ -106,25 +185,43 @@ pub async fn relay_create_room(
     my_id: &[u8; 32],
     room_id: &[u8; 32],
     identity_pk: &[u8; 32],
-    create_token: &[u8; 16],
+    capability: &DevelopmentRoomCreateCapability,
     identity: &Identity,
-    use_tor: bool,
+    genesis: &SignedDevelopmentRoomGenesis,
 ) -> Result<
     (
         Box<dyn crate::network::node::AsyncStream>,
         Vec<([u8; 32], Vec<u8>)>,
+        String,
     ),
     String,
 > {
-    let empty_config: &[u8] = &[];
-    let sig = relay_signature(
+    genesis.verify()?;
+    let now_ms = crate::room_protocol::unix_time_ms()?;
+    capability.validate_at(now_ms)?;
+    if &genesis.core.room_id != room_id
+        || genesis.core.relay_tls_fingerprint != tls_fingerprint
+        || genesis.core.relay_tls_fingerprint != capability.relay_tls_fingerprint
+        || genesis.core.transport_policy != capability.transport_policy
+    {
+        return Err("room creation request does not match its capability and genesis".into());
+    }
+    let use_tor = genesis.core.transport_policy.requires_tor();
+    let header = room_create_request(
+        my_id,
+        room_id,
+        identity_pk,
+        capability,
+        genesis,
         identity,
-        protocol::CMD_ROOM_CREATE,
-        &[my_id, room_id, identity_pk, create_token, empty_config],
-    );
+        &[],
+    )?;
     // -- 阶段1: 向 Manager 获取房间子进程端口 --
     let (relay_host, relay_port) = crate::network::tor::parse_host_port(relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
+    if relay_host != capability.relay_host || relay_port != capability.relay_port {
+        return Err("relay address does not match the room creation capability".into());
+    }
 
     let room_port: u16;
     {
@@ -132,12 +229,6 @@ pub async fn relay_create_room(
             .await
             .map_err(|e| format!("manager connect: {e}"))?;
         let tk = relay_ecd_h(&mut mgr_stream).await?;
-        let mut header = vec![0x10u8];
-        header.extend_from_slice(my_id);
-        header.extend_from_slice(room_id);
-        header.extend_from_slice(identity_pk);
-        header.extend_from_slice(create_token);
-        header.extend_from_slice(&sig);
         relay_encrypt_send(&mut mgr_stream, &tk, &header).await?;
         let ok = relay_decrypt_recv(&mut mgr_stream, &tk).await?;
         if ok.first() != Some(&0x00) {
@@ -167,12 +258,6 @@ pub async fn relay_create_room(
         .await
         .map_err(|e| format!("room connect: {e}"))?;
     let tk = relay_ecd_h(&mut room_stream).await?;
-    let mut header = vec![0x10u8];
-    header.extend_from_slice(my_id);
-    header.extend_from_slice(room_id);
-    header.extend_from_slice(identity_pk);
-    header.extend_from_slice(create_token);
-    header.extend_from_slice(&sig);
     relay_encrypt_send(&mut room_stream, &tk, &header).await?;
     let ok = relay_decrypt_recv(&mut room_stream, &tk).await?;
     if ok.first() != Some(&0x00) {
@@ -196,7 +281,11 @@ pub async fn relay_create_room(
             history.push((sender, frame.get(32..).ok_or("frame short")?.to_vec()));
         }
     }
-    Ok((room_stream, history))
+    Ok((
+        room_stream,
+        history,
+        format_relay_endpoint(relay_host, room_port),
+    ))
 }
 
 /// # Errors
@@ -211,18 +300,30 @@ pub async fn relay_join_room(
     identity_pk: &[u8; 32],
     invite_token: &[u8; 16],
     identity: &Identity,
-    use_tor: bool,
+    genesis: &SignedDevelopmentRoomGenesis,
 ) -> Result<
     (
         Box<dyn crate::network::node::AsyncStream>,
         Vec<([u8; 32], Vec<u8>)>,
+        String,
+        [u8; 32],
+        [u8; 32],
     ),
     String,
 > {
-    let sig = relay_signature(
+    genesis.verify()?;
+    if &genesis.core.room_id != room_id || genesis.core.relay_tls_fingerprint != tls_fingerprint {
+        return Err("room join request does not match its genesis".into());
+    }
+    let genesis_hash = genesis.hash();
+    let use_tor = genesis.core.transport_policy.requires_tor();
+    let header = room_join_request(
+        my_id,
+        room_id,
+        identity_pk,
+        invite_token,
+        &genesis_hash,
         identity,
-        protocol::CMD_ROOM_JOIN,
-        &[my_id, room_id, identity_pk, invite_token],
     );
     let (relay_host, relay_port) = crate::network::tor::parse_host_port(relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
@@ -234,12 +335,6 @@ pub async fn relay_join_room(
             .await
             .map_err(|e| format!("manager connect: {e}"))?;
         let tk = relay_ecd_h(&mut mgr_stream).await?;
-        let mut header = vec![0x11u8];
-        header.extend_from_slice(my_id);
-        header.extend_from_slice(room_id);
-        header.extend_from_slice(identity_pk);
-        header.extend_from_slice(invite_token);
-        header.extend_from_slice(&sig);
         relay_encrypt_send(&mut mgr_stream, &tk, &header).await?;
         let ok = relay_decrypt_recv(&mut mgr_stream, &tk).await?;
         if ok.first() != Some(&0x00) {
@@ -269,18 +364,12 @@ pub async fn relay_join_room(
         .await
         .map_err(|e| format!("room connect: {e}"))?;
     let tk = relay_ecd_h(&mut room_stream).await?;
-    let mut header = vec![0x11u8];
-    header.extend_from_slice(my_id);
-    header.extend_from_slice(room_id);
-    header.extend_from_slice(identity_pk);
-    header.extend_from_slice(invite_token);
-    header.extend_from_slice(&sig);
     relay_encrypt_send(&mut room_stream, &tk, &header).await?;
     let ok = relay_decrypt_recv(&mut room_stream, &tk).await?;
     if ok.first() != Some(&0x00) {
         return Err("room join failed".into());
     }
-    if ok.len() < 3 {
+    if ok.len() < 67 {
         return Err("join response too short".into());
     }
     let history_count = usize::from(u16::from_le_bytes(
@@ -289,6 +378,16 @@ pub async fn relay_join_room(
             .try_into()
             .map_err(|_e| "bad history count".to_owned())?,
     ));
+    let creator_peer_id: [u8; 32] = ok
+        .get(3..35)
+        .ok_or("creator peer id missing")?
+        .try_into()
+        .map_err(|_e| "creator peer id invalid".to_owned())?;
+    let creator_identity_pk: [u8; 32] = ok
+        .get(35..67)
+        .ok_or("creator identity missing")?
+        .try_into()
+        .map_err(|_e| "creator identity invalid".to_owned())?;
     let mut history = Vec::with_capacity(history_count);
     for _ in 0..history_count {
         let frame = relay_decrypt_recv(&mut room_stream, &tk).await?;
@@ -298,7 +397,79 @@ pub async fn relay_join_room(
             history.push((sender, frame.get(32..).ok_or("frame short")?.to_vec()));
         }
     }
-    Ok((room_stream, history))
+    Ok((
+        room_stream,
+        history,
+        format_relay_endpoint(relay_host, room_port),
+        creator_peer_id,
+        creator_identity_pk,
+    ))
+}
+
+/// Rejoin a room directly through its previously resolved room endpoint.
+#[allow(clippy::too_many_arguments)]
+pub async fn relay_rejoin_room(
+    room_endpoint: &str,
+    tls_fingerprint: Fingerprint,
+    my_id: &[u8; 32],
+    room_id: &[u8; 32],
+    identity_pk: &[u8; 32],
+    genesis_hash: &[u8; 32],
+    identity: &Identity,
+    use_tor: bool,
+) -> Result<
+    (
+        Box<dyn crate::network::node::AsyncStream>,
+        Vec<([u8; 32], Vec<u8>)>,
+        [u8; 32],
+        [u8; 32],
+    ),
+    String,
+> {
+    let reconnect_token = [0u8; 16];
+    let header = room_join_request(
+        my_id,
+        room_id,
+        identity_pk,
+        &reconnect_token,
+        genesis_hash,
+        identity,
+    );
+    let (host, port) = crate::network::tor::parse_host_port(room_endpoint)
+        .map_err(|e| format!("room endpoint parse: {e}"))?;
+    let mut room_stream = connect_relay_tls(host, port, use_tor, tls_fingerprint).await?;
+    let tk = relay_ecd_h(&mut room_stream).await?;
+    relay_encrypt_send(&mut room_stream, &tk, &header).await?;
+    let ok = relay_decrypt_recv(&mut room_stream, &tk).await?;
+    if ok.first() != Some(&protocol::STATUS_OK) || ok.len() < 67 {
+        return Err("room rejoin failed".into());
+    }
+    let history_count = usize::from(u16::from_le_bytes(
+        ok.get(1..3)
+            .ok_or("resp short")?
+            .try_into()
+            .map_err(|_e| "bad history count".to_owned())?,
+    ));
+    let creator_peer_id: [u8; 32] = ok
+        .get(3..35)
+        .ok_or("creator peer id missing")?
+        .try_into()
+        .map_err(|_e| "creator peer id invalid".to_owned())?;
+    let creator_identity_pk: [u8; 32] = ok
+        .get(35..67)
+        .ok_or("creator identity missing")?
+        .try_into()
+        .map_err(|_e| "creator identity invalid".to_owned())?;
+    let mut history = Vec::with_capacity(history_count);
+    for _ in 0..history_count {
+        let frame = relay_decrypt_recv(&mut room_stream, &tk).await?;
+        if frame.len() >= 32 {
+            let mut sender = [0u8; 32];
+            sender.copy_from_slice(frame.get(..32).ok_or("frame short")?);
+            history.push((sender, frame.get(32..).ok_or("frame short")?.to_vec()));
+        }
+    }
+    Ok((room_stream, history, creator_peer_id, creator_identity_pk))
 }
 
 /// # Errors
@@ -369,7 +540,9 @@ pub async fn relay_file_upload_init(
         s.extend_from_slice(ctx.my_id);
         s.extend_from_slice(meta.name.as_bytes());
         s.extend_from_slice(&meta.size.to_le_bytes());
-        s.extend_from_slice(&(4u32 * 1024 * 1024).to_le_bytes());
+        s.extend_from_slice(&crate::service::file::ROOM_FILE_CHUNK_SIZE.to_le_bytes());
+        s.extend_from_slice(&meta.total_chunks.to_le_bytes());
+        s.extend_from_slice(meta.wrapped_key);
         s.extend_from_slice(root_hash);
         s
     };
@@ -379,7 +552,7 @@ pub async fn relay_file_upload_init(
     header.extend_from_slice(&u16::try_from(nb.len()).unwrap_or(u16::MAX).to_le_bytes());
     header.extend_from_slice(nb);
     header.extend_from_slice(&meta.size.to_le_bytes());
-    header.extend_from_slice(&(4u32 * 1024 * 1024).to_le_bytes());
+    header.extend_from_slice(&crate::service::file::ROOM_FILE_CHUNK_SIZE.to_le_bytes());
     header.extend_from_slice(&meta.total_chunks.to_le_bytes());
     header.extend_from_slice(
         &u16::try_from(meta.wrapped_key.len())
@@ -686,26 +859,38 @@ pub async fn relay_config_update(
     Ok(())
 }
 
-pub async fn relay_generate_room_invite_code(
-    relay_addr: &str,
+pub async fn relay_generate_room_invite_core(
+    room_endpoint: &str,
+    manager_addr: &str,
     tls_fingerprint: Fingerprint,
     my_id: &[u8; 32],
     room_id: &[u8; 32],
     identity: &Identity,
-    use_tor: bool,
-) -> Result<String, String> {
-    let (host, port) = crate::network::tor::parse_host_port(relay_addr)
+    genesis: &SignedDevelopmentRoomGenesis,
+) -> Result<DevelopmentRoomInviteCore, String> {
+    genesis.verify()?;
+    if &genesis.core.room_id != room_id || genesis.core.relay_tls_fingerprint != tls_fingerprint {
+        return Err("invite generation request does not match its genesis".into());
+    }
+    let genesis_hash = genesis.hash();
+    let use_tor = genesis.core.transport_policy.requires_tor();
+    let (room_host, room_port) = crate::network::tor::parse_host_port(room_endpoint)
         .map_err(|e| format!("relay parse: {e}"))?;
-    let mut stream = connect_relay_tls(host, port, use_tor, tls_fingerprint).await?;
+    let mut stream = connect_relay_tls(room_host, room_port, use_tor, tls_fingerprint).await?;
     let tk = relay_ecd_h(&mut stream).await?;
-    let sig = relay_signature(identity, protocol::CMD_INVITE_GEN, &[my_id, room_id]);
+    let sig = relay_signature(
+        identity,
+        protocol::CMD_INVITE_GEN,
+        &[my_id, room_id, &genesis_hash],
+    );
     let mut header = vec![protocol::CMD_INVITE_GEN];
     header.extend_from_slice(my_id);
     header.extend_from_slice(room_id);
+    header.extend_from_slice(&genesis_hash);
     header.extend_from_slice(&sig);
     relay_encrypt_send(&mut stream, &tk, &header).await?;
     let ok = relay_decrypt_recv(&mut stream, &tk).await?;
-    if ok.first() != Some(&0x00) || ok.len() < 17 {
+    if ok.first() != Some(&0x00) || ok.len() != 33 {
         return Err("invite generate failed".into());
     }
     let token: [u8; 16] = ok
@@ -713,11 +898,27 @@ pub async fn relay_generate_room_invite_code(
         .ok_or("invite token short")?
         .try_into()
         .map_err(|_e| "invite token parse")?;
-    Ok(crate::format::format_room_invite_code(
-        host,
-        port,
-        &tls_fingerprint,
-        room_id,
-        &token,
-    ))
+    let issued_at_ms = u64::from_le_bytes(
+        ok.get(17..25)
+            .ok_or("invite issue time missing")?
+            .try_into()
+            .map_err(|_| "invite issue time invalid")?,
+    );
+    let expires_at_ms = u64::from_le_bytes(
+        ok.get(25..33)
+            .ok_or("invite expiry missing")?
+            .try_into()
+            .map_err(|_| "invite expiry invalid")?,
+    );
+    let (manager_host, manager_port) = crate::network::tor::parse_host_port(manager_addr)
+        .map_err(|e| format!("manager parse: {e}"))?;
+    DevelopmentRoomInviteCore::new(
+        genesis,
+        manager_host.to_owned(),
+        manager_port,
+        tls_fingerprint,
+        token,
+        issued_at_ms,
+        expires_at_ms,
+    )
 }

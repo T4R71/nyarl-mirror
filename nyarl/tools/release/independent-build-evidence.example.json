@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "status": "passed",
+  "releaseVersion": "3.0.0",
+  "sourceCommit": "0000000000000000000000000000000000000000",
+  "rustToolchain": "1.96.0-x86_64-pc-windows-msvc",
+  "target": "x86_64-pc-windows-msvc",
+  "unsignedBinarySha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "builders": [
+    {
+      "builderId": "primary-clean-build-gate",
+      "independenceClass": "primary-gate",
+      "environmentFingerprintSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "processFingerprintSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "binarySha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "binarySize": 1,
+      "reports": [
+        {
+          "path": "primary/candidate-state.json",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "size": 1
+        }
+      ]
+    },
+    {
+      "builderId": "independent-clean-rebuild",
+      "independenceClass": "independent-rebuild",
+      "environmentFingerprintSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "processFingerprintSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "binarySha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "binarySize": 1,
+      "reports": [
+        {
+          "path": "independent/build-report.json",
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "size": 1
+        }
+      ]
+    }
+  ]
+}
+

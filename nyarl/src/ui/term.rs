@@ -1,7 +1,7 @@
-pub mod state;
 pub mod input;
-pub mod mouse;
 pub mod layout;
+pub mod mouse;
+pub mod state;
 
 pub use state::*;
 
@@ -9,8 +9,8 @@ use crate::app::{handle_net_event, App};
 use crate::ui::l10n;
 use crossterm::{
     event::{
-        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode,
-        KeyEventKind, KeyModifiers,
+        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
+        KeyModifiers,
     },
     execute,
     terminal::{enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -83,27 +83,19 @@ pub fn run_tui(app: &mut App, tui: &mut TuiState) -> Result<(), io::Error> {
                                 rid.copy_from_slice(&bytes);
                                 match action {
                                     "invite" => {
-                                        if let Some(idx) = app
-                                            .room
-                                            .rooms
-                                            .iter()
-                                            .position(|(r, _)| *r == rid)
+                                        if let Some(idx) =
+                                            app.room.rooms.iter().position(|(r, _)| *r == rid)
                                         {
                                             app.room.selected_room = Some(idx);
-                                            crate::service::room::generate_room_invite(
-                                                app,
-                                            );
+                                            crate::service::room::generate_room_invite(app);
                                         }
                                     }
                                     "file" => {
                                         tui.dialogs.show_file_input = true;
                                     }
                                     "room_files" => {
-                                        if let Some(idx) = app
-                                            .room
-                                            .rooms
-                                            .iter()
-                                            .position(|(r, _)| *r == rid)
+                                        if let Some(idx) =
+                                            app.room.rooms.iter().position(|(r, _)| *r == rid)
                                         {
                                             app.room.selected_room = Some(idx);
                                             crate::service::file::list_room_files(app);
@@ -114,8 +106,7 @@ pub fn run_tui(app: &mut App, tui: &mut TuiState) -> Result<(), io::Error> {
                                     }
                                     "settings" => {
                                         tui.dialogs.connect_use_tor =
-                                            crate::store::config::AppConfig::load()
-                                                .use_tor;
+                                            crate::store::config::AppConfig::load().use_tor;
                                         tui.dialogs.show_settings = true;
                                     }
                                     _ => {}
@@ -143,12 +134,7 @@ pub fn run_tui(app: &mut App, tui: &mut TuiState) -> Result<(), io::Error> {
                         if bytes.len() == 32 {
                             let mut rid = [0u8; 32];
                             rid.copy_from_slice(&bytes);
-                            if let Some(idx) = app
-                                .room
-                                .rooms
-                                .iter()
-                                .position(|(r, _)| *r == rid)
-                            {
+                            if let Some(idx) = app.room.rooms.iter().position(|(r, _)| *r == rid) {
                                 app.room.selected_room = Some(idx);
                                 crate::service::room::send_room_msg(app, &text);
                             }
@@ -170,11 +156,7 @@ pub fn run_tui(app: &mut App, tui: &mut TuiState) -> Result<(), io::Error> {
                         &l10n::tr_fmt1("msg_copied", text),
                     );
                 } else {
-                    app.add_msg(
-                        crate::app::MsgDir::System,
-                        "",
-                        l10n::tr("msg_copy_failed"),
-                    );
+                    app.add_msg(crate::app::MsgDir::System, "", l10n::tr("msg_copy_failed"));
                 }
             }
             app.ui.pending_clipboard = None;
@@ -248,12 +230,8 @@ pub fn run_tui(app: &mut App, tui: &mut TuiState) -> Result<(), io::Error> {
                     tui.needs_redraw = true;
 
                     // 去掉拖放粘贴时多余的空格和换行
-                    let trimmed = text
-                        .trim()
-                        .trim_matches('"')
-                        .trim_matches('\'');
-                    let has_path_sep =
-                        trimmed.contains('\\') || trimmed.contains('/');
+                    let trimmed = text.trim().trim_matches('"').trim_matches('\'');
+                    let has_path_sep = trimmed.contains('\\') || trimmed.contains('/');
                     let path_exists = std::path::Path::new(trimmed).exists();
 
                     if tui.dialogs.show_file_input {

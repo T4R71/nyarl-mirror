@@ -332,9 +332,8 @@ mod tests {
 
     #[test]
     fn test_pending_flow() {
-        let test_root = std::env::temp_dir().join("nyarl_test_pending_root");
-        let dir = test_root.join("files");
-        _ = std::fs::remove_dir_all(&test_root);
+        let test_root = tempfile::tempdir().unwrap();
+        let dir = test_root.path().join("files");
 
         let test_data = b"test data";
         let root_hash = compute_root_hash(test_data);
@@ -345,18 +344,15 @@ mod tests {
         std::fs::write(dir.join("chunk_0000"), test_data).unwrap();
 
         // 清理后应该只删 .pending 但保留目录
-        let _cleaned = scan_orphans(&test_root).unwrap();
+        let _cleaned = scan_orphans(test_root.path()).unwrap();
         assert!(!dir.join(PENDING_FILE).exists());
         assert!(dir.exists()); // hash 校验通过，应该保留
-
-        _ = std::fs::remove_dir_all(&test_root);
     }
 
     #[test]
     fn test_orphan_cleanup() {
-        let test_root = std::env::temp_dir().join("nyarl_test_orphan_root");
-        let dir = test_root.join("files");
-        _ = std::fs::remove_dir_all(&test_root);
+        let test_root = tempfile::tempdir().unwrap();
+        let dir = test_root.path().join("files");
 
         let root_hash = compute_root_hash(b"orphan data");
         begin_write(&dir, 5, &root_hash).unwrap();
@@ -366,10 +362,8 @@ mod tests {
         }
 
         // 扫描父目录应该发现并删除
-        let cleaned = scan_orphans(&test_root).unwrap();
+        let cleaned = scan_orphans(test_root.path()).unwrap();
         assert_eq!(cleaned, 1);
         assert!(!dir.exists()); // 整个目录被删除
-
-        _ = std::fs::remove_dir_all(&test_root);
     }
 }

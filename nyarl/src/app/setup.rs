@@ -1,25 +1,32 @@
-use crate::app::types::*;
 use crate::app::helpers::*;
-use crate::ui::l10n;
-use crate::store::config::AppConfig;
-use crate::store::storage::AppStorage;
+use crate::app::types::*;
 use crate::crypto::mls_group::MlsGroupState;
 use crate::network::node::NetCmd;
+use crate::store::config::AppConfig;
+use crate::store::storage::AppStorage;
+use crate::ui::l10n;
 use fjall::Readable;
-use tokio::sync::mpsc;
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::path::PathBuf;
 use parking_lot::Mutex as ParkingMutex;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::mpsc;
 
 impl App {
-    pub fn new_minimal(port: u16, storage: Arc<AppStorage>, data_dir: PathBuf, cmd_tx: mpsc::UnboundedSender<NetCmd>, runtime: tokio::runtime::Handle) -> Self {
+    pub fn new_minimal(
+        port: u16,
+        storage: Arc<AppStorage>,
+        data_dir: PathBuf,
+        cmd_tx: mpsc::UnboundedSender<NetCmd>,
+        runtime: tokio::runtime::Handle,
+    ) -> Self {
         let cfg = AppConfig::load();
         let is_first = AppStorage::ks_read(&storage.db, &storage.auth_ks, |snap, ks| {
             snap.get(ks, b"auth:default")
                 .map(|opt| opt.is_none())
                 .map_err(|e| crate::error::PqcError::Storage(format!("get: {e}")))
-        }).unwrap_or(true);
+        })
+        .unwrap_or(true);
         let onboarding = is_first;
         Self {
             data_dir,
@@ -27,7 +34,7 @@ impl App {
             runtime: Some(runtime),
             setup_pending: false,
             setup_shared: None,
-            mnemonic_phrase: None,
+            pending_identity_seed: None,
             net: AppNet {
                 peer_id_hex: String::new(),
                 safety_code: String::new(),
@@ -62,8 +69,6 @@ impl App {
                 ob_compression_level: cfg.compression_level.to_string(),
                 ob_self_destruct: false,
                 ob_auth_error: String::new(),
-                mnemonic_saved: false,
-                recovery_passphrase_set: false,
                 pin_enabled: false,
                 pin_hash: [0u8; 32],
                 pin_locked_permanent: false,
@@ -75,6 +80,9 @@ impl App {
                 peer_key_packages: HashMap::new(),
                 message_cache: HashMap::new(),
                 room_relays: HashMap::new(),
+                room_relay_fingerprints: HashMap::new(),
+                authorized_mls_peers: HashMap::new(),
+                pending_peer_messages: Vec::new(),
             },
             cfg: AppCfg {
                 cfg_tor_bridge: cfg.tor_bridge.clone(),
@@ -94,7 +102,9 @@ impl App {
     }
 
     pub fn try_setup(&mut self, password: &str) {
-        if self.setup_pending { return; }
+        if self.setup_pending {
+            return;
+        }
         self.auth.passphrase_error.clear();
 
         let is_first = match self.storage.as_ref() {
@@ -102,13 +112,17 @@ impl App {
                 snap.get(ks, b"auth:default")
                     .map(|opt| opt.is_none())
                     .map_err(|e| crate::error::PqcError::Storage(format!("get: {e}")))
-            }).unwrap_or(true),
-            None => { self.auth.passphrase_error = "Storage not initialized".into(); return; }
+            })
+            .unwrap_or(true),
+            None => {
+                self.auth.passphrase_error = "Storage not initialized".into();
+                return;
+            }
         };
         self.auth.is_first = is_first;
 
-        if password.len() < 10 {
-            self.auth.passphrase_error = if is_first { l10n::tr("passphrase_too_short").to_owned() } else { l10n::tr("passphrase_wrong").to_owned() };
+        if is_first {
+            self.auth.passphrase_error = "Complete onboarding before login".into();
             return;
         }
 
@@ -121,7 +135,12 @@ impl App {
                         self.auth.passphrase_error = format!("Locked. {mins}m{secs}s");
                         return;
                     }
-                    _ => {}
+                    Ok(_) => {}
+                    Err(e) => {
+                        self.auth.passphrase_error =
+                            format!("Authentication state unavailable: {e}");
+                        return;
+                    }
                 }
             }
         }
@@ -130,9 +149,15 @@ impl App {
         let port = self.net.port;
         let data_dir = self.data_dir.clone();
         let storage = match self.storage.take() {
-            Some(s) => s, None => { self.auth.passphrase_error = "Storage lost".into(); self.setup_pending = false; return; }
+            Some(s) => s,
+            None => {
+                self.auth.passphrase_error = "Storage lost".into();
+                self.setup_pending = false;
+                return;
+            }
         };
         let runtime = self.runtime.take();
+        let password = zeroize::Zeroizing::new(password.to_owned());
         let shared: Arc<ParkingMutex<Option<SetupPayload>>> = Arc::new(ParkingMutex::new(None));
         self.setup_shared = Some(shared.clone());
 
@@ -146,70 +171,144 @@ impl App {
             .name("setup".into())
             .stack_size(4 * 1024 * 1024)
             .spawn(move || {
-            crate::dlog!("[setup] thread started");
+                crate::dlog!("[setup] thread started");
 
-            let result: Result<(), String> = (|| {
-                if is_first {
-                    let s_guard = s_ref.lock();
-                    let s = s_guard.as_ref().ok_or("Storage lost".to_owned())?;
-                    AppStorage::ks_write(&s.db, &s.auth_ks, |tx, ks| {
-                        tx.insert(ks, b"auth:default", b"1");
-                        Ok(())
-                    }).map_err(|e| format!("Store: {e:?}"))?;
-                    drop(s_guard);
-                } else {
-                    let s_guard = s_ref.lock();
-                    let s = s_guard.as_ref().ok_or("Storage lost".to_owned())?;
-                    if let Err(e) = crate::auth::passphrase::clear_failed_attempts(s, "default") {
-                        eprintln!("[auth] 清除失败记录失败: {e}");
+                let result: Result<(), String> = (|| {
+                    let identity_seed = {
+                        let s_guard = s_ref.lock();
+                        let s = s_guard.as_ref().ok_or("Storage lost".to_owned())?;
+                        match crate::auth::passphrase::login_mode(s)
+                            .map_err(|e| format!("Login policy: {e:?}"))?
+                        {
+                            crate::auth::passphrase::LoginMode::Passphrase => {
+                                match crate::auth::passphrase::unlock_login_identity_seed(
+                                    s,
+                                    password.as_str(),
+                                )
+                                .map_err(|e| format!("Login verification: {e:?}"))?
+                                {
+                                    Some(seed) => seed,
+                                    None => {
+                                        let lock_secs =
+                                            crate::auth::passphrase::record_failed_attempt(
+                                                s, "default",
+                                            )
+                                            .map_err(|e| format!("Login failed: {e:?}"))?;
+                                        if lock_secs > 0 {
+                                            let mins = lock_secs / 60;
+                                            let secs = lock_secs % 60;
+                                            return Err(format!("Locked. {mins}m{secs}s"));
+                                        }
+                                        return Err(l10n::tr("passphrase_wrong").to_owned());
+                                    }
+                                }
+                            }
+                            crate::auth::passphrase::LoginMode::UnsupportedLegacy => {
+                                return Err(
+                                    "Legacy identity profiles cannot be recovered or migrated; destroy this local profile and create a new identity"
+                                        .into(),
+                                );
+                            }
+                            crate::auth::passphrase::LoginMode::Uninitialized => {
+                                return Err("Profile is not initialized".into());
+                            }
+                        }
+                    };
+
+                    if is_first {
+                        let s_guard = s_ref.lock();
+                        let s = s_guard.as_ref().ok_or("Storage lost".to_owned())?;
+                        AppStorage::ks_write(&s.db, &s.auth_ks, |tx, ks| {
+                            tx.insert(ks, b"auth:default", b"1");
+                            Ok(())
+                        })
+                        .map_err(|e| format!("Store: {e:?}"))?;
+                        drop(s_guard);
+                    } else {
+                        let s_guard = s_ref.lock();
+                        let s = s_guard.as_ref().ok_or("Storage lost".to_owned())?;
+                        crate::auth::passphrase::clear_failed_attempts(s, "default")
+                            .map_err(|e| format!("Clear authentication state: {e}"))?;
+                        drop(s_guard);
                     }
-                    drop(s_guard);
-                }
 
-                crate::auth::passphrase::set_username("default");
-                let s = s_ref.lock().take()
-                    .ok_or("Storage lost".to_owned())?;
-                let r = r_ref.lock().take();
-                {
-                    let mut cfg = AppConfig::load();
-                    cfg.username = "default".into();
-                    cfg.save();
+                    crate::auth::passphrase::set_username("default");
+                    let s = s_ref.lock().take().ok_or("Storage lost".to_owned())?;
+                    let r = r_ref.lock().take();
+                    {
+                        let mut cfg = AppConfig::load();
+                        cfg.username = "default".into();
+                        cfg.save();
+                    }
+                    let (
+                        storage,
+                        runtime,
+                        cmd_tx,
+                        event_rx,
+                        peer_id_hex,
+                        safety_code,
+                        identity_pk_hex,
+                        identity_pk_bytes,
+                        messages,
+                    ) = setup_identity_and_network(
+                        s,
+                        port,
+                        data_dir.clone(),
+                        r,
+                        Some(identity_seed),
+                    )?;
+                    // 清理上次崩溃残留的 .pending 文件
+                    let _ = crate::crypto::file_integrity::scan_orphans(&data_dir);
+                    let mut payload = SetupPayload::success((
+                        storage,
+                        runtime.clone(),
+                        cmd_tx,
+                        event_rx,
+                        peer_id_hex,
+                        safety_code,
+                        identity_pk_hex,
+                        identity_pk_bytes,
+                        messages,
+                    ));
+                    payload.storage = storage_holder.lock().take().or(payload.storage);
+                    payload.runtime = runtime_holder.lock().take().or(payload.runtime);
+                    *shared.lock() = Some(payload);
+                    crate::dlog!("[setup] SUCCESS");
+                    Ok(())
+                })();
+                if let Err(e) = result {
+                    crate::dlog!("[setup-thread] ERROR: {}", e);
+                    crate::dlog!("[setup] ERROR: {}", e);
+                    let s = storage_holder.lock().take();
+                    let r = runtime_holder.lock().take();
+                    *shared.lock() = Some(SetupPayload::error_with(s, r, e));
                 }
-                let (storage, runtime, cmd_tx, event_rx, peer_id_hex, safety_code, identity_pk_hex, identity_pk_bytes, messages) =
-                    setup_identity_and_network(s, port, data_dir.clone(), r)?;
-                // 清理上次崩溃残留的 .pending 文件
-                let _ = crate::crypto::file_integrity::scan_orphans(&data_dir);
-                let mut payload = SetupPayload::success((storage, runtime.clone(), cmd_tx, event_rx, peer_id_hex, safety_code, identity_pk_hex, identity_pk_bytes, messages));
-                payload.storage = storage_holder.lock().take().or(payload.storage);
-                payload.runtime = runtime_holder.lock().take().or(payload.runtime);
-                *shared.lock() = Some(payload);
-                crate::dlog!("[setup] SUCCESS");
-                Ok(())
-            })();
-            if let Err(e) = result {
-                crate::dlog!("[setup-thread] ERROR: {}", e);
-                crate::dlog!("[setup] ERROR: {}", e);
-                let s = storage_holder.lock().take();
-                let r = runtime_holder.lock().take();
-                *shared.lock() = Some(SetupPayload::error_with(s, r, e));
-            }
-        });
+            });
     }
 
     pub fn poll_setup_result(&mut self) {
-        if !self.setup_pending { return; }
+        if !self.setup_pending {
+            return;
+        }
         let payload = if let Some(ref shared) = self.setup_shared {
             shared.lock().take()
-        } else { return };
+        } else {
+            return;
+        };
         if let Some(payload) = payload {
             crate::dlog!("[poll] got payload, error={}", payload.error.is_some());
             self.setup_pending = false;
             self.setup_shared = None;
+            self.pending_identity_seed = payload.pending_identity_seed;
             if let Some(err) = payload.error {
                 crate::dlog!("[room-load] SETUP ERROR: {}", err);
                 crate::auth::passphrase::lock();
-                if let Some(s) = payload.storage { self.storage = Some(s); }
-                if let Some(rt) = payload.runtime { self.runtime = Some(rt); }
+                if let Some(s) = payload.storage {
+                    self.storage = Some(s);
+                }
+                if let Some(rt) = payload.runtime {
+                    self.runtime = Some(rt);
+                }
                 self.auth.passphrase_error = err;
                 return;
             }
@@ -221,19 +320,26 @@ impl App {
             self.net.safety_code = payload.safety_code;
             self.net.identity_pk_hex = payload.identity_pk_hex;
             self.net.identity_pk_bytes = payload.identity_pk_bytes;
-            self.mnemonic_phrase = payload.mnemonic_phrase;
             self.ui.messages = payload.messages;
-            self.net.status_text = format!("{} - {}", self.net.peer_id_hex, l10n::tr("status_ready"));
+            self.net.status_text =
+                format!("{} - {}", self.net.peer_id_hex, l10n::tr("status_ready"));
 
             self.net.identity_loaded = true;
+            self.auth.passphrase_error.clear();
 
             // 从磁盘恢复 MLS 房间状态和对端 KeyPackage
-            let (room_count, kp_count, has_default, default_room_error) = if let Some(ref storage) = self.storage {
+            let (room_count, kp_count, has_default, default_room_error) = if let Some(ref storage) =
+                self.storage
+            {
                 crate::dlog!("[room-load] loading rooms from disk...");
                 let rooms = load_rooms_from_disk_raw(storage);
                 let peer_kps = load_peer_kps_from_disk(storage);
                 let room_count = rooms.len();
-                crate::dlog!("[room-load] loaded {} rooms from disk (keys: {})", rooms.len(), self.room.room_keys.len());
+                crate::dlog!(
+                    "[room-load] loaded {} rooms from disk (keys: {})",
+                    rooms.len(),
+                    self.room.room_keys.len()
+                );
                 let kp_count = peer_kps.len();
                 let default_rid = default_room_id();
                 for (rid, state) in rooms {
@@ -243,7 +349,12 @@ impl App {
                         l10n::tr_fmt1("room_default_name", &hex::encode(rid)[..8].to_string())
                     };
                     let rid_hex = hex::encode(rid);
-                    crate::dlog!("[room-load] room: {} ({}), is_default={}", name, &rid_hex[..16], rid == default_rid);
+                    crate::dlog!(
+                        "[room-load] room: {} ({}), is_default={}",
+                        name,
+                        &rid_hex[..16],
+                        rid == default_rid
+                    );
                     self.room.rooms.push((rid, name));
                     self.room.room_keys.insert(rid, state);
                 }
@@ -251,14 +362,24 @@ impl App {
 
                 // 确保默认群组存在
                 let has_default = self.room.rooms.iter().any(|(rid, _)| *rid == default_rid);
-                crate::dlog!("[room-load] has_default_room={}, room_count={}", has_default, self.room.rooms.len());
+                crate::dlog!(
+                    "[room-load] has_default_room={}, room_count={}",
+                    has_default,
+                    self.room.rooms.len()
+                );
                 let mut default_room_error = None;
                 if !has_default {
                     crate::dlog!("[room-load] creating default room...");
-                    match MlsGroupState::create(default_rid.to_vec(), l10n::tr("room_local"), 0, false) {
+                    match MlsGroupState::create(
+                        default_rid.to_vec(),
+                        l10n::tr("room_local"),
+                        0,
+                        false,
+                    ) {
                         Ok(state) => {
                             let save_result = (|| -> Result<(), crate::error::PqcError> {
-                                let enc_key = crate::crypto::mls_group::derive_room_key(&default_rid)?;
+                                let enc_key =
+                                    crate::crypto::mls_group::derive_room_key(&default_rid)?;
                                 let data = state.serialize_encrypted(&enc_key)?;
                                 let db_key = format!("room:state:{}", hex::encode(default_rid));
                                 AppStorage::ks_write(&storage.db, &storage.rooms_ks, |tx, ks| {
@@ -268,14 +389,21 @@ impl App {
                                 Ok(())
                             })();
                             match save_result {
-                                Ok(()) => crate::dlog!("[room-load] default room saved successfully"),
-                                Err(e) => crate::dlog!("[room-load] FAILED to save default room: {:?}", e),
+                                Ok(()) => {
+                                    crate::dlog!("[room-load] default room saved successfully")
+                                }
+                                Err(e) => {
+                                    crate::dlog!("[room-load] FAILED to save default room: {:?}", e)
+                                }
                             }
                             self.room.room_keys.insert(default_rid, state);
-                            self.room.rooms.push((default_rid, l10n::tr("room_local").to_owned()));
+                            self.room
+                                .rooms
+                                .push((default_rid, l10n::tr("room_local").to_owned()));
                         }
                         Err(e) => {
-                            default_room_error = Some(l10n::tr_fmt1("msg_default_room_failed", &format!("{e:?}")));
+                            default_room_error =
+                                Some(l10n::tr_fmt1("msg_default_room_failed", &format!("{e:?}")));
                         }
                     }
                 }
@@ -285,7 +413,11 @@ impl App {
                 for &(rid, _) in &self.room.rooms {
                     if let Ok(msgs) = crate::store::history::load_room_messages(storage, &rid) {
                         if !msgs.is_empty() {
-                            crate::dlog!("[room-load] loaded {} messages for room {}", msgs.len(), hex::encode(rid));
+                            crate::dlog!(
+                                "[room-load] loaded {} messages for room {}",
+                                msgs.len(),
+                                hex::encode(rid)
+                            );
                             loaded_msgs.push((rid, msgs));
                         }
                     }
@@ -303,10 +435,18 @@ impl App {
                 self.add_msg(MsgDir::System, "", &err_msg);
             }
             if room_count > 0 || has_default {
-                self.add_msg(MsgDir::System, "", &l10n::tr_fmt1("msg_restored_rooms", &room_count));
+                self.add_msg(
+                    MsgDir::System,
+                    "",
+                    &l10n::tr_fmt1("msg_restored_rooms", &room_count),
+                );
             }
             if kp_count > 0 {
-                self.add_msg(MsgDir::System, "", &l10n::tr_fmt1("msg_restored_kp", &kp_count));
+                self.add_msg(
+                    MsgDir::System,
+                    "",
+                    &l10n::tr_fmt1("msg_restored_kp", &kp_count),
+                );
             }
 
             // 加载自我便签（永久保存，无上限）
@@ -324,7 +464,11 @@ impl App {
             if self.ui.messages.is_empty() {
                 self.add_msg(MsgDir::System, "", "Welcome to Nyarl!");
             } else {
-                self.add_msg(MsgDir::System, "", &l10n::tr_fmt1("msg_restored_msgs", &self.ui.messages.len()));
+                self.add_msg(
+                    MsgDir::System,
+                    "",
+                    &l10n::tr_fmt1("msg_restored_msgs", &self.ui.messages.len()),
+                );
             }
         }
     }

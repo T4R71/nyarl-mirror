@@ -3,11 +3,21 @@ use std::sync::atomic::{AtomicU8, Ordering};
 /// 0 = Chinese, 1 = English
 static CURRENT_LANG: AtomicU8 = AtomicU8::new(0);
 
-pub fn set_lang_en() { CURRENT_LANG.store(1, Ordering::Relaxed); }
-pub fn set_lang_zh() { CURRENT_LANG.store(0, Ordering::Relaxed); }
-pub fn is_zh() -> bool { CURRENT_LANG.load(Ordering::Relaxed) == 0 }
-pub fn is_en() -> bool { CURRENT_LANG.load(Ordering::Relaxed) == 1 }
-pub fn lang_code() -> u8 { CURRENT_LANG.load(Ordering::Relaxed) }
+pub fn set_lang_en() {
+    CURRENT_LANG.store(1, Ordering::Relaxed);
+}
+pub fn set_lang_zh() {
+    CURRENT_LANG.store(0, Ordering::Relaxed);
+}
+pub fn is_zh() -> bool {
+    CURRENT_LANG.load(Ordering::Relaxed) == 0
+}
+pub fn is_en() -> bool {
+    CURRENT_LANG.load(Ordering::Relaxed) == 1
+}
+pub fn lang_code() -> u8 {
+    CURRENT_LANG.load(Ordering::Relaxed)
+}
 
 // ── 中文翻译表 ──
 static TRANSLATIONS_ZH: phf::Map<&'static str, &'static str> = phf::phf_map! {
@@ -26,12 +36,6 @@ static TRANSLATIONS_ZH: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "return_button" => "解锁",
     "confirm_button" => "确认",
     "return_wrong" => "密码错误",
-    "return_keyfile" => "加载密钥文件",
-    "keyfile_prompt" => "选择 .nyarl-key 文件",
-    "keyfile_hint" => ".nyarl-key 文件路径",
-    "keyfile_browse" => "浏览…",
-    "keyfile_invalid" => "密钥文件无效",
-
     // ── 首次引导 ──
     "onboarding_title" => "欢迎使用 Nyarl",
     "ob_step1_title" => "选择语言",
@@ -39,25 +43,19 @@ static TRANSLATIONS_ZH: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "ob_step2_title" => "设置昵称",
     "ob_step2_desc" => "希望别人怎么称呼你？",
     "ob_nickname_hint" => "留空则随机生成",
-    "ob_step3_title" => "选择认证方式",
+    "ob_step3_title" => "设置应用解锁口令",
     "ob_step3_desc" => "选择保护身份的方式",
     "ob_auth_password" => "密码",
     "ob_auth_password_desc" => "可记忆的密码（~1秒登录）",
-    "ob_auth_keyfile" => "密钥文件",
-    "ob_auth_keyfile_desc" => "使用密钥文件瞬间登录",
-    "ob_auth_keyfile_warn" => "⚠️ 密钥文件丢失后身份将无法恢复",
     "ob_pin_hint" => "TPM 已保护你的身份。\n  PIN 可选 — 仅锁界面不锁数据。\n  可直接跳过。",
     "ob_pin_label" => "输入 4-8 位 PIN（Tab/Enter 跳过）",
     "ob_pin_skip" => "跳过",
-    "ob_passphrase_title" => "恢复密码",
-    "ob_passphrase_hint" => "可选。为助记词添加第二重保护。\n  设置后恢复时需要 24 词 + 此密码。\n  留空跳过（安全性仍然足够）。",
+    "ob_passphrase_title" => "应用解锁口令",
+    "ob_passphrase_hint" => "必须设置且不能为空。身份只能由本机 TPM 与此口令共同解锁；设备或口令丢失后无法恢复。",
     "ob_passphrase_label" => "密码",
     "ob_passphrase_confirm" => "确认密码",
     "ob_passphrase_mismatch" => "两次输入不一致",
     "ob_passphrase_weak" => "密码太弱。至少10位，包含大写/小写/数字中至少两类",
-    "ob_generate_key" => "生成密钥文件",
-    "ob_keyfile_saved" => "密钥文件已保存到：",
-    "ob_keyfile_save_hint" => "请备份此文件！丢失将无法恢复身份。",
     "ob_step4_title" => "偏好设置",
     "ob_step4_desc" => "配置额外选项",
     "ob_compression" => "启用流量压缩",
@@ -75,7 +73,6 @@ static TRANSLATIONS_ZH: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "ob_summary_nickname" => "昵称",
     "ob_summary_auth" => "认证",
     "ob_summary_auth_pw" => "密码",
-    "ob_summary_auth_key" => "密钥文件",
     "ob_summary_hint" => "所有设置均可随时在「设置」中修改",
 
     // ── 顶栏 ──
@@ -100,6 +97,7 @@ static TRANSLATIONS_ZH: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "system" => "",
     "room_prefix" => "[群组]",
     "unencrypted" => "[未加密]",
+    "unencrypted_msg" => "[未加密] {}: {}",
     "file_sent" => "[文件已发送]",
     "peer" => "对端",
 
@@ -141,6 +139,7 @@ static TRANSLATIONS_ZH: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "port" => "端口:",
     "username" => "用户名:",
     "language" => "语言:",
+    "lang" => "语言",
     "lang_zh" => "中文",
     "lang_en" => "English",
 
@@ -279,7 +278,7 @@ static TRANSLATIONS_ZH: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "room_file_upload_fail" => "上传失败: {}",
     "room_file_no_relay" => "未配置中继服务器",
     "room_file_no_room" => "请先选择一个群组",
-    "room_file_no_key" => "房间密钥不可用",
+    "room_file_no_key" => "房间加密状态不可用",
     "room_file_list_hint" => "↑↓ 选择  Enter 下载  Esc 关闭",
 
     // ── 面板 UI ──
@@ -367,7 +366,7 @@ static TRANSLATIONS_ZH: phf::Map<&'static str, &'static str> = phf::phf_map! {
     // ── 房间设置弹窗 ──
     "popup_room_settings" => "房间设置",
     "settings_name" => "名称:",
-    "settings_pq_key" => "PQ 密钥:",
+    "settings_room_crypto" => "房间加密:",
 
     // ── 文件发送弹窗 ──
     "popup_send_file" => "发送文件",
@@ -380,20 +379,15 @@ static TRANSLATIONS_ZH: phf::Map<&'static str, &'static str> = phf::phf_map! {
 
     // ── 登录界面 ──
     "login_title" => "登录",
+    "login_welcome" => "欢迎回来",
     "login_unlocked" => "已解锁!",
     "login_loading" => "加载中...",
     "login_passphrase" => "输入密码:",
     "login_quit" => "退出",
     "login_auto_detect" => "(自动检测)",
-    "login_keyfile_path" => "密钥文件路径:",
     "login_no_auth" => "无认证记录",
-    "login_wrong_keyfile" => "密钥文件错误",
-    "login_keyfile_not_found" => "未找到密钥文件",
-    "login_recovery" => "恢复身份",
-    "login_recovery_label" => "输入 24 个助记词",
-    "login_recovery_hint" => "输入你的 24 个助记词\n来在这台设备上恢复身份。",
-    "login_recovering" => "正在派生密钥...",
-    "pin_permanent_locked" => "错误次数过多，需要恢复。\n请输入助记词恢复身份。",
+    "pin_permanent_title" => "身份已锁定",
+    "pin_permanent_locked" => "PIN 错误次数已达上限。此身份不提供恢复；只能明确销毁本机数据后创建新身份。",
     "pin_prompt" => "输入 PIN 解锁",
     "pin_wrong" => "PIN 错误",
 
@@ -404,8 +398,6 @@ static TRANSLATIONS_ZH: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "ob_auth_select" => "确认选择",
     "ob_passphrase_repeat" => "重复密码",
     "ob_switch_method" => "切换方式",
-    "ob_keyfile_empty" => "(留空自动生成)",
-    "ob_keyfile_path_label" => "路径",
     "ob_pref_compression" => "压缩",
     "ob_pref_compression_desc" => "(减少带宽)",
     "ob_pref_selfdestruct" => "自毁",
@@ -452,12 +444,9 @@ static TRANSLATIONS_ZH: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "msg_send_kp_hint" => "将此 KeyPackage 发送给房间创建者:",
     "msg_keypackage" => "密钥包: {}",
     "msg_no_room_selected" => "未选择房间。",
-    "msg_room_key_unavail" => "房间密钥不可用。",
-    "msg_pq_key_set" => "PQ 房间密钥已设置。",
-    "msg_room_key_size" => "房间密钥必须为 32 字节 (64 位十六进制)。",
-    "msg_invalid_hex" => "无效的十六进制。",
+    "msg_room_key_unavail" => "房间加密状态不可用。",
     "msg_room_id_short" => "房间 ID: {}...",
-    "msg_pq_key_status" => "PQ 密钥: {}",
+    "msg_room_crypto_status" => "房间加密: {}",
     "msg_room_invite" => "房间邀请: {}",
     "msg_no_relay_config" => "未配置中继。使用 /settings 设置。",
     "msg_invite_code" => "邀请码: {}",
@@ -484,12 +473,6 @@ static TRANSLATIONS_EN: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "return_button" => "Unlock",
     "confirm_button" => "Confirm",
     "return_wrong" => "Incorrect",
-    "return_keyfile" => "Load Key File",
-    "keyfile_prompt" => "Select .nyarl-key file",
-    "keyfile_hint" => "Path to .nyarl-key",
-    "keyfile_browse" => "Browse…",
-    "keyfile_invalid" => "Invalid key file",
-
     // ── 首次引导 ──
     "onboarding_title" => "Welcome to Nyarl",
     "ob_step1_title" => "Choose Language",
@@ -497,25 +480,19 @@ static TRANSLATIONS_EN: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "ob_step2_title" => "Set Nickname",
     "ob_step2_desc" => "How should others call you?",
     "ob_nickname_hint" => "Empty for random name",
-    "ob_step3_title" => "Choose Authentication",
+    "ob_step3_title" => "Set Application Passphrase",
     "ob_step3_desc" => "Choose how to protect your identity",
     "ob_auth_password" => "Password",
     "ob_auth_password_desc" => "Memorable passphrase (~1s login)",
-    "ob_auth_keyfile" => "Key File",
-    "ob_auth_keyfile_desc" => "Instant login with .nyarl-key file",
-    "ob_auth_keyfile_warn" => "⚠️ If key file is lost, your identity is unrecoverable",
     "ob_pin_hint" => "Your identity is already secured by TPM.\n  A PIN is optional — it only locks the screen,\n  not the data. You can skip this step.",
     "ob_pin_label" => "Enter 4-8 digit PIN (or Tab/Enter to skip)",
     "ob_pin_skip" => "Skip",
-    "ob_passphrase_title" => "Recovery Passphrase",
-    "ob_passphrase_hint" => "Optional. Adds a second factor to your\n  recovery phrase. If set, both the 24 words\n  AND this passphrase are needed to recover.\n  Leave empty to skip.",
+    "ob_passphrase_title" => "Application Passphrase",
+    "ob_passphrase_hint" => "Required and non-empty. This device's TPM and the application passphrase are both required to unlock the identity. Loss of either is permanent.",
     "ob_passphrase_label" => "Passphrase",
     "ob_passphrase_confirm" => "Confirm",
     "ob_passphrase_mismatch" => "Passphrases do not match",
     "ob_passphrase_weak" => "Too weak. Use at least 10 chars with 2 of: upper, lower, digit",
-    "ob_generate_key" => "Generate Key File",
-    "ob_keyfile_saved" => "Key file saved to:",
-    "ob_keyfile_save_hint" => "Backup this file! Loss = unrecoverable.",
     "ob_step4_title" => "Preferences",
     "ob_step4_desc" => "Configure additional options",
     "ob_compression" => "Enable compression",
@@ -533,7 +510,6 @@ static TRANSLATIONS_EN: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "ob_summary_nickname" => "Nickname",
     "ob_summary_auth" => "Auth",
     "ob_summary_auth_pw" => "Password",
-    "ob_summary_auth_key" => "Key File",
     "ob_summary_hint" => "All settings can be changed later in Settings",
 
     // ── 顶栏 ──
@@ -558,6 +534,7 @@ static TRANSLATIONS_EN: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "system" => "",
     "room_prefix" => "[Room]",
     "unencrypted" => "[Unencrypted]",
+    "unencrypted_msg" => "[Unencrypted] {}: {}",
     "file_sent" => "[File Sent]",
     "peer" => "Peer",
 
@@ -599,6 +576,7 @@ static TRANSLATIONS_EN: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "port" => "Port:",
     "username" => "Username:",
     "language" => "Language:",
+    "lang" => "Language",
     "lang_zh" => "中文",
     "lang_en" => "English",
 
@@ -737,7 +715,7 @@ static TRANSLATIONS_EN: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "room_file_upload_fail" => "Upload failed: {}",
     "room_file_no_relay" => "No relay configured",
     "room_file_no_room" => "Select a room first",
-    "room_file_no_key" => "Room key unavailable",
+    "room_file_no_key" => "Room crypto state unavailable",
     "room_file_list_hint" => "↑↓ select  Enter download  Esc close",
 
     // ── 面板 UI ──
@@ -825,7 +803,7 @@ static TRANSLATIONS_EN: phf::Map<&'static str, &'static str> = phf::phf_map! {
     // ── 房间设置弹窗 ──
     "popup_room_settings" => "Room Settings",
     "settings_name" => "Name:",
-    "settings_pq_key" => "PQ Key:",
+    "settings_room_crypto" => "Room Crypto:",
 
     // ── 文件发送弹窗 ──
     "popup_send_file" => "Send File",
@@ -838,20 +816,15 @@ static TRANSLATIONS_EN: phf::Map<&'static str, &'static str> = phf::phf_map! {
 
     // ── 登录界面 ──
     "login_title" => "Login",
+    "login_welcome" => "Welcome back",
     "login_unlocked" => "Unlocked!",
     "login_loading" => "Loading...",
     "login_passphrase" => "Enter passphrase:",
     "login_quit" => "Quit",
     "login_auto_detect" => "(auto-detect)",
-    "login_keyfile_path" => "Key file path:",
     "login_no_auth" => "No auth record",
-    "login_wrong_keyfile" => "Wrong key file",
-    "login_keyfile_not_found" => "Key file not found",
-    "login_recovery" => "Recovery",
-    "login_recovery_label" => "Enter 24-word recovery phrase",
-    "login_recovery_hint" => "Enter your 24-word mnemonic phrase\nto recover your identity on this device.",
-    "login_recovering" => "Deriving keys...",
-    "pin_permanent_locked" => "Too many failures. Recovery required.\nEnter your mnemonic phrase to restore.",
+    "pin_permanent_title" => "Identity Locked",
+    "pin_permanent_locked" => "The PIN attempt limit was reached. This identity has no recovery path; explicitly destroy the local profile before creating a new identity.",
     "pin_prompt" => "Enter PIN to unlock",
     "pin_wrong" => "Wrong PIN",
 
@@ -862,8 +835,6 @@ static TRANSLATIONS_EN: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "ob_auth_select" => "Select",
     "ob_passphrase_repeat" => "Repeat passphrase",
     "ob_switch_method" => "Switch method",
-    "ob_keyfile_empty" => "(empty = auto-generate)",
-    "ob_keyfile_path_label" => "Path",
     "ob_pref_compression" => "Compression",
     "ob_pref_compression_desc" => "(reduce bandwidth)",
     "ob_pref_selfdestruct" => "Auto-destruct",
@@ -910,12 +881,9 @@ static TRANSLATIONS_EN: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "msg_send_kp_hint" => "Send this KeyPackage to the room creator:",
     "msg_keypackage" => "KeyPackage: {}",
     "msg_no_room_selected" => "No room selected.",
-    "msg_room_key_unavail" => "Room key not available.",
-    "msg_pq_key_set" => "PQ room key set.",
-    "msg_room_key_size" => "Room key must be 32 bytes (64 hex chars).",
-    "msg_invalid_hex" => "Invalid hex.",
+    "msg_room_key_unavail" => "Room crypto state unavailable.",
     "msg_room_id_short" => "Room ID: {}...",
-    "msg_pq_key_status" => "PQ key: {}",
+    "msg_room_crypto_status" => "Room crypto: {}",
     "msg_room_invite" => "Room invite: {}",
     "msg_no_relay_config" => "No relay configured. Use /settings to set one.",
     "msg_invite_code" => "Invite code: {}",
@@ -943,12 +911,16 @@ pub fn tr(key: &str) -> &'static str {
 
 /// Format a translation with one argument
 pub fn tr_fmt1(key: &str, a1: &dyn std::fmt::Display) -> String {
-    tr(key).replacen("{}", &a1.to_string(), 1).replacen("{:?}", &a1.to_string(), 1)
+    tr(key)
+        .replacen("{}", &a1.to_string(), 1)
+        .replacen("{:?}", &a1.to_string(), 1)
 }
 
 /// Format a translation with two arguments
 pub fn tr_fmt2(key: &str, a1: &dyn std::fmt::Display, a2: &dyn std::fmt::Display) -> String {
-    tr(key).replacen("{}", &a1.to_string(), 1).replacen("{}", &a2.to_string(), 1)
+    tr(key)
+        .replacen("{}", &a1.to_string(), 1)
+        .replacen("{}", &a2.to_string(), 1)
 }
 
 /// Generate a random 4-char hex suffix

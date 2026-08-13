@@ -9,18 +9,169 @@ pub const CMD_FILE_UPLOAD_DATA: u8 = 0x14;
 pub const CMD_FILE_UPLOAD_DONE: u8 = 0x15;
 pub const CMD_FILE_LIST: u8 = 0x16;
 pub const CMD_FILE_DOWNLOAD: u8 = 0x17;
-pub const CMD_RESERVED_0X18: u8 = 0x18;
-pub const CMD_RESERVED_0X19: u8 = 0x19;
 pub const CMD_CONFIG_UPDATE: u8 = 0x1A;
 pub const CMD_FILE_RESUME: u8 = 0x1B;
 pub const CMD_FILE_DELETE: u8 = 0x1C;
 pub const CMD_INVITE_GEN: u8 = 0x1D;
 pub const CMD_INVITE_REVOKE: u8 = 0x1E;
 
+/// Authenticated live-room stream envelope marker and version.
+pub(crate) const ROOM_STREAM_MAGIC: &[u8; 8] = b"NYARLRS1";
+/// Live-room frame carrying an MLS ciphertext and its authenticated relay sender.
+pub(crate) const ROOM_STREAM_MESSAGE: u8 = 0x00;
+/// Live-room frame proving that the relay admitted a new member.
+pub(crate) const ROOM_STREAM_MEMBER_JOINED: u8 = 0x01;
+
+pub(crate) fn room_stream_frame(kind: u8, parts: &[&[u8]]) -> Vec<u8> {
+    let payload_len = parts
+        .iter()
+        .fold(0usize, |len, part| len.saturating_add(part.len()));
+    let mut frame = Vec::with_capacity(
+        ROOM_STREAM_MAGIC
+            .len()
+            .saturating_add(1)
+            .saturating_add(payload_len),
+    );
+    frame.extend_from_slice(ROOM_STREAM_MAGIC);
+    frame.push(kind);
+    for part in parts {
+        frame.extend_from_slice(part);
+    }
+    frame
+}
+
 /// 响应状态字节
 pub const STATUS_OK: u8 = 0x00;
 pub const STATUS_ERR: u8 = 0x01;
 pub const STATUS_NOT_FOUND: u8 = 0x02;
+
+pub const MAX_ROOM_CONFIG_BYTES: usize = 16 * 1024;
+
+pub(crate) struct RoomCreateWire<'a> {
+    pub peer_id: [u8; 32],
+    pub room_id: [u8; 32],
+    pub identity_pk: [u8; 32],
+    pub create_token: [u8; 16],
+    pub capability: &'a [u8],
+    pub genesis: &'a [u8],
+    pub signature: [u8; 64],
+    pub config: &'a [u8],
+}
+
+pub(crate) fn parse_room_create_wire(payload: &[u8]) -> Result<RoomCreateWire<'_>, String> {
+    let mut position = 0usize;
+    let peer_id = take_array(payload, &mut position, "creator peer id")?;
+    let room_id = take_array(payload, &mut position, "room id")?;
+    let identity_pk = take_array(payload, &mut position, "creator identity key")?;
+    let create_token = take_array(payload, &mut position, "creation capability token")?;
+    let capability_len = usize::from(u16::from_le_bytes(take_array(
+        payload,
+        &mut position,
+        "creation capability length",
+    )?));
+    let capability = take(payload, &mut position, capability_len, "creation capability")?;
+    let genesis_len = usize::from(u16::from_le_bytes(take_array(
+        payload,
+        &mut position,
+        "signed genesis length",
+    )?));
+    let genesis = take(payload, &mut position, genesis_len, "signed genesis")?;
+    let signature = take_array(payload, &mut position, "creator identity signature")?;
+    let config_len = usize::from(u16::from_le_bytes(take_array(
+        payload,
+        &mut position,
+        "room configuration length",
+    )?));
+    if config_len > MAX_ROOM_CONFIG_BYTES {
+        return Err("room configuration is too large".into());
+    }
+    let config = take(payload, &mut position, config_len, "room configuration")?;
+    if position != payload.len() {
+        return Err("room creation request has trailing bytes".into());
+    }
+    Ok(RoomCreateWire {
+        peer_id,
+        room_id,
+        identity_pk,
+        create_token,
+        capability,
+        genesis,
+        signature,
+        config,
+    })
+}
+
+pub(crate) struct RoomJoinWire {
+    pub peer_id: [u8; 32],
+    pub room_id: [u8; 32],
+    pub identity_pk: [u8; 32],
+    pub invite_token: [u8; 16],
+    pub genesis_hash: [u8; 32],
+    pub signature: [u8; 64],
+}
+
+pub(crate) fn parse_room_join_wire(payload: &[u8]) -> Result<RoomJoinWire, String> {
+    let mut position = 0usize;
+    let wire = RoomJoinWire {
+        peer_id: take_array(payload, &mut position, "joiner peer id")?,
+        room_id: take_array(payload, &mut position, "room id")?,
+        identity_pk: take_array(payload, &mut position, "joiner identity key")?,
+        invite_token: take_array(payload, &mut position, "invite token")?,
+        genesis_hash: take_array(payload, &mut position, "room genesis hash")?,
+        signature: take_array(payload, &mut position, "joiner identity signature")?,
+    };
+    if position != payload.len() {
+        return Err("room join request has trailing bytes".into());
+    }
+    Ok(wire)
+}
+
+pub(crate) struct InviteGenWire {
+    pub peer_id: [u8; 32],
+    pub room_id: [u8; 32],
+    pub genesis_hash: [u8; 32],
+    pub signature: [u8; 64],
+}
+
+pub(crate) fn parse_invite_gen_wire(payload: &[u8]) -> Result<InviteGenWire, String> {
+    let mut position = 0usize;
+    let wire = InviteGenWire {
+        peer_id: take_array(payload, &mut position, "invite author peer id")?,
+        room_id: take_array(payload, &mut position, "room id")?,
+        genesis_hash: take_array(payload, &mut position, "room genesis hash")?,
+        signature: take_array(payload, &mut position, "invite author identity signature")?,
+    };
+    if position != payload.len() {
+        return Err("invite generation request has trailing bytes".into());
+    }
+    Ok(wire)
+}
+
+fn take<'a>(
+    input: &'a [u8],
+    position: &mut usize,
+    len: usize,
+    label: &str,
+) -> Result<&'a [u8], String> {
+    let end = position
+        .checked_add(len)
+        .ok_or_else(|| format!("{label} length overflow"))?;
+    let value = input
+        .get(*position..end)
+        .ok_or_else(|| format!("{label} is truncated"))?;
+    *position = end;
+    Ok(value)
+}
+
+fn take_array<const N: usize>(
+    input: &[u8],
+    position: &mut usize,
+    label: &str,
+) -> Result<[u8; N], String> {
+    take(input, position, N, label)?
+        .try_into()
+        .map_err(|_| format!("{label} has an invalid length"))
+}
 
 /// 历史消息 TTL（秒）
 pub const HISTORY_TTL_SECS: u64 = 604_800; // 7 days

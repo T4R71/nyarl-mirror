@@ -3,13 +3,18 @@
 //! 监听 localhost 随机端口，接受子进程连接。
 //! 每个子进程连接由独立 tokio task 处理。
 
-use crate::ipc::{IpcToChild, IpcToParent, read_frame, write_frame};
+use crate::ipc::{read_frame, write_frame, IpcToChild, IpcToParent};
+use parking_lot::Mutex as ParkingMutex;
 use rand::RngCore as _;
 use std::collections::HashMap;
 use std::sync::Arc;
-use parking_lot::Mutex as ParkingMutex;
+use std::time::Duration;
+use subtle::ConstantTimeEq as _;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
+
+const IPC_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_IPC_CONNECTIONS: usize = 64;
 
 /// 回调类型：接收 `peer_id`，返回 (标题, 历史消息)
 pub type OnHelloCallback = Arc<dyn Fn(&str) -> (String, Vec<crate::app::Message>) + Send + Sync>;
@@ -19,17 +24,21 @@ pub struct ChildHandle {
     pub tx: mpsc::UnboundedSender<IpcToChild>,
 }
 
+pub struct PendingChild {
+    pub child: std::process::Child,
+    pub auth_token: String,
+}
+
 pub struct IpcServer {
     pub port: u16,
-    pub auth_token: String,
     pub children: Arc<ParkingMutex<HashMap<String, ChildHandle>>>,
-    pub pending_children: Arc<ParkingMutex<HashMap<String, std::process::Child>>>,
+    pub pending_children: Arc<ParkingMutex<HashMap<String, PendingChild>>>,
     pub message_queue: Arc<ParkingMutex<Vec<(String, String)>>>,
     shutdown_tx: Option<mpsc::UnboundedSender<()>>,
 }
 
 impl IpcServer {
-    /// 启动 IPC 服务端，返回 (server, port, `auth_token`)
+    /// 启动 IPC 服务端。
     /// 接收一个回调，在子进程发送 hello 后调用以获取初始数据（标题 + 历史消息）
     ///
     /// # Errors
@@ -39,21 +48,23 @@ impl IpcServer {
     where
         F: Fn(&str) -> (String, Vec<crate::app::Message>) + Send + Sync + 'static,
     {
-        let listener = TcpListener::bind("127.0.0.1:0").await
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
             .map_err(|e| format!("IPC bind: {e}"))?;
-        let port = listener.local_addr().map_err(|e| format!("IPC addr: {e}"))?.port();
-
-        let mut token_bytes = [0u8; 16];
-        rand::rng().fill_bytes(&mut token_bytes);
-        let auth_token = hex::encode(token_bytes);
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("IPC addr: {e}"))?
+            .port();
 
         let children = Arc::new(ParkingMutex::new(HashMap::new()));
-        let pending_children: Arc<ParkingMutex<HashMap<String, std::process::Child>>> = Arc::new(ParkingMutex::new(HashMap::new()));
+        let pending_children: Arc<ParkingMutex<HashMap<String, PendingChild>>> =
+            Arc::new(ParkingMutex::new(HashMap::new()));
         let children_clone = children.clone();
         let pending_clone = pending_children.clone();
-        let message_queue: Arc<ParkingMutex<Vec<(String, String)>>> = Arc::new(ParkingMutex::new(Vec::new()));
+        let connection_limiter = Arc::new(Semaphore::new(MAX_IPC_CONNECTIONS));
+        let message_queue: Arc<ParkingMutex<Vec<(String, String)>>> =
+            Arc::new(ParkingMutex::new(Vec::new()));
         let message_q_clone = message_queue.clone();
-        let token_clone = auth_token.clone();
         let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel::<()>();
         let on_hello = Arc::new(on_hello);
 
@@ -63,13 +74,21 @@ impl IpcServer {
                     result = listener.accept() => {
                         match result {
                             Ok((stream, addr)) => {
-                                let token = token_clone.clone();
+                                let permit = match Arc::clone(&connection_limiter).try_acquire_owned() {
+                                    Ok(permit) => permit,
+                                    Err(_) => {
+                                        eprintln!("[IPC] connection limit reached; rejecting {addr}");
+                                        drop(stream);
+                                        continue;
+                                    }
+                                };
                                 let children = children_clone.clone();
                                 let pending = pending_clone.clone();
                                 let on_hello: OnHelloCallback = on_hello.clone();
                                 let mq = message_q_clone.clone();
                                 tokio::spawn(async move {
-                                    if let Err(e) = handle_connection(stream, &token, children, pending, mq, &on_hello).await {
+                                    let _permit = permit;
+                                    if let Err(e) = handle_connection(stream, children, pending, mq, &on_hello).await {
                                         eprintln!("[IPC] connection {addr} error: {e}");
                                     }
                                 });
@@ -89,7 +108,6 @@ impl IpcServer {
 
         Ok(Self {
             port,
-            auth_token,
             children,
             pending_children,
             message_queue,
@@ -121,18 +139,29 @@ impl IpcServer {
     }
 
     pub fn spawn_child(&self, target: &str) -> bool {
-        crate::dlog!("[IPC] spawn_child called target={} port={}", target, self.port);
-        if self.children.lock().contains_key(target) || self.pending_children.lock().contains_key(target) {
+        crate::dlog!(
+            "[IPC] spawn_child called target={} port={}",
+            target,
+            self.port
+        );
+        if self.children.lock().contains_key(target)
+            || self.pending_children.lock().contains_key(target)
+        {
             crate::dlog!("[IPC] spawn_child blocked: already exists for {}", target);
             return false;
         }
         let exe = std::env::current_exe().unwrap_or_default();
         crate::dlog!("[IPC] spawn_child exe={:?}", exe);
+        let mut token_bytes = [0u8; 32];
+        rand::rng().fill_bytes(&mut token_bytes);
+        let auth_token = hex::encode(token_bytes);
         let mut cmd = std::process::Command::new(&exe);
         cmd.arg("--chat-window")
-            .arg("--ipc-port").arg(self.port.to_string())
-            .arg("--auth-token").arg(&self.auth_token)
-            .arg("--target").arg(target);
+            .arg("--ipc-port")
+            .arg(self.port.to_string())
+            .arg("--target")
+            .arg(target)
+            .env("NYARL_IPC_TOKEN", &auth_token);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt as _;
@@ -141,7 +170,9 @@ impl IpcServer {
         match cmd.spawn() {
             Ok(child) => {
                 crate::dlog!("[IPC] spawn_child OK: pid={}", child.id());
-                self.pending_children.lock().insert(target.to_owned(), child);
+                self.pending_children
+                    .lock()
+                    .insert(target.to_owned(), PendingChild { child, auth_token });
                 true
             }
             Err(e) => {
@@ -154,13 +185,14 @@ impl IpcServer {
     pub fn kill_child(&self, target: &str) {
         self.notify_shutdown(target);
         let mut guard = self.pending_children.lock();
-        if let Some(mut child) = guard.remove(target) {
-            _ = child.kill();
+        if let Some(mut pending) = guard.remove(target) {
+            _ = pending.child.kill();
         }
     }
 
     pub fn has_child(&self, target: &str) -> bool {
-        self.children.lock().contains_key(target) || self.pending_children.lock().contains_key(target)
+        self.children.lock().contains_key(target)
+            || self.pending_children.lock().contains_key(target)
     }
 }
 
@@ -174,33 +206,53 @@ impl Drop for IpcServer {
 
 async fn handle_connection(
     mut stream: TcpStream,
-    auth_token: &str,
     children: Arc<ParkingMutex<HashMap<String, ChildHandle>>>,
-    pending: Arc<ParkingMutex<HashMap<String, std::process::Child>>>,
+    pending: Arc<ParkingMutex<HashMap<String, PendingChild>>>,
     message_queue: Arc<ParkingMutex<Vec<(String, String)>>>,
     on_hello: &OnHelloCallback,
 ) -> Result<(), String> {
-    // 1. 认证：等待子进程发送 auth token
-    let frame = read_frame(&mut stream).await?;
-    let received_token = String::from_utf8_lossy(&frame);
-    if received_token.trim() != auth_token {
-        _ = write_frame(&mut stream, b"{\"type\":\"error\",\"msg\":\"auth failed\"}").await;
-        return Err("auth failed".into());
-    }
-
-    // 2. 发送 ack
-    let ack = b"{\"type\":\"ack\"}";
-    write_frame(&mut stream, ack).await?;
-
-    // 3. 等待 hello 消息获取 target
-    let hello_frame = read_frame(&mut stream).await?;
-    let hello: IpcToParent = serde_json::from_slice(&hello_frame)
-        .map_err(|e| format!("parse hello: {e}"))?;
-
+    // 1. 子进程先声明 target；只有已由主进程 spawn 的 pending target 才允许继续。
+    let hello_frame = tokio::time::timeout(IPC_AUTH_TIMEOUT, read_frame(&mut stream))
+        .await
+        .map_err(|_| "ipc hello timeout".to_owned())??;
+    let hello: IpcToParent =
+        serde_json::from_slice(&hello_frame).map_err(|e| format!("parse hello: {e}"))?;
     let target = match &hello {
         IpcToParent::Hello { target } => target.clone(),
         _ => return Err("expected hello".into()),
     };
+
+    // 2. 认证：验证该 target 的一次性 token。
+    let token_frame = tokio::time::timeout(IPC_AUTH_TIMEOUT, read_frame(&mut stream))
+        .await
+        .map_err(|_| "ipc token timeout".to_owned())??;
+    let received_token = String::from_utf8_lossy(&token_frame);
+    let received_token = received_token.trim();
+    if received_token.is_empty() {
+        _ = write_frame(&mut stream, b"{\"type\":\"error\",\"msg\":\"auth failed\"}").await;
+        return Err("auth failed".into());
+    }
+    let child = {
+        let mut pending = pending.lock();
+        let pending_child = pending
+            .get(&target)
+            .ok_or_else(|| "unexpected ipc target".to_owned())?;
+        if !bool::from(
+            received_token
+                .as_bytes()
+                .ct_eq(pending_child.auth_token.as_bytes()),
+        ) {
+            return Err("auth failed".into());
+        }
+        pending
+            .remove(&target)
+            .ok_or_else(|| "pending ipc target disappeared".to_owned())?
+            .child
+    };
+
+    // 3. 发送 ack
+    let ack = b"{\"type\":\"ack\"}";
+    write_frame(&mut stream, ack).await?;
 
     // 4. 调用 on_hello 获取初始数据并发送给子进程
     let (title, history_msgs) = on_hello(&target);
@@ -214,16 +266,16 @@ async fn handle_connection(
     // 5. 建立双向通道
     let (child_tx, mut child_rx) = mpsc::unbounded_channel::<IpcToChild>();
 
-    // 6. 从 pending 取出真实 child process，或使用占位
-    let child = pending.lock().remove(&target).unwrap_or_else(|| {
-        std::process::Command::new("echo").spawn().unwrap()
-    });
+    // 6. 注册真实 child process。没有 pending 的连接已经在认证阶段被拒绝。
     {
         let mut map = children.lock();
-        map.insert(target.clone(), ChildHandle {
-            child,
-            tx: child_tx.clone(),
-        });
+        map.insert(
+            target.clone(),
+            ChildHandle {
+                child,
+                tx: child_tx.clone(),
+            },
+        );
     }
 
     // 7. 双向消息循环

@@ -1,20 +1,27 @@
 use crate::app::{App, MsgDir};
+use crate::network::node::UserMsg;
 use crate::ui::l10n;
 use crate::ui::term::TuiState;
-use crate::network::node::UserMsg;
 
 /// 执行房间输入（已连接房间时使用）
 pub fn exec_room_input(app: &mut App, tui: &mut TuiState) {
     let text = app.ui.room_input_text.trim().to_owned();
-    if text.is_empty() { return; }
+    if text.is_empty() {
+        return;
+    }
     app.ui.room_input_text.clear();
     app.ui.auto_scroll = true;
+
+    if text.starts_with('/') {
+        app.ui.input_text = text;
+        exec_input(app, tui);
+        return;
+    }
 
     if let Some(idx) = app.room.selected_room {
         if let Some((rid, _name)) = app.room.rooms.get(idx) {
             let rid = *rid;
             let default_rid = crate::app::helpers::default_room_id();
-
 
             // 本地房间不需要中继
             if rid == default_rid {
@@ -31,13 +38,17 @@ pub fn exec_room_input(app: &mut App, tui: &mut TuiState) {
 
             crate::service::room::send_room_msg(app, &text);
         }
+    } else {
+        app.add_msg(MsgDir::System, "", l10n::tr("msg_no_room_selected"));
     }
 }
 
 /// 执行主输入（聊天命令或普通消息）
 pub fn exec_input(app: &mut App, tui: &mut TuiState) {
     let text = app.ui.input_text.trim().to_owned();
-    if text.is_empty() { return; }
+    if text.is_empty() {
+        return;
+    }
     app.ui.input_text.clear();
     app.ui.auto_scroll = true;
 
@@ -64,9 +75,6 @@ pub fn exec_input(app: &mut App, tui: &mut TuiState) {
                 }
             }
 
-
-
-
             "roominfo" => {
                 crate::service::room::room_info(app);
             }
@@ -83,16 +91,33 @@ pub fn exec_input(app: &mut App, tui: &mut TuiState) {
                     l10n::tr("help_status"),
                     l10n::tr("help_clear"),
                 ];
-                for h in &help { app.add_msg(MsgDir::System, "", h); }
+                for h in &help {
+                    app.add_msg(MsgDir::System, "", h);
+                }
             }
-            "clear" => { app.ui.messages.clear(); app.add_msg(MsgDir::System, "", l10n::tr("messages_cleared")); }
+            "clear" => {
+                app.ui.messages.clear();
+                app.add_msg(MsgDir::System, "", l10n::tr("messages_cleared"));
+            }
             "status" => {
-                app.add_msg(MsgDir::System, "", &l10n::tr_fmt1("msg_peer_id", &app.net.peer_id_hex));
-                app.add_msg(MsgDir::System, "", &l10n::tr_fmt1("msg_safety_code", &app.net.safety_code));
+                app.add_msg(
+                    MsgDir::System,
+                    "",
+                    &l10n::tr_fmt1("msg_peer_id", &app.net.peer_id_hex),
+                );
+                app.add_msg(
+                    MsgDir::System,
+                    "",
+                    &l10n::tr_fmt1("msg_safety_code", &app.net.safety_code),
+                );
             }
-            "settings" | "set" => { tui.dialogs.show_settings = true; }
+            "settings" | "set" => {
+                tui.dialogs.show_settings = true;
+            }
             "sendfile" => {
-                let path = if parts.len() > 1 { parts.get(1).expect("parts has 2+").to_owned() } else {
+                let path = if parts.len() > 1 {
+                    parts.get(1).expect("parts has 2+").to_owned()
+                } else {
                     app.add_msg(MsgDir::System, "", l10n::tr("cmd_usage_sendfile"));
                     return;
                 };
@@ -100,17 +125,37 @@ pub fn exec_input(app: &mut App, tui: &mut TuiState) {
             }
             "createroom" => {
                 if parts.len() > 1 {
-                    if let Ok(invite) = crate::format::parse_room_invite(parts.get(1).expect("parts has 2+")) {
-                        if invite.is_create_token {
-                            let relay_addr = format!("{}:{}", invite.host, invite.port);
-                            let room_name = if parts.len() > 2 { parts.get(2).copied().expect("parts has 3+").to_owned() } else { "NewRoom".to_owned() };
-                            let use_tor = crate::store::config::AppConfig::load().use_tor;
-                            crate::service::room::create_room(app, &relay_addr, &room_name, u8::try_from(tui.room_form.create_room_invite_policy).unwrap_or(0), tui.room_form.create_room_approval, use_tor, &invite.token);
+                    if let Ok(room_code) =
+                        crate::format::parse_room_invite(parts.get(1).expect("parts has 2+"))
+                    {
+                        if let crate::format::ParsedRoomCode::DevelopmentCreate(capability) =
+                            room_code
+                        {
+                            let room_name = if parts.len() > 2 {
+                                parts.get(2).copied().expect("parts has 3+").to_owned()
+                            } else {
+                                "NewRoom".to_owned()
+                            };
+                            crate::service::room::create_room(
+                                app,
+                                &capability,
+                                &room_name,
+                                u8::try_from(tui.room_form.create_room_invite_policy).unwrap_or(0),
+                                tui.room_form.create_room_approval,
+                            );
                         } else {
-                            app.add_msg(MsgDir::System, "", "This is an invite code, not a create code. Use /joinroom");
+                            app.add_msg(
+                                MsgDir::System,
+                                "",
+                                "This is an invite code, not a create code. Use /joinroom",
+                            );
                         }
                     } else {
-                        app.add_msg(MsgDir::System, "", "Invalid create code. Use format: host:port/token");
+                        app.add_msg(
+                            MsgDir::System,
+                            "",
+                            "Invalid authenticated room creation code",
+                        );
                     }
                 } else {
                     app.add_msg(MsgDir::System, "", l10n::tr("cmd_usage_createroom"));
@@ -118,21 +163,31 @@ pub fn exec_input(app: &mut App, tui: &mut TuiState) {
             }
             "joinroom" => {
                 if parts.len() > 1 {
-                    if let Ok(invite) = crate::format::parse_room_invite(parts.get(1).expect("parts has 2+")) {
-                        if !invite.is_create_token {
-                            if let Some(rid) = invite.room_id {
-                                let relay_addr = format!("{}:{}", invite.host, invite.port);
-                                let use_tor = crate::store::config::AppConfig::load().use_tor;
-                                crate::service::room::join_room(app, &relay_addr, rid, use_tor, &invite.token);
-                            }
+                    if let Ok(room_code) =
+                        crate::format::parse_room_invite(parts.get(1).expect("parts has 2+"))
+                    {
+                        if let crate::format::ParsedRoomCode::DevelopmentInvite(invite) = room_code {
+                            crate::service::room::join_room(app, invite);
                         } else {
-                            app.add_msg(MsgDir::System, "", "This is a create code, not an invite code. Use /createroom");
+                            app.add_msg(
+                                MsgDir::System,
+                                "",
+                                "This is a create code, not an invite code. Use /createroom",
+                            );
                         }
                     } else {
-                        app.add_msg(MsgDir::System, "", "Invalid invite code. Use format: host:port/room_id/token");
+                        app.add_msg(
+                            MsgDir::System,
+                            "",
+                            "Invalid authenticated room invitation",
+                        );
                     }
                 } else {
-                    app.add_msg(MsgDir::System, "", "Usage: /joinroom <host:port/64-hex-room-id/token>");
+                    app.add_msg(
+                        MsgDir::System,
+                        "",
+                        "Usage: /joinroom <authenticated-room-invite>",
+                    );
                 }
             }
 
@@ -150,7 +205,10 @@ pub fn exec_input(app: &mut App, tui: &mut TuiState) {
         _ = tx.send(UserMsg::Text(text.clone()));
         app.add_msg(MsgDir::Sent, "Me", &text);
     } else {
-        app.add_msg(MsgDir::System, "", "No active session. Paste an invite code or use /connect.");
+        app.add_msg(
+            MsgDir::System,
+            "",
+            "No active session. Paste an invite code or use /connect.",
+        );
     }
 }
-

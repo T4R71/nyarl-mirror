@@ -36,28 +36,80 @@ pub fn handle_key_event(app: &mut App, tui: &mut TuiState, key: KeyEvent) -> boo
     if tui.dialogs.show_pin {
         match key.code {
             KeyCode::Enter => {
-                let storage = match app.storage.as_ref() { Some(s) => s, None => return false };
+                let storage = match app.storage.as_ref() {
+                    Some(s) => s,
+                    None => return false,
+                };
                 // 检查永久锁定
-                if crate::auth::passphrase::is_pin_permanently_locked(&storage.db) {
-                    app.auth.pin_locked_permanent = true;
-                    return true;
+                match crate::auth::passphrase::is_pin_permanently_locked(storage) {
+                    Ok(true) => {
+                        app.auth.pin_locked_permanent = true;
+                        return true;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        app.auth.passphrase_error =
+                            format!("Authentication state unavailable: {e}");
+                        tui.dialogs.pin_input.clear();
+                        return true;
+                    }
+                }
+                match crate::auth::passphrase::check_lockout(storage, "pin") {
+                    Ok(remaining) if remaining > 0 => {
+                        let mins = remaining / 60;
+                        let secs = remaining % 60;
+                        app.auth.passphrase_error = format!("Locked {mins}m{secs}s");
+                        tui.dialogs.pin_input.clear();
+                        return true;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        app.auth.passphrase_error =
+                            format!("Authentication state unavailable: {e}");
+                        tui.dialogs.pin_input.clear();
+                        return true;
+                    }
                 }
                 // 验证 PIN
-                match crate::auth::passphrase::verify_pin(&storage.db, &tui.dialogs.pin_input) {
+                match crate::auth::passphrase::verify_pin(storage, &tui.dialogs.pin_input) {
                     Ok(true) => {
-                        crate::auth::passphrase::clear_failed_attempts(&storage.db, "pin").ok();
+                        if let Err(e) =
+                            crate::auth::passphrase::clear_failed_attempts(storage, "pin")
+                        {
+                            app.auth.passphrase_error =
+                                format!("Authentication state unavailable: {e}");
+                            tui.dialogs.pin_input.clear();
+                            return true;
+                        }
                         tui.dialogs.show_pin = false;
                         tui.dialogs.pin_input.clear();
                         app.auth.passphrase_error.clear();
                     }
-                    Ok(false) | Err(_) => {
-                        let remaining = crate::auth::passphrase::record_failed_attempt(
-                            &storage.db, "pin", app.storage.as_ref()
-                        ).unwrap_or(0);
-                        if remaining == u64::MAX {
-                            // 自焚或永久锁定
+                    Ok(false) => {
+                        let remaining =
+                            match crate::auth::passphrase::record_failed_attempt(storage, "pin") {
+                                Ok(remaining) => remaining,
+                                Err(e) => {
+                                    app.auth.passphrase_error =
+                                        format!("Authentication state unavailable: {e}");
+                                    tui.dialogs.pin_input.clear();
+                                    return true;
+                                }
+                            };
+                        let permanently_locked =
+                            match crate::auth::passphrase::is_pin_permanently_locked(storage) {
+                                Ok(locked) => locked,
+                                Err(e) => {
+                                    app.auth.passphrase_error =
+                                        format!("Authentication state unavailable: {e}");
+                                    tui.dialogs.pin_input.clear();
+                                    return true;
+                                }
+                            };
+                        if permanently_locked {
                             app.auth.pin_locked_permanent = true;
-                            app.auth.passphrase_error = l10n::tr("pin_permanent_locked").to_string();
+                            app.auth.passphrase_error =
+                                l10n::tr("pin_permanent_locked").to_string();
                         } else if remaining > 0 {
                             let mins = remaining / 60;
                             let secs = remaining % 60;
@@ -67,12 +119,21 @@ pub fn handle_key_event(app: &mut App, tui: &mut TuiState, key: KeyEvent) -> boo
                         }
                         tui.dialogs.pin_input.clear();
                     }
+                    Err(e) => {
+                        app.auth.passphrase_error =
+                            format!("Authentication state unavailable: {e}");
+                        tui.dialogs.pin_input.clear();
+                    }
                 }
                 return true;
             }
-            KeyCode::Backspace => { tui.dialogs.pin_input.pop(); return true; }
+            KeyCode::Backspace => {
+                tui.dialogs.pin_input.pop();
+                return true;
+            }
             KeyCode::Char(ch) if ch.is_ascii_digit() && tui.dialogs.pin_input.len() < 8 => {
-                tui.dialogs.pin_input.push(ch); return true;
+                tui.dialogs.pin_input.push(ch);
+                return true;
             }
             _ => return true,
         }
@@ -94,10 +155,9 @@ pub fn handle_key_event(app: &mut App, tui: &mut TuiState, key: KeyEvent) -> boo
         match key.code {
             KeyCode::Enter | KeyCode::Char('y' | 'Y') => {
                 let mut cfg = crate::store::config::AppConfig::load();
-                cfg.mode = "direct".into();
+                cfg.use_tor = false;
                 cfg.save();
-                crate::store::config::TOR_FAILED
-                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                crate::store::config::TOR_FAILED.store(false, std::sync::atomic::Ordering::Relaxed);
                 tui.dialogs.show_tor_fallback_popup = false;
                 return true;
             }
@@ -137,7 +197,8 @@ pub fn handle_key_event(app: &mut App, tui: &mut TuiState, key: KeyEvent) -> boo
                     }
                     _ => {}
                 }
-            } else if tui.dialogs.show_create_room && matches!(tui.focused_panel, PanelFocus::Rooms) {
+            } else if tui.dialogs.show_create_room && matches!(tui.focused_panel, PanelFocus::Rooms)
+            {
                 match tui.room_form.create_room_focus {
                     4 => {
                         if dialogs::do_create_room_dialog(app, tui) {
@@ -145,15 +206,15 @@ pub fn handle_key_event(app: &mut App, tui: &mut TuiState, key: KeyEvent) -> boo
                         }
                     }
                     1 => {
-                        tui.room_form.create_room_invite_policy = usize::from(tui.room_form.create_room_invite_policy != 0);
+                        tui.room_form.create_room_invite_policy =
+                            usize::from(tui.room_form.create_room_invite_policy == 0);
                     }
                     2 => {
                         tui.room_form.create_room_approval = !tui.room_form.create_room_approval;
                     }
-                    3
-                        if crate::network::tor::is_tor_ready() => {
-                            tui.room_form.create_room_use_tor = !tui.room_form.create_room_use_tor;
-                        }
+                    3 if crate::network::tor::is_tor_ready() => {
+                        tui.room_form.create_room_use_tor = !tui.room_form.create_room_use_tor;
+                    }
                     _ => {}
                 }
             } else if tui.dialogs.show_join_room && matches!(tui.focused_panel, PanelFocus::Rooms) {
@@ -163,13 +224,14 @@ pub fn handle_key_event(app: &mut App, tui: &mut TuiState, key: KeyEvent) -> boo
                             tui.dialogs.show_join_room = false;
                         }
                     }
-                    1
-                        if crate::network::tor::is_tor_ready() => {
-                            tui.room_form.join_room_use_tor = !tui.room_form.join_room_use_tor;
-                        }
+                    1 if crate::network::tor::is_tor_ready() => {
+                        tui.room_form.join_room_use_tor = !tui.room_form.join_room_use_tor;
+                    }
                     _ => {}
                 }
-            } else if tui.dialogs.show_connect_popup && matches!(tui.focused_panel, PanelFocus::Rooms) {
+            } else if tui.dialogs.show_connect_popup
+                && matches!(tui.focused_panel, PanelFocus::Rooms)
+            {
                 if tui.dialogs.connect_focus == 1 {
                     let input = tui.dialogs.connect_input.trim().to_owned();
                     tui.dialogs.connect_error.clear();
@@ -179,11 +241,14 @@ pub fn handle_key_event(app: &mut App, tui: &mut TuiState, key: KeyEvent) -> boo
                             tui.dialogs.connect_input.clear();
                             crate::service::connect::handle_connect(app, &input);
                         } else {
-                            tui.dialogs.connect_error = l10n::tr("connect_invalid_invite").to_owned();
+                            tui.dialogs.connect_error =
+                                l10n::tr("connect_invalid_invite").to_owned();
                         }
                     }
                 }
-            } else if tui.dialogs.show_disconnect_popup && matches!(tui.focused_panel, PanelFocus::Rooms) {
+            } else if tui.dialogs.show_disconnect_popup
+                && matches!(tui.focused_panel, PanelFocus::Rooms)
+            {
                 tui.dialogs.show_disconnect_popup = false;
                 if app.net.has_1v1 {
                     app.net.user_tx = None;
@@ -208,8 +273,11 @@ pub fn handle_key_event(app: &mut App, tui: &mut TuiState, key: KeyEvent) -> boo
                                 let name = name.clone();
                                 app.room.rooms.remove(idx);
                                 app.room.room_keys.remove(&rid);
-                                app.room.selected_room =
-                                    if app.room.rooms.is_empty() { None } else { Some(0) };
+                                app.room.selected_room = if app.room.rooms.is_empty() {
+                                    None
+                                } else {
+                                    Some(0)
+                                };
                                 app.add_msg(
                                     crate::app::MsgDir::System,
                                     "",
@@ -219,14 +287,17 @@ pub fn handle_key_event(app: &mut App, tui: &mut TuiState, key: KeyEvent) -> boo
                         }
                     }
                 }
-            } else if tui.dialogs.show_file_input && matches!(tui.focused_panel, PanelFocus::Rooms) {
+            } else if tui.dialogs.show_file_input && matches!(tui.focused_panel, PanelFocus::Rooms)
+            {
                 let path = tui.dialogs.file_input_path.trim().to_owned();
                 tui.dialogs.show_file_input = false;
                 tui.dialogs.file_input_path.clear();
                 if !path.is_empty() {
                     crate::service::file::send_file(app, &path);
                 }
-            } else if tui.dialogs.show_room_file_list && matches!(tui.focused_panel, PanelFocus::Rooms) {
+            } else if tui.dialogs.show_room_file_list
+                && matches!(tui.focused_panel, PanelFocus::Rooms)
+            {
                 if !tui.dialogs.room_file_list_parsed.is_empty() {
                     let idx = tui.dialogs.room_file_list_selected;
                     if idx < tui.dialogs.room_file_list_parsed.len() {
@@ -237,22 +308,21 @@ pub fn handle_key_event(app: &mut App, tui: &mut TuiState, key: KeyEvent) -> boo
                             &l10n::tr_fmt1("msg_download_start", &entry.name),
                         );
                         if entry.file_id_hex.starts_with("local_") {
-                            let local_id =
-                                entry.file_id_hex.trim_start_matches("local_");
-                            crate::service::file::download_local_file(
-                                app, local_id, &entry.name,
-                            );
+                            let local_id = entry.file_id_hex.trim_start_matches("local_");
+                            crate::service::file::download_local_file(app, local_id, &entry.name);
                         } else {
-                            crate::service::file::download_file_chunk(
-                                app, &entry.file_id_hex, 0,
-                            );
+                            crate::service::file::download_file_chunk(app, &entry.file_id_hex, 0);
                         }
                         tui.dialogs.show_room_file_list = false;
                     }
                 }
-            } else if tui.dialogs.show_safety_popup && matches!(tui.focused_panel, PanelFocus::Rooms) {
+            } else if tui.dialogs.show_safety_popup
+                && matches!(tui.focused_panel, PanelFocus::Rooms)
+            {
                 tui.dialogs.show_safety_popup = false;
-            } else if tui.dialogs.show_room_settings && matches!(tui.focused_panel, PanelFocus::Rooms) {
+            } else if tui.dialogs.show_room_settings
+                && matches!(tui.focused_panel, PanelFocus::Rooms)
+            {
                 tui.dialogs.show_room_settings = false;
             } else {
                 match tui.focused_panel {
@@ -364,14 +434,26 @@ pub fn handle_key_event(app: &mut App, tui: &mut TuiState, key: KeyEvent) -> boo
                     9 => app.cfg.cfg_storage_dir.push(ch),
                     _ => {}
                 }
-            } else if tui.dialogs.show_create_room && matches!(tui.focused_panel, PanelFocus::Rooms) && tui.room_form.create_room_focus == 0 {
+            } else if tui.dialogs.show_create_room
+                && matches!(tui.focused_panel, PanelFocus::Rooms)
+                && tui.room_form.create_room_focus == 0
+            {
+                tui.room_form.create_room_error.clear();
                 tui.room_form.create_room_name.push(ch);
-            } else if tui.dialogs.show_join_room && matches!(tui.focused_panel, PanelFocus::Rooms) && tui.room_form.join_room_focus == 0 {
+            } else if tui.dialogs.show_join_room
+                && matches!(tui.focused_panel, PanelFocus::Rooms)
+                && tui.room_form.join_room_focus == 0
+            {
+                tui.room_form.join_room_error.clear();
                 tui.room_form.join_room_id.push(ch);
-            } else if tui.dialogs.show_connect_popup && matches!(tui.focused_panel, PanelFocus::Rooms) && tui.dialogs.connect_focus == 0 {
+            } else if tui.dialogs.show_connect_popup
+                && matches!(tui.focused_panel, PanelFocus::Rooms)
+                && tui.dialogs.connect_focus == 0
+            {
                 tui.dialogs.connect_error.clear();
                 tui.dialogs.connect_input.push(ch);
-            } else if tui.dialogs.show_file_input && matches!(tui.focused_panel, PanelFocus::Rooms) {
+            } else if tui.dialogs.show_file_input && matches!(tui.focused_panel, PanelFocus::Rooms)
+            {
                 tui.dialogs.file_input_path.push(ch);
             }
         }
@@ -398,13 +480,25 @@ pub fn handle_key_event(app: &mut App, tui: &mut TuiState, key: KeyEvent) -> boo
                     }
                     _ => {}
                 }
-            } else if tui.dialogs.show_connect_popup && matches!(tui.focused_panel, PanelFocus::Rooms) && tui.dialogs.connect_focus == 0 {
+            } else if tui.dialogs.show_connect_popup
+                && matches!(tui.focused_panel, PanelFocus::Rooms)
+                && tui.dialogs.connect_focus == 0
+            {
                 tui.dialogs.connect_input.pop();
-            } else if tui.dialogs.show_file_input && matches!(tui.focused_panel, PanelFocus::Rooms) {
+            } else if tui.dialogs.show_file_input && matches!(tui.focused_panel, PanelFocus::Rooms)
+            {
                 tui.dialogs.file_input_path.pop();
-            } else if tui.dialogs.show_create_room && matches!(tui.focused_panel, PanelFocus::Rooms) && tui.room_form.create_room_focus == 0 {
+            } else if tui.dialogs.show_create_room
+                && matches!(tui.focused_panel, PanelFocus::Rooms)
+                && tui.room_form.create_room_focus == 0
+            {
+                tui.room_form.create_room_error.clear();
                 tui.room_form.create_room_name.pop();
-            } else if tui.dialogs.show_join_room && matches!(tui.focused_panel, PanelFocus::Rooms) && tui.room_form.join_room_focus == 0 {
+            } else if tui.dialogs.show_join_room
+                && matches!(tui.focused_panel, PanelFocus::Rooms)
+                && tui.room_form.join_room_focus == 0
+            {
+                tui.room_form.join_room_error.clear();
                 tui.room_form.join_room_id.pop();
             }
         }
@@ -431,23 +525,30 @@ fn handle_up_down(app: &mut App, tui: &mut TuiState, key: KeyCode) -> bool {
         KeyCode::Up | KeyCode::Char('k') => {
             if tui.dialogs.show_create_room && matches!(tui.focused_panel, PanelFocus::Rooms) {
                 if tui.room_form.create_room_focus > 0 {
-                    tui.room_form.create_room_focus = tui.room_form.create_room_focus.wrapping_sub(1);
+                    tui.room_form.create_room_focus =
+                        tui.room_form.create_room_focus.wrapping_sub(1);
                 }
             } else if tui.dialogs.show_join_room && matches!(tui.focused_panel, PanelFocus::Rooms) {
                 if tui.room_form.join_room_focus > 0 {
                     tui.room_form.join_room_focus = tui.room_form.join_room_focus.wrapping_sub(1);
                 }
-            } else if tui.dialogs.show_connect_popup && matches!(tui.focused_panel, PanelFocus::Rooms) {
+            } else if tui.dialogs.show_connect_popup
+                && matches!(tui.focused_panel, PanelFocus::Rooms)
+            {
                 if tui.dialogs.connect_focus > 0 {
                     tui.dialogs.connect_focus = tui.dialogs.connect_focus.wrapping_sub(1);
                 }
-            } else if tui.dialogs.show_room_file_list && matches!(tui.focused_panel, PanelFocus::Rooms) {
+            } else if tui.dialogs.show_room_file_list
+                && matches!(tui.focused_panel, PanelFocus::Rooms)
+            {
                 if tui.dialogs.room_file_list_selected > 0 {
-                    tui.dialogs.room_file_list_selected = tui.dialogs.room_file_list_selected.wrapping_sub(1);
+                    tui.dialogs.room_file_list_selected =
+                        tui.dialogs.room_file_list_selected.wrapping_sub(1);
                 }
             } else if tui.dialogs.show_settings && matches!(tui.focused_panel, PanelFocus::Rooms) {
                 if tui.dialogs.settings_edit_field > 0 {
-                    tui.dialogs.settings_edit_field = tui.dialogs.settings_edit_field.wrapping_sub(1);
+                    tui.dialogs.settings_edit_field =
+                        tui.dialogs.settings_edit_field.wrapping_sub(1);
                 }
             } else {
                 match tui.focused_panel {
@@ -471,23 +572,32 @@ fn handle_up_down(app: &mut App, tui: &mut TuiState, key: KeyCode) -> bool {
         KeyCode::Down | KeyCode::Char('j') => {
             if tui.dialogs.show_create_room && matches!(tui.focused_panel, PanelFocus::Rooms) {
                 if tui.room_form.create_room_focus < 4 {
-                    tui.room_form.create_room_focus = tui.room_form.create_room_focus.wrapping_add(1);
+                    tui.room_form.create_room_focus =
+                        tui.room_form.create_room_focus.wrapping_add(1);
                 }
             } else if tui.dialogs.show_join_room && matches!(tui.focused_panel, PanelFocus::Rooms) {
                 if tui.room_form.join_room_focus < 2 {
                     tui.room_form.join_room_focus = tui.room_form.join_room_focus.wrapping_add(1);
                 }
-            } else if tui.dialogs.show_connect_popup && matches!(tui.focused_panel, PanelFocus::Rooms) {
+            } else if tui.dialogs.show_connect_popup
+                && matches!(tui.focused_panel, PanelFocus::Rooms)
+            {
                 if tui.dialogs.connect_focus < 1 {
                     tui.dialogs.connect_focus = tui.dialogs.connect_focus.wrapping_add(1);
                 }
-            } else if tui.dialogs.show_room_file_list && matches!(tui.focused_panel, PanelFocus::Rooms) {
-                if tui.dialogs.room_file_list_selected.wrapping_add(1) < tui.dialogs.room_file_list_parsed.len() {
-                    tui.dialogs.room_file_list_selected = tui.dialogs.room_file_list_selected.wrapping_add(1);
+            } else if tui.dialogs.show_room_file_list
+                && matches!(tui.focused_panel, PanelFocus::Rooms)
+            {
+                if tui.dialogs.room_file_list_selected.wrapping_add(1)
+                    < tui.dialogs.room_file_list_parsed.len()
+                {
+                    tui.dialogs.room_file_list_selected =
+                        tui.dialogs.room_file_list_selected.wrapping_add(1);
                 }
             } else if tui.dialogs.show_settings && matches!(tui.focused_panel, PanelFocus::Rooms) {
                 if tui.dialogs.settings_edit_field < 9 {
-                    tui.dialogs.settings_edit_field = tui.dialogs.settings_edit_field.wrapping_add(1);
+                    tui.dialogs.settings_edit_field =
+                        tui.dialogs.settings_edit_field.wrapping_add(1);
                 }
             } else {
                 match tui.focused_panel {
@@ -500,14 +610,9 @@ fn handle_up_down(app: &mut App, tui: &mut TuiState, key: KeyCode) -> bool {
                     PanelFocus::Rooms => {
                         if tui.rooms_list_selected.wrapping_add(1) < app.room.rooms.len() {
                             tui.rooms_list_selected = tui.rooms_list_selected.wrapping_add(1);
-                            if let Some(room) =
-                                app.room.rooms.get(tui.rooms_list_selected)
-                            {
-                                app.room.selected_room = app
-                                    .room
-                                    .rooms
-                                    .iter()
-                                    .position(|(rid, _)| rid == &room.0);
+                            if let Some(room) = app.room.rooms.get(tui.rooms_list_selected) {
+                                app.room.selected_room =
+                                    app.room.rooms.iter().position(|(rid, _)| rid == &room.0);
                             }
                         }
                     }

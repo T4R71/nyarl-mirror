@@ -2,14 +2,14 @@ use crate::error::PqcError;
 use blake2::{Blake2b512, Digest as BlakeDigest};
 use rcgen::generate_simple_self_signed;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::crypto::CryptoProvider;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, ServerConfig, SignatureScheme};
+use sha2::Digest as ShaDigest;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use sha2::Digest as ShaDigest;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
@@ -54,13 +54,20 @@ impl TlsCertIdentity {
         key_der: Vec<u8>,
         algorithm: FingerprintAlgorithm,
     ) -> Result<Self, PqcError> {
+        eprintln!(
+            "[TLS] from_der enter cert_len={} key_len={}",
+            cert_der.len(),
+            key_der.len()
+        );
         ensure_crypto_provider()?;
+        eprintln!("[TLS] provider ready");
         let cert = CertificateDer::from(cert_der.clone());
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der.clone()));
         let server_config = ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert.clone()], key)
             .map_err(|e| PqcError::Crypto(format!("TLS 服务端配置失败: {e}")))?;
+        eprintln!("[TLS] server config ready");
         let fingerprint = fingerprint_from_certificate_der(cert.as_ref(), algorithm);
         Ok(Self {
             server_config: Arc::new(server_config),
@@ -79,10 +86,17 @@ impl TlsCertIdentity {
     ) -> Result<Self, PqcError> {
         let cert_path = cert_path.as_ref();
         let key_path = key_path.as_ref();
+        eprintln!(
+            "[TLS] load_or_generate cert={} key={}",
+            cert_path.display(),
+            key_path.display()
+        );
         match (fs::read(cert_path), fs::read(key_path)) {
             (Ok(cert_der), Ok(key_der)) => Self::from_der(cert_der, key_der, algorithm),
             (Err(e), Err(_)) if e.kind() == std::io::ErrorKind::NotFound => {
-                let identity = Self::generate_self_signed_with_algorithm(subject_alt_names, algorithm)?;
+                eprintln!("[TLS] cert/key missing generate new identity");
+                let identity =
+                    Self::generate_self_signed_with_algorithm(subject_alt_names, algorithm)?;
                 if let Some(parent) = cert_path.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -144,7 +158,9 @@ impl ServerCertVerifier for PinnedFingerprintVerifier {
     ) -> Result<ServerCertVerified, rustls::Error> {
         let actual = fingerprint_from_certificate_der(end_entity.as_ref(), self.algorithm);
         if actual != self.expected_fingerprint {
-            return Err(rustls::Error::General("TLS pinned fingerprint mismatch".into()));
+            return Err(rustls::Error::General(
+                "TLS pinned fingerprint mismatch".into(),
+            ));
         }
         Ok(ServerCertVerified::assertion())
     }
@@ -205,9 +221,8 @@ pub async fn connect_tls_pinned<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let expected = expected_fingerprint.ok_or_else(|| {
-        PqcError::Network("TLS 连接缺少固定指纹 生产路径默认拒绝".into())
-    })?;
+    let expected = expected_fingerprint
+        .ok_or_else(|| PqcError::Network("TLS 连接缺少固定指纹 生产路径默认拒绝".into()))?;
     let verifier = Arc::new(PinnedFingerprintVerifier::new(
         expected,
         FingerprintAlgorithm::Sha256,
@@ -294,7 +309,10 @@ impl ServerCertVerifier for NoVerification {
     }
 }
 
-pub fn fingerprint_from_certificate_der(cert_der: &[u8], algorithm: FingerprintAlgorithm) -> Fingerprint {
+pub fn fingerprint_from_certificate_der(
+    cert_der: &[u8],
+    algorithm: FingerprintAlgorithm,
+) -> Fingerprint {
     match algorithm {
         FingerprintAlgorithm::Sha256 => {
             let mut hasher = sha2::Sha256::new();
@@ -325,8 +343,8 @@ pub fn parse_fingerprint_hex(input: &str) -> Result<Fingerprint, PqcError> {
     if input.len() != FINGERPRINT_LEN * 2 {
         return Err(PqcError::Format("TLS 指纹长度无效 必须为 64 位 hex".into()));
     }
-    let decoded = hex::decode(input)
-        .map_err(|e| PqcError::Format(format!("TLS 指纹 hex 解析失败: {e}")))?;
+    let decoded =
+        hex::decode(input).map_err(|e| PqcError::Format(format!("TLS 指纹 hex 解析失败: {e}")))?;
     let mut out = [0u8; FINGERPRINT_LEN];
     out.copy_from_slice(&decoded);
     Ok(out)
@@ -335,6 +353,7 @@ pub fn parse_fingerprint_hex(input: &str) -> Result<Fingerprint, PqcError> {
 fn ensure_crypto_provider() -> Result<(), PqcError> {
     static INIT: OnceLock<Result<(), String>> = OnceLock::new();
     let result = INIT.get_or_init(|| {
+        eprintln!("[TLS] install default crypto provider");
         CryptoProvider::install_default(rustls::crypto::aws_lc_rs::default_provider())
             .map_err(|e| format!("TLS CryptoProvider 安装失败: {e:?}"))
     });
@@ -365,8 +384,14 @@ mod tests {
     #[test]
     fn certificate_fingerprint_is_stable() {
         let identity = TlsCertIdentity::generate_self_signed(vec!["localhost".to_owned()]).unwrap();
-        let a = fingerprint_from_certificate_der(identity.certificate_der(), FingerprintAlgorithm::Sha256);
-        let b = fingerprint_from_certificate_der(identity.certificate_der(), FingerprintAlgorithm::Sha256);
+        let a = fingerprint_from_certificate_der(
+            identity.certificate_der(),
+            FingerprintAlgorithm::Sha256,
+        );
+        let b = fingerprint_from_certificate_der(
+            identity.certificate_der(),
+            FingerprintAlgorithm::Sha256,
+        );
         assert_eq!(a, b);
         assert_eq!(a, identity.fingerprint());
     }

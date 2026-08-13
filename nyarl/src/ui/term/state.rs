@@ -56,16 +56,16 @@ pub struct DialogState {
     pub room_file_list_selected: usize,
 }
 
-
-
 /// 创建/加入房间表单状态
 pub struct RoomFormState {
     pub create_room_name: String,
+    pub create_room_error: String,
     pub create_room_invite_policy: usize,
     pub create_room_approval: bool,
     pub create_room_use_tor: bool,
     pub create_room_focus: usize,
     pub join_room_id: String,
+    pub join_room_error: String,
     pub join_room_focus: usize,
     pub join_room_use_tor: bool,
 }
@@ -74,11 +74,13 @@ impl Default for RoomFormState {
     fn default() -> Self {
         Self {
             create_room_name: String::new(),
+            create_room_error: String::new(),
             create_room_invite_policy: 0,
             create_room_approval: true,
             create_room_use_tor: false,
             create_room_focus: 0,
             join_room_id: String::new(),
+            join_room_error: String::new(),
             join_room_focus: 0,
             join_room_use_tor: false,
         }
@@ -118,15 +120,9 @@ impl Default for OnboardingUiState {
 #[derive(Default)]
 pub struct LoginUiState {
     pub show_login: bool,
-    pub login_is_keyfile: bool,
     pub login_password: String,
-    pub login_keyfile_path: String,
     pub login_error: String,
-    pub recovery_mnemonic: String,
-    pub recovery_passphrase: String,
 }
-
-
 
 pub struct TuiState {
     pub dialogs: DialogState,

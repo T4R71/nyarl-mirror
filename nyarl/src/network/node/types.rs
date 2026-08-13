@@ -1,8 +1,13 @@
-use std::net::SocketAddr;
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 
 use crate::network::tls::Fingerprint;
+use crate::room_protocol::{
+    DevelopmentRoomCreateCapability, DevelopmentRoomInviteCore, SignedDevelopmentRoomGenesis,
+};
 
 #[derive(Debug, Clone)]
 pub enum UserMsg {
@@ -28,18 +33,103 @@ pub enum UserMsg {
         merkle_root: [u8; 32],
         received_chunks: Vec<u32>,
     },
-    /// MLS `KeyPackage` exchange (auto-sent after 1v1 handshake)
-    KeyPackage(Vec<u8>),
+    /// MLS `KeyPackage` exchange for a specific room.
+    KeyPackage {
+        room_id: [u8; 32],
+        data: Vec<u8>,
+    },
+    /// MLS Welcome, ratchet tree, and room-layer key returned by a room member.
+    MlsWelcome {
+        room_id: [u8; 32],
+        welcome: Vec<u8>,
+        ratchet_tree: Vec<u8>,
+        pq_room_key: [u8; 32],
+    },
+}
+
+#[derive(Default)]
+struct SessionRouterState {
+    sessions: HashMap<(String, [u8; 32]), mpsc::UnboundedSender<UserMsg>>,
+    default: Option<(String, [u8; 32])>,
+}
+
+/// Routes 1v1 messages to the newest session while retaining older peer sessions.
+#[derive(Clone, Default)]
+pub struct SessionRouter {
+    inner: Arc<Mutex<SessionRouterState>>,
+}
+
+impl SessionRouter {
+    pub fn insert(
+        &self,
+        peer_id_hex: String,
+        session_id: [u8; 32],
+        tx: mpsc::UnboundedSender<UserMsg>,
+    ) {
+        let mut state = self.inner.lock();
+        let key = (peer_id_hex, session_id);
+        state.sessions.insert(key.clone(), tx);
+        state.default = Some(key);
+    }
+
+    pub fn remove(&self, peer_id_hex: &str, session_id: &[u8; 32]) -> bool {
+        let mut state = self.inner.lock();
+        let key = (peer_id_hex.to_owned(), *session_id);
+        state.sessions.remove(&key);
+        if state.default.as_ref() == Some(&key) {
+            state.default = state.sessions.keys().next().cloned();
+        }
+        !state.sessions.is_empty()
+    }
+
+    pub fn send(&self, msg: UserMsg) -> Result<(), UserMsg> {
+        let tx = {
+            let state = self.inner.lock();
+            state
+                .default
+                .as_ref()
+                .and_then(|key| state.sessions.get(key))
+                .cloned()
+        };
+        let Some(tx) = tx else { return Err(msg) };
+        tx.send(msg).map_err(|e| e.0)
+    }
+
+    pub fn send_to_peer(&self, peer_id_hex: &str, msg: UserMsg) -> Result<(), UserMsg> {
+        let tx = {
+            let state = self.inner.lock();
+            let preferred = state
+                .default
+                .as_ref()
+                .filter(|(peer, _)| peer == peer_id_hex)
+                .and_then(|key| state.sessions.get(key));
+            preferred
+                .or_else(|| {
+                    state
+                        .sessions
+                        .iter()
+                        .find(|((peer, _), _)| peer == peer_id_hex)
+                        .map(|(_, tx)| tx)
+                })
+                .cloned()
+        };
+        let Some(tx) = tx else { return Err(msg) };
+        tx.send(msg).map_err(|e| e.0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner.lock().sessions.is_empty()
+    }
 }
 
 #[derive(Debug)]
 pub enum NetEvent {
     Listening(u16),
     Connected {
-        addr: SocketAddr,
+        addr: String,
     },
     PeerIdentified {
-        addr: SocketAddr,
+        addr: String,
         peer_id_hex: String,
     },
     SessionReady {
@@ -78,22 +168,40 @@ pub enum NetEvent {
     /// MLS `KeyPackage` received from peer
     KeyPackageRx {
         from: String,
+        room_id: [u8; 32],
         data: Vec<u8>,
+    },
+    MlsWelcomeRx {
+        from: String,
+        room_id: [u8; 32],
+        welcome: Vec<u8>,
+        ratchet_tree: Vec<u8>,
+        pq_room_key: [u8; 32],
     },
     Info(String),
     Error(String),
-    Disconnected(String),
+    Disconnected {
+        peer_id_hex: String,
+        session_id: [u8; 32],
+    },
     RoomCreated {
         room_id: [u8; 32],
         room_name: String,
     },
     RoomJoined {
         room_id: [u8; 32],
+        creator_peer_id_hex: String,
+        creator_identity_pk: [u8; 32],
+    },
+    RoomMemberJoined {
+        room_id: [u8; 32],
+        peer_id_hex: String,
+        identity_pk: [u8; 32],
     },
     RoomMessage {
         room_id: [u8; 32],
         from: String,
-        text: String,
+        data: Vec<u8>,
     },
     /// 文件上传结果
     RoomFileUploaded {
@@ -121,7 +229,7 @@ pub enum NetEvent {
     },
     RoomInviteGenerated {
         room_id: [u8; 32],
-        code: String,
+        core: DevelopmentRoomInviteCore,
     },
 }
 
@@ -137,15 +245,15 @@ pub enum NetCmd {
         tls_fingerprint: Fingerprint,
         room_name: String,
         room_id: [u8; 32],
-        create_token: [u8; 16],
-        use_tor: bool,
+        capability: DevelopmentRoomCreateCapability,
+        room_genesis: SignedDevelopmentRoomGenesis,
     },
     JoinRoom {
         relay: String,
         tls_fingerprint: Fingerprint,
         room_id: [u8; 32],
         invite_token: [u8; 16],
-        use_tor: bool,
+        room_genesis: SignedDevelopmentRoomGenesis,
     },
     RoomMsg {
         relay: String,
@@ -159,28 +267,14 @@ pub enum NetCmd {
         relay: String,
         tls_fingerprint: Fingerprint,
         room_id: [u8; 32],
+        path: std::path::PathBuf,
         file_id: [u8; 16],
         name: String,
         size: u64,
         total_chunks: u32,
+        file_key: [u8; 32],
         wrapped_key: Vec<u8>,
         root_hash: [u8; 32],
-        use_tor: bool,
-    },
-    RoomFileChunk {
-        relay: String,
-        tls_fingerprint: Fingerprint,
-        room_id: [u8; 32],
-        file_id: [u8; 16],
-        chunk_idx: u32,
-        data: Vec<u8>,
-        use_tor: bool,
-    },
-    RoomFileDone {
-        relay: String,
-        tls_fingerprint: Fingerprint,
-        room_id: [u8; 32],
-        file_id: [u8; 16],
         use_tor: bool,
     },
     /// 请求文件列表
@@ -219,7 +313,7 @@ pub enum NetCmd {
         relay: String,
         tls_fingerprint: Fingerprint,
         room_id: [u8; 32],
-        use_tor: bool,
+        room_genesis: SignedDevelopmentRoomGenesis,
     },
 }
 

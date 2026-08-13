@@ -1,0 +1,856 @@
+//! Development-only room bootstrap protocol.
+//!
+//! This module closes the current transport-policy substitution path while the
+//! full frozen `RoomGenesisCore` and two-step HPKE invite protocol are still
+//! being implemented. These schemas are deliberately outside the production
+//! v1 namespace and must never pass the formal release gate.
+
+use crate::store::config::TransportPolicy;
+use base64::Engine as _;
+use ed25519_dalek::{Signature, Signer as _, SigningKey, Verifier as _, VerifyingKey};
+use sha2::{Digest as _, Sha256};
+
+pub const DEVELOPMENT_PROTOCOL_RELEASE_BLOCKER: &str =
+    "development room bootstrap protocol is active; frozen RoomGenesisCore/InviteCore is absent";
+pub const DEVELOPMENT_INVITE_TTL_MS: u64 = 1_800_000;
+pub const DEVELOPMENT_CREATE_CAPABILITY_TTL_MS: u64 = 1_800_000;
+pub const DEVELOPMENT_MAX_FUTURE_SKEW_MS: u64 = 600_000;
+
+const GENESIS_SCHEMA: u16 = 0xD101;
+const INVITE_CORE_SCHEMA: u16 = 0xD102;
+const CREATE_CODE_SCHEMA: u16 = 0xD103;
+const INVITE_CODE_SCHEMA: u16 = 0xD104;
+const CREATE_RECORD_SCHEMA: u16 = 0xD105;
+const GENESIS_SIGN_DOMAIN: &[u8] = b"nyarl-development/room-genesis-signature/v1";
+const GENESIS_HASH_DOMAIN: &[u8] = b"nyarl-development/room-genesis-hash/v1";
+const INVITE_SIGN_DOMAIN: &[u8] = b"nyarl-development/room-invite-signature/v1";
+const DEVELOPMENT_PROFILE_DOMAIN: &[u8] =
+    b"nyarl-development/profile/transport-binding-only/v1";
+const CREATE_CODE_PREFIX: &str = "nyarl-room-create-d1:";
+const INVITE_CODE_PREFIX: &str = "nyarl-room-invite-d1:";
+const MAX_ROOM_CODE_BYTES: usize = 4096;
+const MAX_ROOM_CODE_ENCODED_BYTES: usize = (MAX_ROOM_CODE_BYTES * 4).div_ceil(3);
+const SIGNED_GENESIS_LEN: usize = 2 + 32 + 32 + 32 + 1 + 32 + 64;
+
+#[must_use]
+pub const fn formal_release_eligible() -> bool {
+    false
+}
+
+pub fn unix_time_ms() -> Result<u64, String> {
+    crate::auth::time::wall_clock_now_secs()
+        .map_err(|error| format!("cannot validate room-code time: {error}"))?
+        .checked_mul(1_000)
+        .ok_or_else(|| "room-code time overflow".to_owned())
+}
+
+fn development_profile_id() -> [u8; 32] {
+    Sha256::digest(DEVELOPMENT_PROFILE_DOMAIN).into()
+}
+
+fn validate_room_id(room_id: &[u8; 32]) -> Result<(), String> {
+    if room_id.iter().all(|byte| *byte == 0) {
+        return Err("development room id must not be all zero".into());
+    }
+    Ok(())
+}
+
+fn validate_relay_endpoint(host: &str, port: u16) -> Result<(), String> {
+    if host.is_empty() || host.len() > 253 || !host.is_ascii() {
+        return Err("relay host must be 1..253 ASCII bytes".into());
+    }
+    if host
+        .bytes()
+        .any(|byte| byte.is_ascii_whitespace() || matches!(byte, 0 | b'/'))
+    {
+        return Err("relay host contains a forbidden byte".into());
+    }
+    if port == 0 {
+        return Err("relay port must not be zero".into());
+    }
+    Ok(())
+}
+
+fn validate_tls_fingerprint(fingerprint: &[u8; 32]) -> Result<(), String> {
+    if fingerprint.iter().all(|byte| *byte == 0) {
+        return Err("relay TLS fingerprint must not be all zero".into());
+    }
+    Ok(())
+}
+
+fn validate_endpoint_for_policy(
+    host: &str,
+    port: u16,
+    transport_policy: TransportPolicy,
+) -> Result<(), String> {
+    validate_relay_endpoint(host, port)?;
+    if transport_policy == TransportPolicy::DirectLocalOnly {
+        crate::network::tor::validate_direct_local_endpoint_import(host, port)?;
+    }
+    Ok(())
+}
+
+fn validate_issue_window(issued_at_ms: u64, now_ms: u64, label: &str) -> Result<(), String> {
+    let latest = now_ms
+        .checked_add(DEVELOPMENT_MAX_FUTURE_SKEW_MS)
+        .ok_or_else(|| format!("{label} future-skew limit overflow"))?;
+    if issued_at_ms > latest {
+        return Err(format!("{label} issue time is too far in the future"));
+    }
+    Ok(())
+}
+
+fn checked_deadline(issued_at_ms: u64, ttl_ms: u64) -> Result<u64, String> {
+    issued_at_ms
+        .checked_add(ttl_ms)
+        .ok_or_else(|| "room code deadline overflow".to_owned())
+}
+
+fn push_u16(out: &mut Vec<u8>, value: usize, label: &str) -> Result<(), String> {
+    let value = u16::try_from(value).map_err(|_| format!("{label} is too long"))?;
+    out.extend_from_slice(&value.to_be_bytes());
+    Ok(())
+}
+
+struct Reader<'a> {
+    input: &'a [u8],
+    position: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(input: &'a [u8]) -> Self {
+        Self { input, position: 0 }
+    }
+
+    fn take(&mut self, len: usize, label: &str) -> Result<&'a [u8], String> {
+        let end = self
+            .position
+            .checked_add(len)
+            .ok_or_else(|| format!("{label} length overflow"))?;
+        let value = self
+            .input
+            .get(self.position..end)
+            .ok_or_else(|| format!("{label} is truncated"))?;
+        self.position = end;
+        Ok(value)
+    }
+
+    fn u8(&mut self, label: &str) -> Result<u8, String> {
+        self.take(1, label)?
+            .first()
+            .copied()
+            .ok_or_else(|| format!("{label} is missing"))
+    }
+
+    fn u16(&mut self, label: &str) -> Result<u16, String> {
+        self.take(2, label)?
+            .try_into()
+            .map(u16::from_be_bytes)
+            .map_err(|_| format!("{label} is invalid"))
+    }
+
+    fn u64(&mut self, label: &str) -> Result<u64, String> {
+        self.take(8, label)?
+            .try_into()
+            .map(u64::from_be_bytes)
+            .map_err(|_| format!("{label} is invalid"))
+    }
+
+    fn array<const N: usize>(&mut self, label: &str) -> Result<[u8; N], String> {
+        self.take(N, label)?
+            .try_into()
+            .map_err(|_| format!("{label} has an invalid length"))
+    }
+
+    fn finish(self) -> Result<(), String> {
+        if self.position == self.input.len() {
+            Ok(())
+        } else {
+            Err("room code has trailing bytes".into())
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DevelopmentRoomGenesisCore {
+    pub room_id: [u8; 32],
+    pub relay_tls_fingerprint: [u8; 32],
+    pub transport_policy: TransportPolicy,
+    pub creator_room_auth_public_key: [u8; 32],
+}
+
+impl DevelopmentRoomGenesisCore {
+    pub fn new(
+        room_id: [u8; 32],
+        relay_tls_fingerprint: [u8; 32],
+        transport_policy: TransportPolicy,
+        creator_room_auth_public_key: [u8; 32],
+    ) -> Result<Self, String> {
+        let core = Self {
+            room_id,
+            relay_tls_fingerprint,
+            transport_policy,
+            creator_room_auth_public_key,
+        };
+        core.validate()?;
+        Ok(core)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        validate_room_id(&self.room_id)?;
+        validate_tls_fingerprint(&self.relay_tls_fingerprint)?;
+        VerifyingKey::from_bytes(&self.creator_room_auth_public_key)
+            .map_err(|_| "creator room authentication public key is invalid".to_owned())?;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(SIGNED_GENESIS_LEN - 64);
+        out.extend_from_slice(&GENESIS_SCHEMA.to_be_bytes());
+        out.extend_from_slice(&development_profile_id());
+        out.extend_from_slice(&self.room_id);
+        out.extend_from_slice(&self.relay_tls_fingerprint);
+        out.push(self.transport_policy.to_wire());
+        out.extend_from_slice(&self.creator_room_auth_public_key);
+        out
+    }
+
+    pub fn decode(input: &[u8]) -> Result<Self, String> {
+        let mut reader = Reader::new(input);
+        if reader.u16("genesis schema")? != GENESIS_SCHEMA {
+            return Err("unsupported development room genesis schema".into());
+        }
+        if reader.array::<32>("development profile id")? != development_profile_id() {
+            return Err("development profile id mismatch".into());
+        }
+        let room_id = reader.array("room id")?;
+        let relay_tls_fingerprint = reader.array("relay TLS fingerprint")?;
+        let transport_policy = TransportPolicy::from_wire(reader.u8("transport policy")?)
+            .map_err(|error| error.to_string())?;
+        let creator_room_auth_public_key = reader.array("creator room authentication key")?;
+        reader.finish()?;
+        Self::new(
+            room_id,
+            relay_tls_fingerprint,
+            transport_policy,
+            creator_room_auth_public_key,
+        )
+    }
+
+    fn signature_message(&self) -> Vec<u8> {
+        let encoded = self.encode();
+        let mut message = Vec::with_capacity(GENESIS_SIGN_DOMAIN.len() + encoded.len());
+        message.extend_from_slice(GENESIS_SIGN_DOMAIN);
+        message.extend_from_slice(&encoded);
+        message
+    }
+
+    #[must_use]
+    pub fn hash(&self) -> [u8; 32] {
+        let encoded = self.encode();
+        let mut hasher = Sha256::new();
+        hasher.update(GENESIS_HASH_DOMAIN);
+        hasher.update(encoded);
+        hasher.finalize().into()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignedDevelopmentRoomGenesis {
+    pub core: DevelopmentRoomGenesisCore,
+    pub creator_room_signature: [u8; 64],
+}
+
+impl SignedDevelopmentRoomGenesis {
+    pub fn sign(
+        core: DevelopmentRoomGenesisCore,
+        signing_key: &SigningKey,
+    ) -> Result<Self, String> {
+        core.validate()?;
+        if signing_key.verifying_key().to_bytes() != core.creator_room_auth_public_key {
+            return Err("genesis signing key does not match its room authentication key".into());
+        }
+        Ok(Self {
+            creator_room_signature: signing_key.sign(&core.signature_message()).to_bytes(),
+            core,
+        })
+    }
+
+    pub fn verify(&self) -> Result<(), String> {
+        self.core.validate()?;
+        let verifying_key = VerifyingKey::from_bytes(&self.core.creator_room_auth_public_key)
+            .map_err(|_| "creator room authentication public key is invalid".to_owned())?;
+        let signature = Signature::from_bytes(&self.creator_room_signature);
+        verifying_key
+            .verify(&self.core.signature_message(), &signature)
+            .map_err(|_| "development room genesis signature is invalid".to_owned())
+    }
+
+    #[must_use]
+    pub fn hash(&self) -> [u8; 32] {
+        self.core.hash()
+    }
+
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = self.core.encode();
+        out.extend_from_slice(&self.creator_room_signature);
+        out
+    }
+
+    pub fn decode(input: &[u8]) -> Result<Self, String> {
+        if input.len() != SIGNED_GENESIS_LEN {
+            return Err("signed development room genesis has an invalid length".into());
+        }
+        let core_len = SIGNED_GENESIS_LEN - 64;
+        let core = DevelopmentRoomGenesisCore::decode(
+            input
+                .get(..core_len)
+                .ok_or("development room genesis is truncated")?,
+        )?;
+        let creator_room_signature = input
+            .get(core_len..)
+            .ok_or("development room genesis signature is truncated")?
+            .try_into()
+            .map_err(|_| "development room genesis signature length is invalid".to_owned())?;
+        let signed = Self {
+            core,
+            creator_room_signature,
+        };
+        signed.verify()?;
+        Ok(signed)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DevelopmentRoomCreateCapability {
+    pub relay_host: String,
+    pub relay_port: u16,
+    pub relay_tls_fingerprint: [u8; 32],
+    pub transport_policy: TransportPolicy,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub token: [u8; 16],
+}
+
+impl DevelopmentRoomCreateCapability {
+    pub fn validate_at(&self, now_ms: u64) -> Result<(), String> {
+        validate_endpoint_for_policy(
+            &self.relay_host,
+            self.relay_port,
+            self.transport_policy,
+        )?;
+        validate_tls_fingerprint(&self.relay_tls_fingerprint)?;
+        validate_issue_window(self.issued_at_ms, now_ms, "room creation capability")?;
+        if self.expires_at_ms
+            != checked_deadline(
+                self.issued_at_ms,
+                DEVELOPMENT_CREATE_CAPABILITY_TTL_MS,
+            )?
+        {
+            return Err("room creation capability does not have the required 30-minute lifetime"
+                .into());
+        }
+        if self.expires_at_ms <= now_ms {
+            return Err("room creation capability has expired".into());
+        }
+        if self.token.iter().all(|byte| *byte == 0) {
+            return Err("room creation capability token must not be all zero".into());
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        self.validate_at(self.issued_at_ms)?;
+        let mut out = Vec::with_capacity(64 + self.relay_host.len());
+        out.extend_from_slice(&CREATE_CODE_SCHEMA.to_be_bytes());
+        out.push(self.transport_policy.to_wire());
+        out.extend_from_slice(&self.relay_tls_fingerprint);
+        push_u16(&mut out, self.relay_host.len(), "relay host")?;
+        out.extend_from_slice(self.relay_host.as_bytes());
+        out.extend_from_slice(&self.relay_port.to_be_bytes());
+        out.extend_from_slice(&self.issued_at_ms.to_be_bytes());
+        out.extend_from_slice(&self.expires_at_ms.to_be_bytes());
+        out.extend_from_slice(&self.token);
+        Ok(out)
+    }
+
+    pub fn decode(input: &[u8]) -> Result<Self, String> {
+        let mut reader = Reader::new(input);
+        if reader.u16("create-code schema")? != CREATE_CODE_SCHEMA {
+            return Err("unsupported development create-code schema".into());
+        }
+        let transport_policy = TransportPolicy::from_wire(reader.u8("transport policy")?)
+            .map_err(|error| error.to_string())?;
+        let relay_tls_fingerprint = reader.array("relay TLS fingerprint")?;
+        let host_len = usize::from(reader.u16("relay host length")?);
+        let relay_host = String::from_utf8(reader.take(host_len, "relay host")?.to_vec())
+            .map_err(|_| "relay host is not UTF-8".to_owned())?;
+        let relay_port = reader.u16("relay port")?;
+        let issued_at_ms = reader.u64("capability issue time")?;
+        let expires_at_ms = reader.u64("capability expiry")?;
+        let token = reader.array("creation capability token")?;
+        reader.finish()?;
+        let capability = Self {
+            relay_host,
+            relay_port,
+            relay_tls_fingerprint,
+            transport_policy,
+            issued_at_ms,
+            expires_at_ms,
+            token,
+        };
+        capability.validate_at(unix_time_ms()?)?;
+        Ok(capability)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DevelopmentRoomInviteCore {
+    pub room_genesis_hash: [u8; 32],
+    pub room_id: [u8; 32],
+    pub transport_policy: TransportPolicy,
+    pub relay_tls_fingerprint: [u8; 32],
+    pub relay_host: String,
+    pub relay_port: u16,
+    pub invite_token: [u8; 16],
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+impl DevelopmentRoomInviteCore {
+    pub fn new(
+        genesis: &SignedDevelopmentRoomGenesis,
+        relay_host: String,
+        relay_port: u16,
+        relay_tls_fingerprint: [u8; 32],
+        invite_token: [u8; 16],
+        issued_at_ms: u64,
+        expires_at_ms: u64,
+    ) -> Result<Self, String> {
+        genesis.verify()?;
+        let core = Self {
+            room_genesis_hash: genesis.hash(),
+            room_id: genesis.core.room_id,
+            transport_policy: genesis.core.transport_policy,
+            relay_tls_fingerprint,
+            relay_host,
+            relay_port,
+            invite_token,
+            issued_at_ms,
+            expires_at_ms,
+        };
+        core.validate_against(genesis, unix_time_ms()?)?;
+        Ok(core)
+    }
+
+    pub fn validate_against(
+        &self,
+        genesis: &SignedDevelopmentRoomGenesis,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        genesis.verify()?;
+        validate_endpoint_for_policy(
+            &self.relay_host,
+            self.relay_port,
+            self.transport_policy,
+        )?;
+        validate_tls_fingerprint(&self.relay_tls_fingerprint)?;
+        validate_room_id(&self.room_id)?;
+        if self.room_genesis_hash != genesis.hash()
+            || self.room_id != genesis.core.room_id
+            || self.transport_policy != genesis.core.transport_policy
+            || self.relay_tls_fingerprint != genesis.core.relay_tls_fingerprint
+        {
+            return Err("room invite does not match its authenticated genesis".into());
+        }
+        if self.invite_token.iter().all(|byte| *byte == 0) {
+            return Err("room invite token must not be all zero".into());
+        }
+        if self.expires_at_ms
+            != checked_deadline(self.issued_at_ms, DEVELOPMENT_INVITE_TTL_MS)?
+        {
+            return Err("room invite does not have the required 30-minute lifetime".into());
+        }
+        validate_issue_window(self.issued_at_ms, now_ms, "room invite")?;
+        if self.expires_at_ms <= now_ms {
+            return Err("room invite has expired".into());
+        }
+        Ok(())
+    }
+
+    fn encode(&self) -> Result<Vec<u8>, String> {
+        validate_relay_endpoint(&self.relay_host, self.relay_port)?;
+        let mut out = Vec::with_capacity(144 + self.relay_host.len());
+        out.extend_from_slice(&INVITE_CORE_SCHEMA.to_be_bytes());
+        out.extend_from_slice(&self.room_genesis_hash);
+        out.extend_from_slice(&self.room_id);
+        out.push(self.transport_policy.to_wire());
+        out.extend_from_slice(&self.relay_tls_fingerprint);
+        push_u16(&mut out, self.relay_host.len(), "relay host")?;
+        out.extend_from_slice(self.relay_host.as_bytes());
+        out.extend_from_slice(&self.relay_port.to_be_bytes());
+        out.extend_from_slice(&self.invite_token);
+        out.extend_from_slice(&self.issued_at_ms.to_be_bytes());
+        out.extend_from_slice(&self.expires_at_ms.to_be_bytes());
+        Ok(out)
+    }
+
+    fn decode(input: &[u8]) -> Result<Self, String> {
+        let mut reader = Reader::new(input);
+        if reader.u16("invite core schema")? != INVITE_CORE_SCHEMA {
+            return Err("unsupported development room invite schema".into());
+        }
+        let room_genesis_hash = reader.array("room genesis hash")?;
+        let room_id = reader.array("room id")?;
+        let transport_policy = TransportPolicy::from_wire(reader.u8("transport policy")?)
+            .map_err(|error| error.to_string())?;
+        let relay_tls_fingerprint = reader.array("relay TLS fingerprint")?;
+        let host_len = usize::from(reader.u16("relay host length")?);
+        let relay_host = String::from_utf8(reader.take(host_len, "relay host")?.to_vec())
+            .map_err(|_| "relay host is not UTF-8".to_owned())?;
+        let relay_port = reader.u16("relay port")?;
+        let invite_token = reader.array("invite token")?;
+        let issued_at_ms = reader.u64("invite issue time")?;
+        let expires_at_ms = reader.u64("invite expiry")?;
+        reader.finish()?;
+        Ok(Self {
+            room_genesis_hash,
+            room_id,
+            transport_policy,
+            relay_tls_fingerprint,
+            relay_host,
+            relay_port,
+            invite_token,
+            issued_at_ms,
+            expires_at_ms,
+        })
+    }
+
+    fn signature_message(&self) -> Result<Vec<u8>, String> {
+        let encoded = self.encode()?;
+        let mut message = Vec::with_capacity(INVITE_SIGN_DOMAIN.len() + encoded.len());
+        message.extend_from_slice(INVITE_SIGN_DOMAIN);
+        message.extend_from_slice(&encoded);
+        Ok(message)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DevelopmentRoomInvite {
+    pub genesis: SignedDevelopmentRoomGenesis,
+    pub core: DevelopmentRoomInviteCore,
+    pub author_room_signature: [u8; 64],
+}
+
+impl DevelopmentRoomInvite {
+    pub fn sign(
+        genesis: SignedDevelopmentRoomGenesis,
+        core: DevelopmentRoomInviteCore,
+        signing_key: &SigningKey,
+    ) -> Result<Self, String> {
+        if signing_key.verifying_key().to_bytes()
+            != genesis.core.creator_room_auth_public_key
+        {
+            return Err("invite signer is not the creator room authentication key".into());
+        }
+        core.validate_against(&genesis, unix_time_ms()?)?;
+        let author_room_signature = signing_key.sign(&core.signature_message()?).to_bytes();
+        Ok(Self {
+            genesis,
+            core,
+            author_room_signature,
+        })
+    }
+
+    pub fn verify_at(&self, now_ms: u64) -> Result<(), String> {
+        self.genesis.verify()?;
+        self.core.validate_against(&self.genesis, now_ms)?;
+        let verifying_key = VerifyingKey::from_bytes(
+            &self.genesis.core.creator_room_auth_public_key,
+        )
+        .map_err(|_| "creator room authentication public key is invalid".to_owned())?;
+        let signature = Signature::from_bytes(&self.author_room_signature);
+        verifying_key
+            .verify(&self.core.signature_message()?, &signature)
+            .map_err(|_| "development room invite signature is invalid".to_owned())
+    }
+
+    fn encode(&self) -> Result<Vec<u8>, String> {
+        self.verify_at(unix_time_ms()?)?;
+        let genesis = self.genesis.encode();
+        let core = self.core.encode()?;
+        let mut out = Vec::with_capacity(8 + genesis.len() + core.len() + 64);
+        out.extend_from_slice(&INVITE_CODE_SCHEMA.to_be_bytes());
+        push_u16(&mut out, genesis.len(), "signed genesis")?;
+        out.extend_from_slice(&genesis);
+        push_u16(&mut out, core.len(), "invite core")?;
+        out.extend_from_slice(&core);
+        out.extend_from_slice(&self.author_room_signature);
+        Ok(out)
+    }
+
+    fn decode(input: &[u8]) -> Result<Self, String> {
+        let mut reader = Reader::new(input);
+        if reader.u16("invite-code schema")? != INVITE_CODE_SCHEMA {
+            return Err("unsupported development room invite container".into());
+        }
+        let genesis_len = usize::from(reader.u16("signed genesis length")?);
+        if genesis_len != SIGNED_GENESIS_LEN {
+            return Err("signed development room genesis length is not canonical".into());
+        }
+        let genesis = SignedDevelopmentRoomGenesis::decode(
+            reader.take(genesis_len, "signed room genesis")?,
+        )?;
+        let core_len = usize::from(reader.u16("invite core length")?);
+        let core = DevelopmentRoomInviteCore::decode(reader.take(core_len, "invite core")?)?;
+        let author_room_signature = reader.array("author room signature")?;
+        reader.finish()?;
+        let invite = Self {
+            genesis,
+            core,
+            author_room_signature,
+        };
+        invite.verify_at(unix_time_ms()?)?;
+        Ok(invite)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ParsedRoomCode {
+    DevelopmentCreate(DevelopmentRoomCreateCapability),
+    DevelopmentInvite(DevelopmentRoomInvite),
+}
+
+pub fn format_room_create_code(
+    host: &str,
+    port: u16,
+    tls_fingerprint: &[u8; 32],
+    transport_policy: TransportPolicy,
+    issued_at_ms: u64,
+    token: &[u8; 16],
+) -> Result<String, String> {
+    let expires_at_ms = checked_deadline(
+        issued_at_ms,
+        DEVELOPMENT_CREATE_CAPABILITY_TTL_MS,
+    )?;
+    let capability = DevelopmentRoomCreateCapability {
+        relay_host: host.to_owned(),
+        relay_port: port,
+        relay_tls_fingerprint: *tls_fingerprint,
+        transport_policy,
+        issued_at_ms,
+        expires_at_ms,
+        token: *token,
+    };
+    capability.validate_at(unix_time_ms()?)?;
+    let payload = capability.encode()?;
+    Ok(format!(
+        "{CREATE_CODE_PREFIX}{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload)
+    ))
+}
+
+pub fn format_room_invite_code(invite: &DevelopmentRoomInvite) -> Result<String, String> {
+    invite.verify_at(unix_time_ms()?)?;
+    let payload = invite.encode()?;
+    Ok(format!(
+        "{INVITE_CODE_PREFIX}{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload)
+    ))
+}
+
+pub fn parse_room_invite(input: &str) -> Result<ParsedRoomCode, String> {
+    let (kind, encoded) = if let Some(encoded) = input.strip_prefix(CREATE_CODE_PREFIX) {
+        (0u8, encoded)
+    } else if let Some(encoded) = input.strip_prefix(INVITE_CODE_PREFIX) {
+        (1u8, encoded)
+    } else {
+        return Err("legacy or unknown room-code format is disabled".into());
+    };
+    if encoded.is_empty() || encoded.len() > MAX_ROOM_CODE_ENCODED_BYTES {
+        return Err("room code encoded length is invalid".into());
+    }
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded)
+        .map_err(|_| "room code is not canonical base64url".to_owned())?;
+    if raw.is_empty() || raw.len() > MAX_ROOM_CODE_BYTES {
+        return Err("room code length is invalid".into());
+    }
+    if base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&raw) != encoded {
+        return Err("room code is not canonical base64url".into());
+    }
+    match kind {
+        0 => Ok(ParsedRoomCode::DevelopmentCreate(
+            DevelopmentRoomCreateCapability::decode(&raw)?,
+        )),
+        1 => Ok(ParsedRoomCode::DevelopmentInvite(
+            DevelopmentRoomInvite::decode(&raw)?,
+        )),
+        _ => Err("unknown room-code type".into()),
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DevelopmentCreateCapabilityRecord {
+    pub capability: DevelopmentRoomCreateCapability,
+    pub consumed: bool,
+}
+
+impl DevelopmentCreateCapabilityRecord {
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        let capability = self.capability.encode()?;
+        let mut out = Vec::with_capacity(5 + capability.len());
+        out.extend_from_slice(&CREATE_RECORD_SCHEMA.to_be_bytes());
+        out.push(u8::from(self.consumed));
+        push_u16(&mut out, capability.len(), "create capability record")?;
+        out.extend_from_slice(&capability);
+        Ok(out)
+    }
+
+    pub fn decode(input: &[u8]) -> Result<Self, String> {
+        let mut reader = Reader::new(input);
+        if reader.u16("create capability record schema")? != CREATE_RECORD_SCHEMA {
+            return Err("unsupported room creation capability record schema".into());
+        }
+        let consumed = match reader.u8("create capability state")? {
+            0 => false,
+            1 => true,
+            _ => return Err("invalid room creation capability state".into()),
+        };
+        let capability_len = usize::from(reader.u16("create capability record length")?);
+        let capability = DevelopmentRoomCreateCapability::decode(
+            reader.take(capability_len, "create capability record")?,
+        )?;
+        reader.finish()?;
+        Ok(Self { capability, consumed })
+    }
+
+    pub fn validate_for_creation(
+        &self,
+        requested: &DevelopmentRoomCreateCapability,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        if self.consumed {
+            return Err("room creation capability has already been consumed".into());
+        }
+        self.capability.validate_at(now_ms)?;
+        requested.validate_at(now_ms)?;
+        if &self.capability != requested {
+            return Err("room creation capability record does not match the presented capability"
+                .into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn signed_genesis(policy: TransportPolicy) -> (SigningKey, SignedDevelopmentRoomGenesis) {
+        let signer = SigningKey::from_bytes(&[0x31; 32]);
+        let core = DevelopmentRoomGenesisCore::new(
+            [0x41; 32],
+            [0x51; 32],
+            policy,
+            signer.verifying_key().to_bytes(),
+        )
+        .unwrap();
+        let genesis = SignedDevelopmentRoomGenesis::sign(core, &signer).unwrap();
+        (signer, genesis)
+    }
+
+    #[test]
+    fn transport_policy_wire_values_match_frozen_spec() {
+        assert_eq!(TransportPolicy::TorRequired.to_wire(), 1);
+        assert_eq!(TransportPolicy::DirectLocalOnly.to_wire(), 2);
+        assert_eq!(
+            TransportPolicy::from_wire(1).unwrap(),
+            TransportPolicy::TorRequired
+        );
+        assert_eq!(
+            TransportPolicy::from_wire(2).unwrap(),
+            TransportPolicy::DirectLocalOnly
+        );
+        assert!(TransportPolicy::from_wire(0).is_err());
+        assert!(TransportPolicy::from_wire(3).is_err());
+    }
+
+    #[test]
+    fn signed_genesis_rejects_policy_or_signature_tampering() {
+        let (_signer, genesis) = signed_genesis(TransportPolicy::TorRequired);
+        let mut wire = genesis.encode();
+        let policy_offset = 2 + 32 + 32 + 32;
+        wire[policy_offset] = TransportPolicy::DirectLocalOnly.to_wire();
+        assert!(SignedDevelopmentRoomGenesis::decode(&wire).is_err());
+
+        let mut wire = genesis.encode();
+        *wire.last_mut().unwrap() ^= 0x80;
+        assert!(SignedDevelopmentRoomGenesis::decode(&wire).is_err());
+    }
+
+    #[test]
+    fn create_capability_roundtrips_and_rejects_legacy() {
+        let issued_at = unix_time_ms().unwrap();
+        let code = format_room_create_code(
+            "127.0.0.1",
+            9443,
+            &[0x61; 32],
+            TransportPolicy::DirectLocalOnly,
+            issued_at,
+            &[0x71; 16],
+        )
+        .unwrap();
+        let ParsedRoomCode::DevelopmentCreate(parsed) = parse_room_invite(&code).unwrap() else {
+            panic!("expected development create capability");
+        };
+        assert_eq!(parsed.transport_policy, TransportPolicy::DirectLocalOnly);
+        assert_eq!(parsed.issued_at_ms, issued_at);
+        assert_eq!(
+            parsed.expires_at_ms,
+            issued_at + DEVELOPMENT_CREATE_CAPABILITY_TTL_MS
+        );
+        assert!(parse_room_invite("127.0.0.1:9443/token").is_err());
+    }
+
+    #[test]
+    fn signed_invite_roundtrips_and_cross_field_tampering_fails() {
+        let (signer, genesis) = signed_genesis(TransportPolicy::TorRequired);
+        let issued_at = unix_time_ms().unwrap();
+        let core = DevelopmentRoomInviteCore::new(
+            &genesis,
+            "relay.example".to_owned(),
+            443,
+            genesis.core.relay_tls_fingerprint,
+            [0x81; 16],
+            issued_at,
+            issued_at + DEVELOPMENT_INVITE_TTL_MS,
+        )
+        .unwrap();
+        let invite = DevelopmentRoomInvite::sign(genesis, core, &signer).unwrap();
+        let code = format_room_invite_code(&invite).unwrap();
+        let ParsedRoomCode::DevelopmentInvite(parsed) = parse_room_invite(&code).unwrap() else {
+            panic!("expected development invite");
+        };
+        assert_eq!(parsed.core.transport_policy, TransportPolicy::TorRequired);
+
+        let mut raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(code.strip_prefix(INVITE_CODE_PREFIX).unwrap())
+            .unwrap();
+        let invite_policy_offset = 2 + 2 + SIGNED_GENESIS_LEN + 2 + 2 + 32 + 32;
+        raw[invite_policy_offset] = TransportPolicy::DirectLocalOnly.to_wire();
+        let tampered = format!(
+            "{INVITE_CODE_PREFIX}{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+        );
+        assert!(parse_room_invite(&tampered).is_err());
+    }
+
+    #[test]
+    fn development_profile_is_an_explicit_release_blocker() {
+        assert!(!formal_release_eligible());
+        assert!(!DEVELOPMENT_PROTOCOL_RELEASE_BLOCKER.is_empty());
+    }
+}

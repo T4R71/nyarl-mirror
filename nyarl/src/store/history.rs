@@ -44,9 +44,9 @@ fn decode_seq(value: Option<impl AsRef<[u8]>>, field: &str) -> Result<u64, PqcEr
 }
 
 fn next_seq(current: Option<impl AsRef<[u8]>>, field: &str) -> Result<u64, PqcError> {
-    decode_seq(current, field)?.checked_add(1).ok_or_else(|| {
-        PqcError::Storage(format!("{field} overflow"))
-    })
+    decode_seq(current, field)?
+        .checked_add(1)
+        .ok_or_else(|| PqcError::Storage(format!("{field} overflow")))
 }
 
 fn is_tx_conflict(err: &PqcError) -> bool {
@@ -310,11 +310,29 @@ mod tests {
     use crate::app::types::MsgDir;
     use crate::auth::passphrase;
     use fjall::Readable;
+    use std::ops::Deref;
+    use tempfile::TempDir;
 
-    fn setup_test_storage() -> AppStorage {
-        let dir = std::env::temp_dir().join(format!("nyarl_hist_test_{}", rand::random::<u64>()));
-        let path = dir.to_string_lossy().to_string();
-        AppStorage::open(&path).unwrap()
+    struct TestStorage {
+        storage: AppStorage,
+        _temp_dir: TempDir,
+    }
+
+    impl Deref for TestStorage {
+        type Target = AppStorage;
+
+        fn deref(&self) -> &Self::Target {
+            &self.storage
+        }
+    }
+
+    fn setup_test_storage() -> TestStorage {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let storage = AppStorage::open(&temp_dir.path().to_string_lossy()).unwrap();
+        TestStorage {
+            storage,
+            _temp_dir: temp_dir,
+        }
     }
 
     #[allow(clippy::indexing_slicing)]
@@ -378,7 +396,7 @@ mod tests {
     fn test_prefix_scan_after_append() {
         let _guard = passphrase::cached_key_test_lock();
         use std::io::Write;
-        let mut log = std::fs::File::create("nyarl-test-output.txt").unwrap();
+        let mut log = Vec::new();
 
         let test_key = [0x42u8; 32];
         passphrase::set_cached_key_for_test(test_key);
@@ -440,9 +458,8 @@ mod tests {
         let test_key = [0x42u8; 32];
         passphrase::set_cached_key_for_test(test_key);
 
-        let dir =
-            std::env::temp_dir().join(format!("nyarl_persist_test_{}", rand::random::<u64>()));
-        let path = dir.to_string_lossy().to_string();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().to_string_lossy().into_owned();
         let room_id = [0xCCu8; 32];
 
         // 第1阶段：打开、写入、关闭
@@ -462,17 +479,14 @@ mod tests {
             assert_eq!(loaded.len(), 1, "should persist across open/close");
             assert_eq!(loaded.first().unwrap().text, "persistent hello");
         }
-
-        // 清理
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn test_different_key_cannot_read() {
         let _guard = passphrase::cached_key_test_lock();
         // 直接验证 sealed_box::open 在不同 key 下的行为。
-        let dir = std::env::temp_dir().join(format!("nyarl_key_test_{}", rand::random::<u64>()));
-        let path = dir.to_string_lossy().to_string();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().to_string_lossy().into_owned();
         let room_id = [0xDDu8; 32];
 
         // 写入用 key A
@@ -497,8 +511,6 @@ mod tests {
                 assert!(result.is_err(), "wrong key should fail decryption");
             }
         }
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -549,8 +561,8 @@ mod tests {
             other => panic!("unexpected error: {other:?}"),
         }
 
-        let items = scan_history_prefix(&storage, format!("history:msg:{room_hex}:").as_bytes())
-            .unwrap();
+        let items =
+            scan_history_prefix(&storage, format!("history:msg:{room_hex}:").as_bytes()).unwrap();
         assert!(items.is_empty());
     }
 }

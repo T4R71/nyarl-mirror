@@ -6,8 +6,14 @@
 use crate::crypto::kdf;
 use crate::crypto::sealed_box;
 use crate::error::PqcError;
+use crate::room_protocol::{
+    DevelopmentRoomGenesisCore, DevelopmentRoomInvite, DevelopmentRoomInviteCore,
+    SignedDevelopmentRoomGenesis,
+};
 
 use crate::store::storage::AppStorage;
+use blake2::{Blake2s256, Digest as _};
+use ed25519_dalek::SigningKey;
 use fjall::Readable;
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::*;
@@ -22,8 +28,6 @@ use zeroize::Zeroizing;
 const ROOM_RATCHET_INTERVAL: u32 = 10;
 /// 保留最近 K 代 pq_key 用于解密延迟消息
 const ROOM_RATCHET_HISTORY: usize = 5;
-/// TODO: 当前重放保护暂使用群级稳定槽位；后续可改为 MLS sender/credential 派生的发送者稳定标识。
-const GROUP_REPLAY_SENDER_KEY: [u8; 32] = [0u8; 32];
 
 pub struct MlsGroupState {
     group: Option<MlsGroup>,
@@ -38,12 +42,20 @@ pub struct MlsGroupState {
     pub max_file_size: u64,              // 默认 0 (无限制)
     /// 方案A：发送计数器（每消息递增，用于消息级密钥派生 + 重放保护）
     pub encrypt_counter: u32,
-    /// 方案A：接收方记录每个成员的上次 counter（发送者 peer_id 前 32 字节 → counter）
+    /// 方案A：接收方记录每个 MLS epoch + member leaf 的上次 counter
     pub recv_counters: HashMap<[u8; 32], u32>,
     /// 方案B：当前 pq_key 代次
     pub pq_gen: u16,
     /// 方案B：历史 pq_key（用于解密使用旧代次的延迟消息）
     pub pq_key_history: VecDeque<(u16, Zeroizing<[u8; 32]>)>,
+    room_auth_signing_seed: Zeroizing<[u8; 32]>,
+    development_room_genesis: Option<SignedDevelopmentRoomGenesis>,
+}
+
+fn generate_room_auth_signing_seed() -> Zeroizing<[u8; 32]> {
+    let mut seed = Zeroizing::new([0u8; 32]);
+    rand::rng().fill_bytes(&mut *seed);
+    seed
 }
 
 /// 内部辅助：获取 group 的可变引用
@@ -53,8 +65,34 @@ fn get_group(group: &mut Option<MlsGroup>) -> Result<&mut MlsGroup, PqcError> {
         .ok_or_else(|| PqcError::Crypto("尚未加入群组".into()))
 }
 
-fn replay_sender_key() -> [u8; 32] {
-    GROUP_REPLAY_SENDER_KEY
+fn replay_sender_key(sender: &Sender, epoch: GroupEpoch) -> Result<[u8; 32], PqcError> {
+    let Sender::Member(leaf_index) = sender else {
+        return Err(PqcError::Crypto(
+            "MLS application message sender is not a group member".into(),
+        ));
+    };
+    let mut hasher = Blake2s256::new();
+    hasher.update(b"nyarl-mls-replay-sender-v2");
+    hasher.update(epoch.as_u64().to_le_bytes());
+    hasher.update(leaf_index.u32().to_le_bytes());
+    let digest = hasher.finalize();
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&digest);
+    Ok(key)
+}
+
+fn check_replay_counter(
+    recv_counters: &HashMap<[u8; 32], u32>,
+    sender_key: &[u8; 32],
+    msg_counter: u32,
+) -> Result<(), PqcError> {
+    if recv_counters
+        .get(sender_key)
+        .is_some_and(|last_counter| msg_counter <= *last_counter)
+    {
+        return Err(PqcError::Crypto("检测到重复或回退的消息 counter".into()));
+    }
+    Ok(())
 }
 
 impl MlsGroupState {
@@ -127,6 +165,8 @@ impl MlsGroupState {
             recv_counters: HashMap::new(),
             pq_gen: 0,
             pq_key_history: VecDeque::with_capacity(ROOM_RATCHET_HISTORY),
+            room_auth_signing_seed: generate_room_auth_signing_seed(),
+            development_room_genesis: None,
         })
     }
 
@@ -175,7 +215,90 @@ impl MlsGroupState {
             recv_counters: HashMap::new(),
             pq_gen: 0,
             pq_key_history: VecDeque::with_capacity(ROOM_RATCHET_HISTORY),
+            room_auth_signing_seed: generate_room_auth_signing_seed(),
+            development_room_genesis: None,
         })
+    }
+
+    #[must_use]
+    pub fn room_auth_public_key(&self) -> [u8; 32] {
+        SigningKey::from_bytes(&self.room_auth_signing_seed)
+            .verifying_key()
+            .to_bytes()
+    }
+
+    pub fn sign_and_bind_development_room_genesis(
+        &mut self,
+        core: DevelopmentRoomGenesisCore,
+    ) -> Result<SignedDevelopmentRoomGenesis, PqcError> {
+        if !self.is_creator {
+            return Err(PqcError::Crypto(
+                "only the room creator can sign development genesis".into(),
+            ));
+        }
+        if core.creator_room_auth_public_key != self.room_auth_public_key() {
+            return Err(PqcError::Crypto(
+                "development genesis creator room key mismatch".into(),
+            ));
+        }
+        let signer = SigningKey::from_bytes(&self.room_auth_signing_seed);
+        let signed =
+            SignedDevelopmentRoomGenesis::sign(core, &signer).map_err(PqcError::Crypto)?;
+        self.bind_development_room_genesis(signed.clone())?;
+        Ok(signed)
+    }
+
+    pub fn bind_development_room_genesis(
+        &mut self,
+        signed: SignedDevelopmentRoomGenesis,
+    ) -> Result<(), PqcError> {
+        signed.verify().map_err(PqcError::Crypto)?;
+        if self.is_creator
+            && signed.core.creator_room_auth_public_key != self.room_auth_public_key()
+        {
+            return Err(PqcError::Crypto(
+                "development genesis is not bound to this creator state".into(),
+            ));
+        }
+        if let Some(group) = &self.group {
+            if group.group_id().as_slice() != signed.core.room_id {
+                return Err(PqcError::Crypto(
+                    "development genesis room id does not match MLS group id".into(),
+                ));
+            }
+        }
+        if let Some(existing) = &self.development_room_genesis {
+            if existing != &signed {
+                return Err(PqcError::Crypto(
+                    "development room genesis is immutable once bound".into(),
+                ));
+            }
+            return Ok(());
+        }
+        self.development_room_genesis = Some(signed);
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn development_room_genesis(&self) -> Option<&SignedDevelopmentRoomGenesis> {
+        self.development_room_genesis.as_ref()
+    }
+
+    pub fn sign_development_room_invite(
+        &self,
+        core: DevelopmentRoomInviteCore,
+    ) -> Result<DevelopmentRoomInvite, PqcError> {
+        if !self.is_creator {
+            return Err(PqcError::Crypto(
+                "development profile only permits creator-signed invitations".into(),
+            ));
+        }
+        let genesis = self
+            .development_room_genesis
+            .clone()
+            .ok_or_else(|| PqcError::Crypto("development room genesis is missing".into()))?;
+        let signer = SigningKey::from_bytes(&self.room_auth_signing_seed);
+        DevelopmentRoomInvite::sign(genesis, core, &signer).map_err(PqcError::Crypto)
     }
 
     /// 序列化整个 `MlsGroupState` 为加密字节（用于 fjall 持久化）
@@ -223,7 +346,7 @@ impl MlsGroupState {
 
         // 5. 构建二进制
         let flags = has_group | (has_pq << 1);
-        buf.extend_from_slice(&0x04u8.to_le_bytes());
+        buf.extend_from_slice(&0x05u8.to_le_bytes());
         buf.extend_from_slice(&flags.to_le_bytes());
 
         match &group_id {
@@ -293,6 +416,20 @@ impl MlsGroupState {
             buf.extend_from_slice(&cnt.to_le_bytes());
         }
 
+        // v0x05: per-room authentication signing seed and immutable development genesis.
+        buf.extend_from_slice(&self.room_auth_signing_seed[..]);
+        let genesis = self
+            .development_room_genesis
+            .as_ref()
+            .map(SignedDevelopmentRoomGenesis::encode)
+            .unwrap_or_default();
+        buf.extend_from_slice(
+            &u16::try_from(genesis.len())
+                .map_err(|_| PqcError::Crypto("development genesis is too long".into()))?
+                .to_le_bytes(),
+        );
+        buf.extend_from_slice(&genesis);
+
         Ok(sealed_box::seal(enc_key, &buf))
     }
 
@@ -315,8 +452,10 @@ impl MlsGroupState {
         let version = *plain
             .first()
             .ok_or_else(|| PqcError::Crypto("data too short".into()))?;
-        if version != 0x02 && version != 0x03 && version != 0x04 {
-            return Err(PqcError::Crypto(format!("unsupported version: {version}")));
+        if version != 0x05 {
+            return Err(PqcError::Crypto(format!(
+                "legacy or unsupported room state version: {version}"
+            )));
         }
         let flags = u32::from_le_bytes(
             <[u8; 4]>::try_from(
@@ -573,6 +712,9 @@ impl MlsGroupState {
         } else {
             (0u64, 0u64)
         };
+        pos = pos
+            .checked_add(16)
+            .ok_or_else(|| PqcError::Crypto("config position overflow".into()))?;
 
         // v0x04: encrypt_counter/pq_gen/recv_counters
         let (encrypt_counter, pq_gen, pq_key_history, recv_counters) = if version >= 0x04 {
@@ -636,7 +778,9 @@ impl MlsGroupState {
                     .ok_or_else(|| PqcError::Crypto("v0x04 overflow".into()))?
                     > plain.len()
                 {
-                    break;
+                    return Err(PqcError::Crypto(
+                        "v0x04 pq key history is truncated".into(),
+                    ));
                 }
                 let gen = u16::from_le_bytes(
                     <[u8; 2]>::try_from(
@@ -690,7 +834,9 @@ impl MlsGroupState {
                     .ok_or_else(|| PqcError::Crypto("v0x04 overflow".into()))?
                     > plain.len()
                 {
-                    break;
+                    return Err(PqcError::Crypto(
+                        "v0x04 receive counter table is truncated".into(),
+                    ));
                 }
                 let sender: [u8; 32] = plain
                     .get(
@@ -724,6 +870,66 @@ impl MlsGroupState {
         } else {
             (0u32, 0u16, VecDeque::new(), HashMap::new())
         };
+
+        if pos
+            .checked_add(34)
+            .ok_or_else(|| PqcError::Crypto("v0x05 metadata overflow".into()))?
+            > plain.len()
+        {
+            return Err(PqcError::Crypto("v0x05 metadata is truncated".into()));
+        }
+        let mut room_auth_signing_seed = Zeroizing::new([0u8; 32]);
+        room_auth_signing_seed.copy_from_slice(
+            plain
+                .get(
+                    pos..pos
+                        .checked_add(32)
+                        .ok_or_else(|| PqcError::Crypto("v0x05 seed overflow".into()))?,
+                )
+                .ok_or_else(|| PqcError::Crypto("v0x05 seed is truncated".into()))?,
+        );
+        if room_auth_signing_seed.iter().all(|byte| *byte == 0) {
+            return Err(PqcError::Crypto(
+                "v0x05 room authentication seed is invalid".into(),
+            ));
+        }
+        pos = pos
+            .checked_add(32)
+            .ok_or_else(|| PqcError::Crypto("v0x05 seed position overflow".into()))?;
+        let genesis_len = usize::from(u16::from_le_bytes(
+            plain
+                .get(
+                    pos..pos
+                        .checked_add(2)
+                        .ok_or_else(|| PqcError::Crypto("v0x05 genesis length overflow".into()))?,
+                )
+                .ok_or_else(|| PqcError::Crypto("v0x05 genesis length is truncated".into()))?
+                .try_into()
+                .map_err(|_| PqcError::Crypto("v0x05 genesis length is invalid".into()))?,
+        ));
+        pos = pos
+            .checked_add(2)
+            .ok_or_else(|| PqcError::Crypto("v0x05 genesis position overflow".into()))?;
+        let genesis_end = pos
+            .checked_add(genesis_len)
+            .ok_or_else(|| PqcError::Crypto("v0x05 genesis overflow".into()))?;
+        let genesis_bytes = plain
+            .get(pos..genesis_end)
+            .ok_or_else(|| PqcError::Crypto("v0x05 genesis is truncated".into()))?;
+        let development_room_genesis = if genesis_bytes.is_empty() {
+            None
+        } else {
+            Some(
+                SignedDevelopmentRoomGenesis::decode(genesis_bytes)
+                    .map_err(PqcError::Crypto)?,
+            )
+        };
+        pos = genesis_end;
+        if pos != plain.len() {
+            return Err(PqcError::Crypto(
+                "v0x05 room state contains trailing bytes".into(),
+            ));
+        }
 
         // == 开始重建 ==
 
@@ -766,6 +972,24 @@ impl MlsGroupState {
             None => None,
         };
 
+        if let Some(genesis) = &development_room_genesis {
+            if group_id.as_deref() != Some(genesis.core.room_id.as_slice()) {
+                return Err(PqcError::Crypto(
+                    "development genesis room id does not match persisted MLS group id".into(),
+                ));
+            }
+            if is_creator
+                && SigningKey::from_bytes(&room_auth_signing_seed)
+                    .verifying_key()
+                    .to_bytes()
+                    != genesis.core.creator_room_auth_public_key
+            {
+                return Err(PqcError::Crypto(
+                    "development genesis creator key does not match persisted room key".into(),
+                ));
+            }
+        }
+
         Ok(Self {
             group,
             backend,
@@ -781,6 +1005,8 @@ impl MlsGroupState {
             recv_counters,
             pq_gen,
             pq_key_history,
+            room_auth_signing_seed,
+            development_room_genesis,
         })
     }
 
@@ -861,6 +1087,14 @@ impl MlsGroupState {
             _ => return Err(PqcError::Format("不支持的消息格式".into())),
         };
 
+        let sender_key = if matches!(
+            processed.content(),
+            ProcessedMessageContent::ApplicationMessage(_)
+        ) {
+            Some(replay_sender_key(processed.sender(), processed.epoch())?)
+        } else {
+            None
+        };
         let plaintext = match processed.into_content() {
             ProcessedMessageContent::ApplicationMessage(app_msg) => app_msg.into_bytes(),
             ProcessedMessageContent::StagedCommitMessage(_staged) => {
@@ -895,40 +1129,46 @@ impl MlsGroupState {
             let inner_ct = plaintext
                 .get(6..)
                 .ok_or_else(|| PqcError::Crypto("内层密文截断".into()))?;
-            let sender_key = replay_sender_key();
+            let sender_key = sender_key.ok_or_else(|| {
+                PqcError::Crypto("MLS application message sender is missing".into())
+            })?;
+            check_replay_counter(&self.recv_counters, &sender_key, msg_counter)?;
 
-            if let Some(last_counter) = self.recv_counters.get(&sender_key) {
-                if msg_counter <= *last_counter {
-                    return Err(PqcError::Crypto("检测到重复或回退的消息 counter".into()));
-                }
-            }
+            // 在临时状态上追赶。只有内层认证成功后才提交，避免恶意成员用有效 MLS
+            // 外层包裹无效高代密文，永久污染接收方的 PQ 棘轮状态。
+            let mut candidate_pqk = Zeroizing::new(**pqk);
+            let mut candidate_pq_gen = self.pq_gen;
+            let mut candidate_history: VecDeque<(u16, Zeroizing<[u8; 32]>)> = self
+                .pq_key_history
+                .iter()
+                .map(|(generation, key)| (*generation, Zeroizing::new(**key)))
+                .collect();
 
-            // 方案B: 如果对方代次更先进，追赶
-            if msg_pq_gen > self.pq_gen {
-                let steps = msg_pq_gen.wrapping_sub(self.pq_gen);
+            // 方案B: 如果对方代次更先进，在候选状态中追赶
+            if msg_pq_gen > candidate_pq_gen {
+                let steps = msg_pq_gen.wrapping_sub(candidate_pq_gen);
                 if steps > 100 {
                     return Err(PqcError::Crypto("pq_gen 差距过大".into()));
                 }
                 for _ in 0..steps {
-                    let old_pqk = std::mem::take(&mut **pqk);
-                    let old_gen = self.pq_gen;
-                    self.pq_gen = self.pq_gen.wrapping_add(1);
+                    let old_pqk = std::mem::take(&mut *candidate_pqk);
+                    let old_gen = candidate_pq_gen;
+                    candidate_pq_gen = candidate_pq_gen.wrapping_add(1);
                     let new_pq_key = kdf::derive_room_ratchet_key(&old_pqk)?;
-                    **pqk = *new_pq_key;
-                    if self.pq_key_history.len() >= ROOM_RATCHET_HISTORY {
-                        self.pq_key_history.pop_front();
+                    *candidate_pqk = *new_pq_key;
+                    if candidate_history.len() >= ROOM_RATCHET_HISTORY {
+                        candidate_history.pop_front();
                     }
-                    self.pq_key_history
-                        .push_back((old_gen, Zeroizing::new(old_pqk)));
+                    candidate_history.push_back((old_gen, Zeroizing::new(old_pqk)));
                 }
             }
 
             // 方案A: 查找正确的 pq_key（可能来自历史）
-            let dec_key = if msg_pq_gen == self.pq_gen {
-                Zeroizing::new(**pqk)
-            } else if msg_pq_gen < self.pq_gen {
+            let dec_key = if msg_pq_gen == candidate_pq_gen {
+                Zeroizing::new(*candidate_pqk)
+            } else if msg_pq_gen < candidate_pq_gen {
                 // 在历史中查找
-                match self.pq_key_history.iter().find(|(g, _)| *g == msg_pq_gen) {
+                match candidate_history.iter().find(|(g, _)| *g == msg_pq_gen) {
                     Some((_, k)) => Zeroizing::new(**k),
                     None => {
                         return Err(PqcError::Crypto(format!(
@@ -952,6 +1192,9 @@ impl MlsGroupState {
             let payload = sealed_box::open(&msg_key, inner_ct)
                 .map_err(|e| PqcError::Crypto(format!("消息密钥解密失败: {e:?}")))?;
 
+            **pqk = *candidate_pqk;
+            self.pq_gen = candidate_pq_gen;
+            self.pq_key_history = candidate_history;
             self.recv_counters.insert(sender_key, msg_counter);
 
             Ok(payload)
@@ -1059,6 +1302,11 @@ impl MlsGroupState {
     /// 是否尚未加入群组（group 为 None）
     pub const fn is_pending_join(&self) -> bool {
         self.group.is_none()
+    }
+
+    /// Whether this state was created as the room's initial MLS member.
+    pub const fn is_creator(&self) -> bool {
+        self.is_creator
     }
 
     /// 轮转 PqRoomKey：生成新 32 字节随机密钥
@@ -1174,6 +1422,92 @@ mod tests {
         (creator, joiner)
     }
 
+    fn merge_received_commit(state: &mut MlsGroupState, commit_bytes: &[u8]) {
+        let message = MlsMessageIn::tls_deserialize(&mut &commit_bytes[..])
+            .expect("deserialize MLS commit")
+            .extract();
+        let group = state.group.as_mut().expect("joined group");
+        let processed = match message {
+            MlsMessageBodyIn::PrivateMessage(message) => group
+                .process_message(&state.backend, message)
+                .expect("process private MLS commit"),
+            MlsMessageBodyIn::PublicMessage(message) => group
+                .process_message(&state.backend, message)
+                .expect("process public MLS commit"),
+            _ => panic!("expected MLS commit message"),
+        };
+        let ProcessedMessageContent::StagedCommitMessage(staged_commit) = processed.into_content()
+        else {
+            panic!("expected staged MLS commit");
+        };
+        group
+            .merge_staged_commit(&state.backend, *staged_commit)
+            .expect("merge staged MLS commit");
+    }
+
+    fn setup_three_member_group() -> (MlsGroupState, MlsGroupState, MlsGroupState) {
+        let (mut creator, mut first_joiner) = setup_group_pair();
+        let mut second_joiner = MlsGroupState::prepare_joiner("second-joiner").unwrap();
+        let key_package_bytes = second_joiner.export_key_package().unwrap();
+        let key_package = KeyPackageIn::tls_deserialize(&mut &key_package_bytes[..])
+            .expect("deserialize second joiner key package")
+            .validate(creator.backend.crypto(), ProtocolVersion::Mls10)
+            .expect("validate second joiner key package");
+
+        let (commit, welcome, _) = creator
+            .group
+            .as_mut()
+            .expect("creator group")
+            .add_members(&creator.backend, &creator.signer, &[key_package])
+            .expect("add second joiner");
+        let commit_bytes = commit
+            .tls_serialize_detached()
+            .expect("serialize add commit");
+        creator
+            .group
+            .as_mut()
+            .expect("creator group")
+            .merge_pending_commit(&creator.backend)
+            .expect("merge creator add commit");
+        merge_received_commit(&mut first_joiner, &commit_bytes);
+
+        let welcome_bytes = welcome
+            .tls_serialize_detached()
+            .expect("serialize second welcome");
+        let tree_bytes = creator
+            .group
+            .as_ref()
+            .expect("creator group")
+            .export_ratchet_tree()
+            .tls_serialize_detached()
+            .expect("serialize ratchet tree");
+        second_joiner
+            .join_from_welcome(&welcome_bytes, &tree_bytes)
+            .expect("second joiner joins");
+        second_joiner.set_pq_room_key(creator.pq_room_key_bytes().expect("room key"));
+
+        (creator, first_joiner, second_joiner)
+    }
+
+    fn encrypt_raw_application(state: &mut MlsGroupState, plaintext: &[u8]) -> Vec<u8> {
+        state
+            .group
+            .as_mut()
+            .expect("joined group")
+            .create_message(&state.backend, &state.signer, plaintext)
+            .expect("encrypt raw MLS application message")
+            .tls_serialize_detached()
+            .expect("serialize raw MLS application message")
+    }
+
+    fn pq_history_snapshot(state: &MlsGroupState) -> Vec<(u16, [u8; 32])> {
+        state
+            .pq_key_history
+            .iter()
+            .map(|(generation, key)| (*generation, **key))
+            .collect()
+    }
+
     #[test]
     fn test_create_and_encrypt() {
         let group_id = vec![0x10u8; 32];
@@ -1220,11 +1554,114 @@ mod tests {
     }
 
     #[test]
+    fn invalid_high_generation_inner_ciphertext_does_not_commit_pq_state() {
+        let (mut sender, mut receiver) = setup_group_pair();
+        let original_key = receiver.pq_room_key_bytes();
+        let original_generation = receiver.pq_gen;
+        let original_history = pq_history_snapshot(&receiver);
+        let original_counters = receiver.recv_counters.clone();
+
+        let wrong_key = [0xA5; 32];
+        let invalid_inner = sealed_box::seal(&wrong_key, b"invalid high generation payload");
+        let mut malicious_plaintext = Vec::with_capacity(6 + invalid_inner.len());
+        malicious_plaintext.extend_from_slice(&0u32.to_le_bytes());
+        malicious_plaintext.extend_from_slice(&3u16.to_le_bytes());
+        malicious_plaintext.extend_from_slice(&invalid_inner);
+        let malicious_ciphertext = encrypt_raw_application(&mut sender, &malicious_plaintext);
+
+        assert!(receiver.decrypt_message(&malicious_ciphertext).is_err());
+        assert_eq!(receiver.pq_room_key_bytes(), original_key);
+        assert_eq!(receiver.pq_gen, original_generation);
+        assert_eq!(pq_history_snapshot(&receiver), original_history);
+        assert_eq!(receiver.recv_counters, original_counters);
+
+        let valid_ciphertext = sender
+            .encrypt_message(b"valid message after rejected high generation")
+            .expect("encrypt valid follow-up");
+        assert_eq!(
+            receiver
+                .decrypt_message(&valid_ciphertext)
+                .expect("decrypt valid follow-up"),
+            b"valid message after rejected high generation"
+        );
+        assert_eq!(receiver.pq_gen, original_generation);
+        assert_eq!(receiver.pq_room_key_bytes(), original_key);
+    }
+
+    #[test]
     fn test_replay_same_message_fails() {
         let (mut creator, mut joiner) = setup_group_pair();
         let ct = creator.encrypt_message(b"replay test").unwrap();
         let first = joiner.decrypt_message(&ct).unwrap();
         assert_eq!(first, b"replay test");
         assert!(joiner.decrypt_message(&ct).is_err());
+    }
+
+    #[test]
+    fn replay_counter_keys_include_member_leaf_and_message_epoch() {
+        let (creator, _joiner) = setup_group_pair();
+        let group = creator.group.as_ref().expect("joined group");
+        let epoch = group.epoch();
+        let sender_keys: Vec<[u8; 32]> = group
+            .members()
+            .map(|member| replay_sender_key(&Sender::Member(member.index), epoch).unwrap())
+            .collect();
+        assert_eq!(sender_keys.len(), 2);
+        assert_ne!(sender_keys[0], sender_keys[1]);
+        assert_ne!(
+            sender_keys[0],
+            replay_sender_key(
+                &Sender::Member(LeafNodeIndex::new(0)),
+                (epoch.as_u64() + 1).into()
+            )
+            .expect("next epoch sender key")
+        );
+        assert!(replay_sender_key(&Sender::NewMemberProposal, epoch).is_err());
+
+        let mut counters = HashMap::new();
+        check_replay_counter(&counters, &sender_keys[0], 0).expect("first sender counter zero");
+        counters.insert(sender_keys[0], 0);
+        check_replay_counter(&counters, &sender_keys[1], 0)
+            .expect("second sender counter zero is independent");
+        assert!(check_replay_counter(&counters, &sender_keys[0], 0).is_err());
+    }
+
+    #[test]
+    fn two_members_can_each_send_counter_zero_and_each_replay_is_rejected() {
+        let (mut receiver, mut first_sender, mut second_sender) = setup_three_member_group();
+        assert_eq!(first_sender.encrypt_counter, 0);
+        assert_eq!(second_sender.encrypt_counter, 0);
+
+        let first_ciphertext = first_sender
+            .encrypt_message(b"first sender counter zero")
+            .unwrap();
+        let second_ciphertext = second_sender
+            .encrypt_message(b"second sender counter zero")
+            .unwrap();
+        assert_eq!(first_sender.encrypt_counter, 1);
+        assert_eq!(second_sender.encrypt_counter, 1);
+
+        assert_eq!(
+            receiver.decrypt_message(&first_ciphertext).unwrap(),
+            b"first sender counter zero"
+        );
+        assert_eq!(
+            receiver.decrypt_message(&second_ciphertext).unwrap(),
+            b"second sender counter zero"
+        );
+        assert_eq!(receiver.recv_counters.len(), 2);
+        assert!(receiver.decrypt_message(&first_ciphertext).is_err());
+        assert!(receiver.decrypt_message(&second_ciphertext).is_err());
+
+        first_sender.encrypt_counter = 0;
+        second_sender.encrypt_counter = 0;
+        let first_counter_reuse = first_sender
+            .encrypt_message(b"first counter replay")
+            .unwrap();
+        let second_counter_reuse = second_sender
+            .encrypt_message(b"second counter replay")
+            .unwrap();
+        assert!(receiver.decrypt_message(&first_counter_reuse).is_err());
+        assert!(receiver.decrypt_message(&second_counter_reuse).is_err());
     }
 }

@@ -1,6 +1,6 @@
 use crate::app::App;
-use crate::ui::term::TuiState;
 use crate::ui::l10n;
+use crate::ui::term::TuiState;
 use crate::ui::theme;
 
 use ratatui::{
@@ -12,9 +12,15 @@ use ratatui::{
 
 /// 居中弹窗区域
 fn popup_area(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
-    let top_margin = area.height.saturating_mul((100_u16).saturating_sub(percent_y)) / 200;
+    let top_margin = area
+        .height
+        .saturating_mul((100_u16).saturating_sub(percent_y))
+        / 200;
     let mid_height = area.height.saturating_mul(percent_y) / 100;
-    let bot_margin = area.height.saturating_mul((100_u16).saturating_sub(percent_y)) / 200;
+    let bot_margin = area
+        .height
+        .saturating_mul((100_u16).saturating_sub(percent_y))
+        / 200;
 
     let popup_layout = Layout::default()
         .direction(Direction::Vertical)
@@ -25,9 +31,15 @@ fn popup_area(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
         ])
         .split(area);
 
-    let left_margin = area.width.saturating_mul((100_u16).saturating_sub(percent_x)) / 200;
+    let left_margin = area
+        .width
+        .saturating_mul((100_u16).saturating_sub(percent_x))
+        / 200;
     let mid_width = area.width.saturating_mul(percent_x) / 100;
-    let right_margin = area.width.saturating_mul((100_u16).saturating_sub(percent_x)) / 200;
+    let right_margin = area
+        .width
+        .saturating_mul((100_u16).saturating_sub(percent_x))
+        / 200;
 
     let popup_center = *popup_layout.get(1).expect("popup has 2 rows");
     let inner = Layout::default()
@@ -42,85 +54,130 @@ fn popup_area(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
 }
 
 /// 渲染登录界面
-pub fn render_login(f: &mut Frame, area: Rect, app: &mut App, _tui: &mut TuiState) {
-    let popup = popup_area(area, 45, 25);
+pub fn render_login(f: &mut Frame, area: Rect, app: &mut App, tui: &mut TuiState) {
+    if app.net.identity_loaded {
+        use zeroize::Zeroize as _;
+        tui.login.login_password.zeroize();
+        if let Some(ref storage) = app.storage {
+            match crate::auth::passphrase::is_pin_permanently_locked(storage) {
+                Ok(true) => {
+                    app.auth.pin_locked_permanent = true;
+                    return;
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    app.auth.passphrase_error = format!("Authentication state unavailable: {e}");
+                    tui.dialogs.show_pin = true;
+                    tui.login.show_login = false;
+                    return;
+                }
+            }
+            match crate::auth::passphrase::has_pin(storage) {
+                Ok(has_pin) => tui.dialogs.show_pin = has_pin,
+                Err(e) => {
+                    app.auth.passphrase_error = format!("Authentication state unavailable: {e}");
+                    tui.dialogs.show_pin = true;
+                    tui.login.show_login = false;
+                    return;
+                }
+            }
+        } else {
+            app.auth.passphrase_error = "Authentication storage unavailable".into();
+            tui.dialogs.show_pin = true;
+        }
+        tui.login.show_login = false;
+        return;
+    }
+
+    let popup = popup_area(area, 55, 50);
     f.render_widget(Clear, popup);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme::ACCENT_GLOW))
         .title(format!(" {} ", l10n::tr("login_title")))
         .style(Style::default().bg(theme::BG_SURFACE));
-    
+
     let status = if app.setup_pending {
-        l10n::tr("login_unlocking_tpm")
+        "Unlocking..."
+    } else if !app.auth.passphrase_error.is_empty() {
+        &app.auth.passphrase_error
     } else {
         l10n::tr("login_welcome")
     };
-    
-    let text = format!("\n  {status}\n\n  [Enter] {}  [Esc] {}", l10n::tr("return_button"), l10n::tr("login_quit"));
-    f.render_widget(Paragraph::new(text).block(block).style(Style::default().fg(theme::TEXT_PRIMARY)), popup);
+
+    let prompt = l10n::tr("login_passphrase");
+
+    let text = format!(
+        "\n  {status}\n\n  {prompt} {}\n\n  [Enter] {}  [Esc] {}",
+        "●".repeat(tui.login.login_password.chars().count()),
+        l10n::tr("return_button"),
+        l10n::tr("login_quit")
+    );
+    f.render_widget(
+        Paragraph::new(text)
+            .block(block)
+            .style(Style::default().fg(theme::TEXT_PRIMARY)),
+        popup,
+    );
 }
 
-/// 渲染恢复模式（PIN 永久锁定后显示）
-pub fn render_recovery(f: &mut Frame, area: Rect, app: &mut App, tui: &mut TuiState) {
+/// Render the terminal state reached after the optional UI PIN exhausts its
+/// allowed attempts. This state intentionally offers no recovery input.
+pub fn render_permanent_lock(f: &mut Frame, area: Rect, app: &App) {
     let popup = popup_area(area, 60, 50);
     f.render_widget(Clear, popup);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme::ACCENT_GLOW))
-        .title(format!(" {} ", l10n::tr("login_recovery")))
+        .title(format!(" {} ", l10n::tr("pin_permanent_title")))
         .style(Style::default().bg(theme::BG_SURFACE));
 
-    let status = if app.setup_pending {
-        l10n::tr("login_recovering")
-    } else if !app.auth.passphrase_error.is_empty() {
+    let status = if !app.auth.passphrase_error.is_empty() {
         &app.auth.passphrase_error
     } else {
-        l10n::tr("login_recovery_hint")
+        l10n::tr("pin_permanent_locked")
     };
 
-    let text = format!(
-        "{}\n\n  > {}\n\n  {}: {}\n\n  [Enter] {}  [Esc] {}",
-        status,
-        tui.login.recovery_mnemonic,
-        l10n::tr("ob_passphrase_title"),
-        "●".repeat(tui.login.recovery_passphrase.len()),
-        l10n::tr("return_button"),
-        l10n::tr("login_quit"),
-    );
+    let text = format!("\n  {status}\n");
 
-    f.render_widget(Paragraph::new(text).block(block).style(Style::default().fg(theme::TEXT_PRIMARY)), popup);
+    f.render_widget(
+        Paragraph::new(text)
+            .block(block)
+            .style(Style::default().fg(theme::TEXT_PRIMARY)),
+        popup,
+    );
 }
 
 /// 处理登录按键
-pub fn handle_login_key(app: &mut App, tui: &mut TuiState, key: ratatui::crossterm::event::KeyCode) -> bool {
+pub fn handle_login_key(
+    app: &mut App,
+    tui: &mut TuiState,
+    key: ratatui::crossterm::event::KeyCode,
+) -> bool {
     let _en = app.cfg.cfg_lang == 1;
-
-    let is_keyfile = app.storage.as_ref()
-        .and_then(|s| s.db.get(b"auth:default").ok().flatten())
-        .and_then(|v| v.first().copied())
-        .map(|v| v == 0x02)
-        .unwrap_or(false);
 
     match key {
         ratatui::crossterm::event::KeyCode::Enter => {
-            app.setup_auto_tpm();
+            app.try_setup(&tui.login.login_password);
         }
         ratatui::crossterm::event::KeyCode::Backspace => {
-            if is_keyfile {
-                tui.login.login_keyfile_path.pop();
-            } else {
-                tui.login.login_password.pop();
-            }
+            tui.login.login_password.pop();
         }
         ratatui::crossterm::event::KeyCode::Char(ch) => {
-            if !tui.debounce_char(ch) { return false; }
-            if ch.is_ascii_graphic() || ch == '/' || ch == '\\' || ch == '.' || ch == ':' || ch == '-' || ch == '_' || ch == ' ' {
-                if is_keyfile {
-                    tui.login.login_keyfile_path.push(ch);
-                } else {
-                    tui.login.login_password.push(ch);
-                }
+            if !tui.debounce_char(ch) {
+                return false;
+            }
+            if (ch.is_ascii_graphic()
+                || ch == '/'
+                || ch == '\\'
+                || ch == '.'
+                || ch == ':'
+                || ch == '-'
+                || ch == '_'
+                || ch == ' ')
+                && tui.login.login_password.len() < 256
+            {
+                tui.login.login_password.push(ch);
             }
         }
         _ => {}

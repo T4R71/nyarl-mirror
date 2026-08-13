@@ -68,29 +68,87 @@ fn random_timestamp() -> String {
 
 fn random_log_line(rng: &mut impl Rng) -> String {
     let verbs = [
-        "initializing", "loading", "parsing", "buffering", "flushing",
-        "indexing", "compiling", "linking", "resolving", "fetching",
-        "caching", "serializing", "deserializing", "allocating", "deallocating",
-        "scanning", "probing", "negotiating", "handshaking", "broadcasting",
-        "replicating", "sharding", "routing", "balancing", "throttling",
+        "initializing",
+        "loading",
+        "parsing",
+        "buffering",
+        "flushing",
+        "indexing",
+        "compiling",
+        "linking",
+        "resolving",
+        "fetching",
+        "caching",
+        "serializing",
+        "deserializing",
+        "allocating",
+        "deallocating",
+        "scanning",
+        "probing",
+        "negotiating",
+        "handshaking",
+        "broadcasting",
+        "replicating",
+        "sharding",
+        "routing",
+        "balancing",
+        "throttling",
     ];
     let nouns = [
-        "stack frame", "heap segment", "page table", "ring buffer", "socket pair",
-        "mutex guard", "semaphore", "file descriptor", "inode", "superblock",
-        "packet queue", "routing table", "arp cache", "dns resolver", "tls session",
-        "jwt token", "oauth flow", "api gateway", "load balancer", "circuit breaker",
-        "thread pool", "coroutine", "futex", "event loop", "signal handler",
+        "stack frame",
+        "heap segment",
+        "page table",
+        "ring buffer",
+        "socket pair",
+        "mutex guard",
+        "semaphore",
+        "file descriptor",
+        "inode",
+        "superblock",
+        "packet queue",
+        "routing table",
+        "arp cache",
+        "dns resolver",
+        "tls session",
+        "jwt token",
+        "oauth flow",
+        "api gateway",
+        "load balancer",
+        "circuit breaker",
+        "thread pool",
+        "coroutine",
+        "futex",
+        "event loop",
+        "signal handler",
     ];
     let suffixes = [
-        "", "", "", "",
-        " ... ok", " ... done", " ... skipped", " ... timeout",
-        " ... retry", " ... failed (ignored)", " ... 200 OK", " ... 404",
-        " ... 0xDEAD", " ... EAGAIN", " ... ENOENT", " ... EPIPE",
+        "",
+        "",
+        "",
+        "",
+        " ... ok",
+        " ... done",
+        " ... skipped",
+        " ... timeout",
+        " ... retry",
+        " ... failed (ignored)",
+        " ... 200 OK",
+        " ... 404",
+        " ... 0xDEAD",
+        " ... EAGAIN",
+        " ... ENOENT",
+        " ... EPIPE",
     ];
 
-    let verb = *verbs.get(rng.random_range(0..verbs.len())).expect("verbs non-empty");
-    let noun = *nouns.get(rng.random_range(0..nouns.len())).expect("nouns non-empty");
-    let suffix = *suffixes.get(rng.random_range(0..suffixes.len())).expect("suffixes non-empty");
+    let verb = *verbs
+        .get(rng.random_range(0..verbs.len()))
+        .expect("verbs non-empty");
+    let noun = *nouns
+        .get(rng.random_range(0..nouns.len()))
+        .expect("nouns non-empty");
+    let suffix = *suffixes
+        .get(rng.random_range(0..suffixes.len()))
+        .expect("suffixes non-empty");
 
     let mut s = format!("{verb} {noun}");
 
@@ -121,5 +179,7 @@ fn random_color(rng: &mut impl Rng) -> Color {
         Color::Rgb(160, 120, 180),
         Color::Rgb(120, 180, 180),
     ];
-    *palette.get(rng.random_range(0..palette.len())).expect("palette non-empty")
+    *palette
+        .get(rng.random_range(0..palette.len()))
+        .expect("palette non-empty")
 }

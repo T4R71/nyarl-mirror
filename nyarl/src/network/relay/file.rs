@@ -8,7 +8,6 @@ use crate::network::relay::room::verify_member_signature;
 use crate::network::transport;
 use crate::service::storage_trait::FileMeta;
 use ed25519_dalek::{Signature, Verifier as _, VerifyingKey};
-use subtle::ConstantTimeEq as _;
 
 const MAX_CHUNK_OVERHEAD: usize = 256;
 
@@ -108,18 +107,22 @@ fn load_file_meta(
     fid: &[u8; 16],
 ) -> Result<Option<FileMeta>, String> {
     let key = file_meta_key(rid, &hex::encode(fid));
-    let Some(value) = db.get(key.as_bytes()).map_err(|e| format!("load file meta: {e}"))? else {
+    let Some(value) = db
+        .get(key.as_bytes())
+        .map_err(|e| format!("load file meta: {e}"))?
+    else {
         return Ok(None);
     };
-    let plain = relay_decrypt(relay_key, &value).ok_or_else(|| "decrypt file meta failed".to_owned())?;
-    let meta = serde_json::from_slice::<FileMeta>(&plain)
-        .map_err(|e| format!("parse file meta: {e}"))?;
+    let plain =
+        relay_decrypt(relay_key, &value).ok_or_else(|| "decrypt file meta failed".to_owned())?;
+    let meta =
+        serde_json::from_slice::<FileMeta>(&plain).map_err(|e| format!("parse file meta: {e}"))?;
     Ok(Some(meta))
 }
 
 fn expected_chunk_max_len(meta: &FileMeta, chunk_idx: u32) -> Result<usize, String> {
-    let chunk_size = usize::try_from(meta.chunk_size)
-        .map_err(|_err| "chunk_size too large".to_owned())?;
+    let chunk_size =
+        usize::try_from(meta.chunk_size).map_err(|_err| "chunk_size too large".to_owned())?;
     if meta.total_chunks == 0 || meta.chunk_size == 0 {
         return Err("invalid file meta chunk layout".into());
     }
@@ -129,9 +132,13 @@ fn expected_chunk_max_len(meta: &FileMeta, chunk_idx: u32) -> Result<usize, Stri
             .size
             .checked_rem(u64::from(meta.chunk_size))
             .ok_or_else(|| "file size remainder failed".to_owned())?;
-        let rem = usize::try_from(rem_u64)
-            .map_err(|_err| "file size remainder too large".to_owned())?;
-        if rem == 0 { chunk_size } else { rem }
+        let rem =
+            usize::try_from(rem_u64).map_err(|_err| "file size remainder too large".to_owned())?;
+        if rem == 0 {
+            chunk_size
+        } else {
+            rem
+        }
     } else {
         chunk_size
     };
@@ -149,36 +156,40 @@ fn validate_uploaded_file(
     if !dir.exists() {
         return Err("file chunk dir missing".into());
     }
-    let mut combined = Vec::new();
     for idx in 0..meta.total_chunks {
         let path = dir.join(format!("chunk_{idx:04}"));
         if !path.exists() {
             return Err(format!("missing chunk file {idx}"));
         }
         let data = read_file_chunk(rid, fid, idx, relay_key)?;
-        combined.extend_from_slice(&data);
+        let max_len = expected_chunk_max_len(meta, idx)?;
+        if data.is_empty() || data.len() > max_len {
+            return Err(format!("chunk {idx} size invalid"));
+        }
     }
     let dir_chunk_count = std::fs::read_dir(&dir)
         .map_err(|e| format!("read chunk dir: {e}"))?
         .flatten()
         .filter(|entry| entry.file_name().to_string_lossy().starts_with("chunk_"))
         .count();
-    let expected = usize::try_from(meta.total_chunks)
-        .map_err(|_err| "total_chunks too large".to_owned())?;
+    let expected =
+        usize::try_from(meta.total_chunks).map_err(|_err| "total_chunks too large".to_owned())?;
     if dir_chunk_count != expected {
-        return Err(format!("chunk count mismatch: expected={expected}, actual={dir_chunk_count}"));
+        return Err(format!(
+            "chunk count mismatch: expected={expected}, actual={dir_chunk_count}"
+        ));
     }
-    let expected_hash = meta.root_hash.as_ref().ok_or_else(|| "root_hash missing".to_owned())?;
+    let expected_hash = meta
+        .root_hash
+        .as_ref()
+        .ok_or_else(|| "root_hash missing".to_owned())?;
     let expected_hash = hex::decode(expected_hash).map_err(|e| format!("decode root_hash: {e}"))?;
     if expected_hash.len() != 32 {
         return Err("root_hash length invalid".into());
     }
-    let actual_hash = crate::crypto::file_integrity::compute_root_hash(&combined);
-    if bool::from(actual_hash.ct_eq(expected_hash.as_slice())) {
-        Ok(())
-    } else {
-        Err("root_hash mismatch".into())
-    }
+    // The relay stores end-to-end encrypted chunks and cannot verify a plaintext hash.
+    // The receiving client verifies this signed hash after decrypting all chunks.
+    Ok(())
 }
 
 // ── 文件协议处理器 ──
@@ -286,6 +297,25 @@ pub(super) async fn handle_file_upload_init(
     let mut root_hash_bytes = [0u8; 32];
     root_hash_bytes.copy_from_slice(rh);
 
+    if crate::service::file::sanitize_download_basename(&name).is_err() {
+        return Err("upload_init invalid file name".into());
+    }
+    if chunk_size != crate::service::file::ROOM_FILE_CHUNK_SIZE {
+        return Err("upload_init unsupported chunk_size".into());
+    }
+    let expected_chunks = if file_size == 0 {
+        0
+    } else {
+        u32::try_from(file_size.div_ceil(u64::from(chunk_size)))
+            .map_err(|_e| "upload_init too many chunks".to_owned())?
+    };
+    if total_chunks != expected_chunks || total_chunks > 65_536 {
+        return Err("upload_init inconsistent chunk layout".into());
+    }
+    if wrapped_key.is_empty() || wrapped_key.len() > 4096 {
+        return Err("upload_init wrapped_key length invalid".into());
+    }
+
     // 验证签名: sign(file_id || room_id || sender || name || size || chunk_size)
     let lock = rooms.lock().await;
     let room = lock.get(&rid).ok_or_else(|| "room not found".to_owned())?;
@@ -314,6 +344,8 @@ pub(super) async fn handle_file_upload_init(
     sig_payload.extend_from_slice(name.as_bytes());
     sig_payload.extend_from_slice(&file_size.to_le_bytes());
     sig_payload.extend_from_slice(&chunk_size.to_le_bytes());
+    sig_payload.extend_from_slice(&total_chunks.to_le_bytes());
+    sig_payload.extend_from_slice(&wrapped_key);
     sig_payload.extend_from_slice(&root_hash_bytes);
     peer_pk
         .verify(&sig_payload, &sig)
@@ -373,8 +405,8 @@ pub(super) async fn handle_file_upload_data(
             .map_err(|_e| "sig parse".to_owned())?;
     let data = plain.get(148..).ok_or("upload_data too short")?.to_vec();
 
-    let meta = load_file_meta(db, rk, &rid, &fid)?
-        .ok_or_else(|| "file meta not found".to_owned())?;
+    let meta =
+        load_file_meta(db, rk, &rid, &fid)?.ok_or_else(|| "file meta not found".to_owned())?;
 
     // 验证发送者是房间成员，且分片内容由该成员签名。
     {
@@ -446,8 +478,8 @@ pub(super) async fn handle_file_upload_done(
         <[u8; 64]>::try_from(plain.get(80..144).ok_or("upload_done too short")?)
             .map_err(|_e| "sig parse".to_owned())?;
 
-    let mut meta = load_file_meta(db, rk, &rid, &fid)?
-        .ok_or_else(|| "file meta not found".to_owned())?;
+    let mut meta =
+        load_file_meta(db, rk, &rid, &fid)?.ok_or_else(|| "file meta not found".to_owned())?;
     if meta.completed {
         transport::send(stream, &tk, &[STATUS_ERR])
             .await
@@ -489,7 +521,7 @@ pub(super) async fn handle_file_upload_done(
             .get_mut(&rid)
             .ok_or_else(|| "room not found".to_owned())?;
         room.file_count = room.file_count.saturating_add(1);
-        save_relay_rooms(db, rk, &lock);
+        save_relay_rooms(db, rk, &lock)?;
     }
 
     transport::send(stream, &tk, &[STATUS_OK])
@@ -591,8 +623,7 @@ pub(super) async fn handle_file_download(
         }
     }
 
-    let meta = load_file_meta(db, rk, &rid, &fid)?
-        .ok_or_else(|| "file not found".to_owned())?;
+    let meta = load_file_meta(db, rk, &rid, &fid)?.ok_or_else(|| "file not found".to_owned())?;
     if !meta.completed {
         transport::send(stream, &tk, &[STATUS_NOT_FOUND])
             .await
@@ -659,8 +690,7 @@ pub(super) async fn handle_file_resume(
         }
     }
 
-    let meta = load_file_meta(db, rk, &rid, &fid)?
-        .ok_or_else(|| "file not found".to_owned())?;
+    let meta = load_file_meta(db, rk, &rid, &fid)?.ok_or_else(|| "file not found".to_owned())?;
     if meta.completed {
         let mut resp = Vec::with_capacity(5);
         resp.push(STATUS_OK);
@@ -810,7 +840,7 @@ pub(super) async fn handle_file_delete(
     let mut lock = rooms.lock().await;
     if let Some(room) = lock.get_mut(&rid) {
         room.file_count = room.file_count.saturating_sub(1);
-        save_relay_rooms(db, rk, &lock);
+        save_relay_rooms(db, rk, &lock)?;
     }
     drop(lock);
 

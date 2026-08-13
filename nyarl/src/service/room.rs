@@ -1,57 +1,128 @@
 use crate::app::{App, Message, MsgDir};
 use crate::network::node::NetCmd;
+use crate::room_protocol::{
+    DevelopmentRoomCreateCapability, DevelopmentRoomGenesisCore, DevelopmentRoomInvite,
+};
+use crate::store::config::TransportPolicy;
 use crate::ui::l10n;
 
+fn required_room_transport_policy(app: &mut App, rid: &[u8; 32]) -> Option<TransportPolicy> {
+    let result = app.storage.as_ref().map_or_else(
+        || {
+            Err(crate::error::PqcError::Storage(
+                "application storage is unavailable".into(),
+            ))
+        },
+        |storage| crate::store::config::room_transport_policy(storage, rid),
+    );
+    match result {
+        Ok(policy) => Some(policy),
+        Err(error) => {
+            app.add_msg(
+                MsgDir::System,
+                "",
+                &format!("房间传输策略不可验证，已禁止联网: {error}"),
+            );
+            None
+        }
+    }
+}
+
+fn relay_endpoint(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 /// 创建 MLS 群聊房间
-#[allow(clippy::too_many_arguments)]
 pub fn create_room(
     app: &mut App,
-    relay_addr: &str,
-    tls_fingerprint: [u8; 32],
+    capability: &DevelopmentRoomCreateCapability,
     room_name: &str,
-    policy: u8,
+    invite_policy: u8,
     approval: bool,
-    use_tor: bool,
-    create_token: &[u8; 16],
 ) {
+    let validation = crate::room_protocol::unix_time_ms()
+        .and_then(|now_ms| capability.validate_at(now_ms));
+    if let Err(error) = validation {
+        app.add_msg(
+            MsgDir::System,
+            "",
+            &format!("房间创建能力无效，未发送建房请求: {error}"),
+        );
+        return;
+    }
+    let transport_policy = capability.transport_policy;
     let mut rid = [0u8; 32];
     rand::RngCore::fill_bytes(&mut rand::rng(), &mut rid);
-    match crate::crypto::mls_group::MlsGroupState::create(rid.to_vec(), room_name, policy, approval)
-    {
-        Ok(state) => {
-            if let Some(ref storage) = app.storage {
-                let _ = (|| -> Result<(), crate::error::PqcError> {
+    match crate::crypto::mls_group::MlsGroupState::create(
+        rid.to_vec(),
+        room_name,
+        invite_policy,
+        approval,
+    ) {
+        Ok(mut state) => {
+            let genesis = match DevelopmentRoomGenesisCore::new(
+                rid,
+                capability.relay_tls_fingerprint,
+                transport_policy,
+                state.room_auth_public_key(),
+            )
+            .map_err(crate::error::PqcError::Crypto)
+            .and_then(|core| state.sign_and_bind_development_room_genesis(core))
+            {
+                Ok(genesis) => genesis,
+                Err(error) => {
+                    app.add_msg(
+                        MsgDir::System,
+                        "",
+                        &format!("房间创世绑定失败，未发送建房请求: {error}"),
+                    );
+                    return;
+                }
+            };
+            let persist_result = app.storage.as_ref().map_or_else(
+                || {
+                    Err(crate::error::PqcError::Storage(
+                        "application storage is unavailable".into(),
+                    ))
+                },
+                |storage| {
                     let enc_key = crate::crypto::mls_group::derive_room_key(&rid)?;
                     let data = state.serialize_encrypted(&enc_key)?;
-                    let db_key = format!("room:state:{}", hex::encode(rid));
-                    crate::store::storage::AppStorage::ks_write(
-                        &storage.db,
-                        &storage.rooms_ks,
-                        |tx, ks| {
-                            tx.insert(ks, db_key.as_bytes(), &data);
-                            Ok(())
-                        },
-                    )?;
-                    Ok(())
-                })();
+                    crate::store::config::initialize_room_state_and_transport_policy(
+                        storage,
+                        &rid,
+                        &data,
+                        transport_policy,
+                    )
+                },
+            );
+            if let Err(error) = persist_result {
+                app.add_msg(
+                    MsgDir::System,
+                    "",
+                    &format!("房间初始化未持久化，未发送建房请求: {error}"),
+                );
+                return;
             }
             app.room.room_keys.insert(rid, state);
             app.room.rooms.push((rid, room_name.to_owned()));
-            app.room.room_relays.insert(rid, relay_addr.to_owned());
+            let relay_addr = relay_endpoint(&capability.relay_host, capability.relay_port);
+            app.room.room_relays.insert(rid, relay_addr.clone());
             app.room
                 .room_relay_fingerprints
-                .insert(rid, tls_fingerprint);
+                .insert(rid, capability.relay_tls_fingerprint);
             app.send_cmd(NetCmd::CreateRoom {
-                relay: relay_addr.to_owned(),
-                tls_fingerprint,
+                relay: relay_addr,
+                tls_fingerprint: capability.relay_tls_fingerprint,
                 room_name: room_name.to_owned(),
                 room_id: rid,
-                create_token: *create_token,
-                use_tor,
+                capability: capability.clone(),
+                room_genesis: genesis,
             });
-            if let Some(ref storage) = app.storage {
-                crate::store::config::set_room_use_tor(storage, &rid, use_tor);
-            }
             app.add_msg(MsgDir::System, "", l10n::tr("msg_room_created"));
             app.add_msg(
                 MsgDir::System,
@@ -71,53 +142,86 @@ pub fn create_room(
 /// 加入 MLS 群聊房间
 pub fn join_room(
     app: &mut App,
-    relay_addr: &str,
-    tls_fingerprint: [u8; 32],
-    rid: [u8; 32],
-    use_tor: bool,
-    invite_token: &[u8; 16],
+    invite: DevelopmentRoomInvite,
 ) {
+    let validation =
+        crate::room_protocol::unix_time_ms().and_then(|now_ms| invite.verify_at(now_ms));
+    if let Err(error) = validation {
+        app.add_msg(
+            MsgDir::System,
+            "",
+            &format!("房间邀请认证失败，未发送入房请求: {error}"),
+        );
+        return;
+    }
+    let rid = invite.core.room_id;
+    let transport_policy = invite.core.transport_policy;
     let rid_hex = hex::encode(rid);
     let short_name = l10n::tr_fmt1(
         "room_default_name",
         &rid_hex[..8.min(rid_hex.len())].to_string(),
     );
     match crate::crypto::mls_group::MlsGroupState::prepare_joiner("User") {
-        Ok(state) => {
-            if let Some(ref storage) = app.storage {
-                let _ = (|| -> Result<(), crate::error::PqcError> {
+        Ok(mut state) => {
+            if let Err(error) = state.bind_development_room_genesis(invite.genesis.clone()) {
+                app.add_msg(
+                    MsgDir::System,
+                    "",
+                    &format!("加入房间创世绑定失败，未发送入房请求: {error}"),
+                );
+                return;
+            }
+            let kp_bytes = match state.export_key_package() {
+                Ok(key_package) => key_package,
+                Err(error) => {
+                    app.add_msg(
+                        MsgDir::System,
+                        "",
+                        &format!("加入房间密钥包生成失败: {error}"),
+                    );
+                    return;
+                }
+            };
+            let persist_result = app.storage.as_ref().map_or_else(
+                || {
+                    Err(crate::error::PqcError::Storage(
+                        "application storage is unavailable".into(),
+                    ))
+                },
+                |storage| {
                     let enc_key = crate::crypto::mls_group::derive_room_key(&rid)?;
                     let data = state.serialize_encrypted(&enc_key)?;
-                    let db_key = format!("room:state:{}", hex::encode(rid));
-                    crate::store::storage::AppStorage::ks_write(
-                        &storage.db,
-                        &storage.rooms_ks,
-                        |tx, ks| {
-                            tx.insert(ks, db_key.as_bytes(), &data);
-                            Ok(())
-                        },
-                    )?;
-                    Ok(())
-                })();
+                    crate::store::config::initialize_room_state_and_transport_policy(
+                        storage,
+                        &rid,
+                        &data,
+                        transport_policy,
+                    )
+                },
+            );
+            if let Err(error) = persist_result {
+                app.add_msg(
+                    MsgDir::System,
+                    "",
+                    &format!("加入状态未持久化，未发送入房请求: {error}"),
+                );
+                return;
             }
-            let kp_bytes = state.export_key_package().unwrap_or_default();
             let kp_hex = hex::encode(&kp_bytes);
             app.room.room_keys.insert(rid, state);
             app.room.rooms.push((rid, short_name));
-            app.room.room_relays.insert(rid, relay_addr.to_owned());
+            let relay_addr = relay_endpoint(&invite.core.relay_host, invite.core.relay_port);
+            app.room.room_relays.insert(rid, relay_addr.clone());
             app.room
                 .room_relay_fingerprints
-                .insert(rid, tls_fingerprint);
+                .insert(rid, invite.core.relay_tls_fingerprint);
             app.send_cmd(NetCmd::JoinRoom {
-                relay: relay_addr.to_owned(),
-                tls_fingerprint,
+                relay: relay_addr,
+                tls_fingerprint: invite.core.relay_tls_fingerprint,
                 room_id: rid,
-                invite_token: *invite_token,
-                use_tor,
+                invite_token: invite.core.invite_token,
+                room_genesis: invite.genesis,
             });
-            if let Some(ref storage) = app.storage {
-                crate::store::config::set_room_use_tor(storage, &rid, use_tor);
-            }
             app.add_msg(
                 MsgDir::System,
                 "",
@@ -129,6 +233,8 @@ pub fn join_room(
                 "",
                 &l10n::tr_fmt1("msg_keypackage", &kp_hex),
             );
+            // The KeyPackage is sent only after the pinned relay confirms the room creator's
+            // identity in `NetEvent::RoomJoined`.
         }
         Err(e) => app.add_msg(
             MsgDir::System,
@@ -149,6 +255,24 @@ pub fn send_room_msg(app: &mut App, content: &str) {
             let rid = *rid;
             let default_rid = crate::app::helpers::default_room_id();
             let is_local = rid == default_rid;
+
+            let network_route = if is_local {
+                None
+            } else {
+                let relay = app.room.room_relays.get(&rid).cloned().unwrap_or_default();
+                if relay.is_empty() {
+                    app.add_msg(MsgDir::System, "", "房间 Relay 地址缺失");
+                    return;
+                }
+                let Some(&tls_fingerprint) = app.room.room_relay_fingerprints.get(&rid) else {
+                    app.add_msg(MsgDir::System, "", "房间 TLS 指纹缺失");
+                    return;
+                };
+                let Some(transport_policy) = required_room_transport_policy(app, &rid) else {
+                    return;
+                };
+                Some((relay, tls_fingerprint, transport_policy))
+            };
 
             if let Some(state) = app.room.room_keys.get_mut(&rid) {
                 match state.encrypt_message(content.as_bytes()) {
@@ -176,24 +300,16 @@ pub fn send_room_msg(app: &mut App, content: &str) {
 
                         if is_local {
                             // Local room: no network send needed
-                        } else {
+                        } else if let Some((relay, tls_fingerprint, transport_policy)) =
+                            network_route
+                        {
                             // Online room: send via relay
-                            let relay = app.room.room_relays.get(&rid).cloned().unwrap_or_default();
-                            let Some(&tls_fingerprint) =
-                                app.room.room_relay_fingerprints.get(&rid)
-                            else {
-                                app.add_msg(MsgDir::System, "", "房间 TLS 指纹缺失");
-                                return;
-                            };
-                            let use_tor = app.storage.as_ref().is_some_and(|storage| {
-                                crate::store::config::room_use_tor(storage, &rid)
-                            });
                             app.send_cmd(NetCmd::RoomMsg {
                                 relay,
                                 tls_fingerprint,
                                 room_id: rid,
                                 text: ct,
-                                use_tor,
+                                use_tor: transport_policy.requires_tor(),
                             });
                             if let Some(ref storage) = app.storage {
                                 if let Some(state) = app.room.room_keys.get(&rid) {
@@ -257,7 +373,7 @@ pub fn room_info(app: &mut App) {
                 MsgDir::System,
                 "",
                 &l10n::tr_fmt1(
-                    "msg_pq_key_status",
+                    "msg_room_crypto_status",
                     &if has_key {
                         l10n::tr("set")
                     } else {
@@ -275,20 +391,44 @@ pub fn room_info(app: &mut App) {
 pub fn generate_room_invite(app: &mut App) {
     if let Some(idx) = app.room.selected_room {
         if let Some((rid, _name)) = app.room.rooms.get(idx) {
-            let relay = app.room.room_relays.get(rid).cloned().unwrap_or_default();
-            let Some(&tls_fingerprint) = app.room.room_relay_fingerprints.get(rid) else {
+            let rid = *rid;
+            let relay = app.room.room_relays.get(&rid).cloned().unwrap_or_default();
+            let Some(&tls_fingerprint) = app.room.room_relay_fingerprints.get(&rid) else {
                 app.add_msg(MsgDir::System, "", "房间 TLS 指纹缺失");
                 return;
             };
-            let use_tor = app
-                .storage
-                .as_ref()
-                .is_some_and(|storage| crate::store::config::room_use_tor(storage, rid));
+            let Some(transport_policy) = required_room_transport_policy(app, &rid) else {
+                return;
+            };
+            let Some(room_genesis) = app
+                .room
+                .room_keys
+                .get(&rid)
+                .and_then(|state| state.development_room_genesis())
+                .cloned()
+            else {
+                app.add_msg(
+                    MsgDir::System,
+                    "",
+                    "房间创世状态缺失，已禁止生成邀请码",
+                );
+                return;
+            };
+            if room_genesis.core.transport_policy != transport_policy
+                || room_genesis.core.relay_tls_fingerprint != tls_fingerprint
+            {
+                app.add_msg(
+                    MsgDir::System,
+                    "",
+                    "房间创世状态与本地传输记录不一致，已禁止生成邀请码",
+                );
+                return;
+            }
             app.send_cmd(NetCmd::RoomInviteGen {
                 relay,
                 tls_fingerprint,
-                room_id: *rid,
-                use_tor,
+                room_id: rid,
+                room_genesis,
             });
             return;
         }

@@ -1,9 +1,10 @@
-use crate::error::PqcError;
 use crate::crypto::identity::Identity;
+use crate::error::PqcError;
+use crate::store::storage::AppStorage;
+use fjall::Readable;
 use rand::RngCore as _;
-use zeroize::Zeroizing;
 use std::sync::Arc;
-use sled::Db;
+use zeroize::Zeroizing;
 
 pub struct PreKey {
     pub id: u32,
@@ -30,11 +31,22 @@ impl PreKey {
         let (mlkem_secret, mlkem_public) = crate::crypto::pq_kem::pq_generate_keypair()?;
 
         let x25519_secret = crate::crypto::random_x25519_scalar();
-        let x25519_public = x25519_dalek::PublicKey::from(crate::crypto::x25519_pk_from_sk(&x25519_secret)).to_bytes();
+        let x25519_public =
+            x25519_dalek::PublicKey::from(crate::crypto::x25519_pk_from_sk(&x25519_secret))
+                .to_bytes();
 
         let created_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-        Ok(Self { id, mlkem_public, mlkem_secret, x25519_public, x25519_secret, created_at })
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        Ok(Self {
+            id,
+            mlkem_public,
+            mlkem_secret,
+            x25519_public,
+            x25519_secret,
+            created_at,
+        })
     }
 
     /// # 错误
@@ -52,15 +64,22 @@ impl PreKey {
         payload.extend_from_slice(&expires_at.to_le_bytes());
         payload.extend_from_slice(&nonce);
         let signature = identity.sign(&payload).to_vec();
-        Ok(PreKeyBundle { mlkem_public: self.mlkem_public.clone(), x25519_public: self.x25519_public, prekey_id: self.id, expires_at, nonce, signature })
+        Ok(PreKeyBundle {
+            mlkem_public: self.mlkem_public.clone(),
+            x25519_public: self.x25519_public,
+            prekey_id: self.id,
+            expires_at,
+            nonce,
+            signature,
+        })
     }
 }
 
 pub struct PreKeyPool {
     prekeys: Vec<PreKey>,
     next_id: u32,
-    /// 可选的 sled DB 引用，用于持久化预密钥使用状态
-    db: Option<Arc<Db>>,
+    /// 可选的 AppStorage 引用，用于持久化预密钥使用状态
+    db: Option<Arc<AppStorage>>,
 }
 
 /// 预密钥池上限（防止恶意耗尽攻击导致无限生成）
@@ -77,9 +96,13 @@ impl PreKeyPool {
 
     /// # Errors
     /// 预密钥生成失败时返回 `PqcError`
-    pub fn with_db(count: u32, db: Option<Arc<Db>>) -> Result<Self, PqcError> {
+    pub fn with_db(count: u32, db: Option<Arc<AppStorage>>) -> Result<Self, PqcError> {
         let count = count.min(MAX_POOL_SIZE);
-        let mut pool = Self { prekeys: Vec::new(), next_id: 0, db };
+        let mut pool = Self {
+            prekeys: Vec::new(),
+            next_id: 0,
+            db,
+        };
         pool.refill(count)?;
         Ok(pool)
     }
@@ -88,7 +111,8 @@ impl PreKeyPool {
     /// 预密钥生成失败时返回 `PqcError`
     pub fn refill(&mut self, target: u32) -> Result<(), PqcError> {
         let target = target.min(MAX_POOL_SIZE);
-        let batch_size = REFILL_BATCH.min(target.saturating_sub(u32::try_from(self.prekeys.len()).unwrap_or(0)));
+        let batch_size =
+            REFILL_BATCH.min(target.saturating_sub(u32::try_from(self.prekeys.len()).unwrap_or(0)));
         for _ in 0..batch_size {
             let pk = PreKey::generate(self.next_id)?;
             self.next_id = self.next_id.wrapping_add(1);
@@ -100,27 +124,36 @@ impl PreKeyPool {
     /// # Errors
     /// 预密钥池耗尽或签名失败时返回 `PqcError`
     pub fn take_bundle(&mut self, identity: &Identity) -> Result<(PreKeyBundle, PreKey), PqcError> {
-        if self.prekeys.is_empty() { self.refill(1)?; }
+        if self.prekeys.is_empty() {
+            self.refill(1)?;
+        }
         if self.prekeys.is_empty() {
             return Err(PqcError::Handshake("预密钥池耗尽，无法创建 Bundle".into()));
         }
         let prekey = self.prekeys.remove(0);
         // 持久化标记预密钥已使用，防止重启后重放
-        if let Some(ref db) = self.db {
+        if let Some(ref storage) = self.db {
             let key = format!("prekey:used:{}", prekey.id);
-            _ = db.insert(key.as_bytes(), &1u64.to_le_bytes());
-            _ = db.flush();
+            _ = AppStorage::ks_write(&storage.db, &storage.auth_ks, |tx, ks| {
+                tx.insert(ks, key.as_bytes(), 1u64.to_le_bytes());
+                Ok(())
+            });
         }
         let bundle = prekey.to_bundle(identity)?;
         Ok((bundle, prekey))
     }
 
-    /// 检查预密钥是否已被使用（从 sled 读取）
+    /// 检查预密钥是否已被使用
     ///
     /// # Errors
     /// 数据库访问失败时返回 `PqcError`
-    pub fn is_used(db: &Db, id: u32) -> Result<bool, PqcError> {
+    pub fn is_used(storage: &AppStorage, id: u32) -> Result<bool, PqcError> {
         let key = format!("prekey:used:{id}");
-        Ok(db.get(key.as_bytes())?.is_some())
+        AppStorage::ks_read(&storage.db, &storage.auth_ks, |snap, ks| {
+            Ok(snap
+                .get(ks, key.as_bytes())
+                .map(|opt| opt.is_some())
+                .unwrap_or(false))
+        })
     }
 }

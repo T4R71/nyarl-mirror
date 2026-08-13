@@ -125,7 +125,9 @@ impl FileTransfer for LocalFileTransfer<'_> {
             .map_err(|e| format!("{e:?}"))?
             .ok_or_else(|| "file meta not found".to_owned())?;
         meta.completed = true;
-        self.storage.save_meta(&meta).map_err(|e| format!("{e:?}"))?;
+        self.storage
+            .save_meta(&meta)
+            .map_err(|e| format!("{e:?}"))?;
         Ok(())
     }
 
@@ -155,9 +157,9 @@ pub struct RelayFileTransfer {
     peer_id: [u8; 32],
     identity: Arc<Identity>,
     /// `上传专用连接：upload_init` `创建，upload_chunk` `复用，upload_done` 关闭
-        conn: Mutex<Option<RelayIoConn>>,
+    conn: Mutex<Option<RelayIoConn>>,
     /// 通用 I/O `连接：list_files` / `download_chunk` / `get_missing_chunks` 复用
-        io_conn: Mutex<Option<RelayIoConn>>,
+    io_conn: Mutex<Option<RelayIoConn>>,
 }
 
 impl RelayFileTransfer {
@@ -194,13 +196,9 @@ impl FileTransfer for RelayFileTransfer {
         // 建立连接并做 TLS + ECDH 握手
         let (host, port) = crate::network::tor::parse_host_port(&self.relay_addr)
             .map_err(|e| format!("relay parse: {e}"))?;
-        let mut stream = crate::network::relay::connect_relay_tls(
-            host,
-            port,
-            false,
-            self.tls_fingerprint,
-        )
-        .await?;
+        let mut stream =
+            crate::network::relay::connect_relay_tls(host, port, false, self.tls_fingerprint)
+                .await?;
         let tk = crate::network::relay::relay_ecd_h(&mut stream).await?;
 
         // 发送 0x13 (upload init)
@@ -320,13 +318,9 @@ impl FileTransfer for RelayFileTransfer {
         if guard.is_none() {
             let (host, port) = crate::network::tor::parse_host_port(&self.relay_addr)
                 .map_err(|e| format!("relay parse: {e}"))?;
-            let mut stream = crate::network::relay::connect_relay_tls(
-                host,
-                port,
-                false,
-                self.tls_fingerprint,
-            )
-            .await?;
+            let mut stream =
+                crate::network::relay::connect_relay_tls(host, port, false, self.tls_fingerprint)
+                    .await?;
             let tk = crate::network::relay::relay_ecd_h(&mut stream).await?;
             *guard = Some((stream, tk));
         }
@@ -370,13 +364,9 @@ impl FileTransfer for RelayFileTransfer {
         if guard.is_none() {
             let (host, port) = crate::network::tor::parse_host_port(&self.relay_addr)
                 .map_err(|e| format!("relay parse: {e}"))?;
-            let mut stream = crate::network::relay::connect_relay_tls(
-                host,
-                port,
-                false,
-                self.tls_fingerprint,
-            )
-            .await?;
+            let mut stream =
+                crate::network::relay::connect_relay_tls(host, port, false, self.tls_fingerprint)
+                    .await?;
             let tk = crate::network::relay::relay_ecd_h(&mut stream).await?;
             *guard = Some((stream, tk));
         }
@@ -414,13 +404,9 @@ impl FileTransfer for RelayFileTransfer {
         if guard.is_none() {
             let (host, port) = crate::network::tor::parse_host_port(&self.relay_addr)
                 .map_err(|e| format!("relay parse: {e}"))?;
-            let mut stream = crate::network::relay::connect_relay_tls(
-                host,
-                port,
-                false,
-                self.tls_fingerprint,
-            )
-            .await?;
+            let mut stream =
+                crate::network::relay::connect_relay_tls(host, port, false, self.tls_fingerprint)
+                    .await?;
             let tk = crate::network::relay::relay_ecd_h(&mut stream).await?;
             *guard = Some((stream, tk));
         }

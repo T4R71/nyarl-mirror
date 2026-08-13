@@ -3,8 +3,10 @@
 use crate::crypto::sealed_box;
 use crate::error::PqcError;
 use crate::network::transport;
+use crate::room_protocol::SignedDevelopmentRoomGenesis;
 use blake2::{Blake2s256, Digest as _};
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -19,6 +21,8 @@ use x25519_dalek;
 use super::protocol::KEY_FILE;
 
 type KvPairs = Vec<(Vec<u8>, Vec<u8>)>;
+const TPM_SEED_MAGIC: &[u8] = b"NYARL-RELAY-TPM1\0";
+const DPAPI_SEED_MAGIC: &[u8] = b"NYARL-RELAY-DPAPI1\0";
 
 /// 中继进程的本地 fjall 数据库包装（独立实例，非 AppStorage）
 #[derive(Clone)]
@@ -101,7 +105,7 @@ impl Default for RoomConfig {
             approval_required: false,
             room_name: String::new(),
             admin_ids: Vec::new(),
-            invite_ttl_secs: 3600,
+            invite_ttl_secs: 1800,
         }
     }
 }
@@ -117,7 +121,8 @@ pub struct RelayRoom {
     pub config: RoomConfig,
     pub file_count: u32,
     pub file_total_size: u64,
-    pub invite_tokens: HashMap<[u8; 16], u64>, // token → 过期时间戳
+    pub invite_tokens: HashMap<[u8; 16], u64>, // token -> expiry in Unix milliseconds
+    pub genesis: SignedDevelopmentRoomGenesis,
 }
 
 pub type RoomRegistry = Arc<tokio::sync::Mutex<HashMap<[u8; 32], RelayRoom>>>;
@@ -180,45 +185,15 @@ pub(super) fn machine_bind_key() -> [u8; 32] {
     key
 }
 
-pub(super) fn derive_relay_key() -> [u8; 32] {
+pub(super) fn derive_relay_key() -> Result<[u8; 32], String> {
     let machine_key = machine_bind_key();
 
-    let seed: [u8; 32] = 'seed: {
-        let data = match std::fs::read(KEY_FILE) {
-            Ok(d) if d.len() >= 24 + 32 => d,
-            _ => break 'seed generate_and_store_seed(&machine_key),
-        };
-        match sealed_box::open(&machine_key, &data) {
-            Ok(dec) if dec.len() >= 64 => {
-                let seed_slice = match dec.get(..32) {
-                    Some(s) => s,
-                    None => break 'seed generate_and_store_seed(&machine_key),
-                };
-                let mut s = [0u8; 32];
-                s.copy_from_slice(seed_slice);
-                let stored_checksum: [u8; 32] = dec
-                    .get(32..64)
-                    .and_then(|s| s.try_into().ok())
-                    .unwrap_or_default();
-                let computed_checksum = {
-                    let mut hasher = Blake2s256::new();
-                    hasher.update(s);
-                    let hash = hasher.finalize();
-                    let mut c = [0u8; 32];
-                    c.copy_from_slice(&hash);
-                    c
-                };
-                if bool::from(stored_checksum.ct_eq(&computed_checksum)) {
-                    s
-                } else {
-                    eprintln!(
-                        "[Relay] seed integrity check failed — key file corrupted, regenerating"
-                    );
-                    break 'seed generate_and_store_seed(&machine_key);
-                }
-            }
-            _ => break 'seed generate_and_store_seed(&machine_key),
+    let seed = match std::fs::read(KEY_FILE) {
+        Ok(data) => load_relay_seed(&machine_key, &data)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            generate_and_store_seed(&machine_key)?
         }
+        Err(e) => return Err(format!("read {KEY_FILE}: {e}")),
     };
 
     let host = hostname::get()
@@ -226,159 +201,446 @@ pub(super) fn derive_relay_key() -> [u8; 32] {
         .and_then(|h| h.into_string().ok())
         .unwrap_or_else(|| "relay".into());
     let mut key = [0u8; 32];
-    if let Err(e) =
-        kdf::hkdf_expand_into(&seed, format!("nyarl-relay-v1:{host}").as_bytes(), &mut key)
-    {
-        eprintln!("[Relay] CRITICAL: HKDF expand 失败: {e:?}");
+    kdf::hkdf_expand_into(&seed, format!("nyarl-relay-v1:{host}").as_bytes(), &mut key)
+        .map_err(|e| format!("derive relay key: {e}"))?;
+    Ok(key)
+}
+
+fn load_relay_seed(machine_key: &[u8; 32], data: &[u8]) -> Result<[u8; 32], String> {
+    if let Some(tpm_blob) = data.strip_prefix(TPM_SEED_MAGIC) {
+        return crate::auth::tpm::tpm_unseal(tpm_blob)
+            .map_err(|e| format!("TPM unseal relay seed: {e}"));
     }
-    key
-}
+    if let Some(dpapi_blob) = data.strip_prefix(DPAPI_SEED_MAGIC) {
+        return dpapi_unprotect_seed(dpapi_blob);
+    }
 
-fn generate_and_store_seed(enc_key: &[u8; 32]) -> [u8; 32] {
-    let mut s = [0u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::rng(), &mut s);
-    store_seed_with_integrity(enc_key, &s);
-    s
-}
-
-/// 存储种子 + `BLAKE2b` 完整性校验值
-fn store_seed_with_integrity(enc_key: &[u8; 32], seed: &[u8; 32]) {
-    let checksum = {
+    let dec =
+        sealed_box::open(machine_key, data).map_err(|e| format!("open legacy relay seed: {e}"))?;
+    if dec.len() != 64 {
+        return Err("legacy relay seed length invalid".into());
+    }
+    let seed: [u8; 32] = dec
+        .get(..32)
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| "legacy relay seed missing".to_owned())?;
+    let stored_checksum: [u8; 32] = dec
+        .get(32..64)
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| "legacy relay checksum missing".to_owned())?;
+    let computed_checksum = {
         let mut hasher = Blake2s256::new();
         hasher.update(seed);
         let hash = hasher.finalize();
-        let mut c = [0u8; 32];
-        c.copy_from_slice(&hash);
-        c
+        let mut checksum = [0u8; 32];
+        checksum.copy_from_slice(&hash);
+        checksum
     };
-    let mut blob = Vec::with_capacity(64);
-    blob.extend_from_slice(seed);
-    blob.extend_from_slice(&checksum);
-    let out = sealed_box::seal(enc_key, &blob);
-    if let Err(e) = std::fs::write(KEY_FILE, &out) {
-        eprintln!("[Relay] CRITICAL: 无法写入密钥文件 {KEY_FILE}: {e}");
+    if !bool::from(stored_checksum.ct_eq(&computed_checksum)) {
+        return Err("relay seed integrity check failed".into());
     }
+
+    #[cfg(windows)]
+    {
+        store_seed_with_integrity(machine_key, &seed)
+            .map_err(|e| format!("migrate relay seed to OS protection: {e}"))?;
+        eprintln!("[Relay] 已将旧 relay seed 迁移到 TPM/DPAPI 格式");
+    }
+    #[cfg(not(windows))]
+    if crate::auth::tpm::is_tpm_available() {
+        store_seed_with_integrity(machine_key, &seed)
+            .map_err(|e| format!("migrate relay seed to TPM: {e}"))?;
+    }
+    Ok(seed)
+}
+
+fn generate_and_store_seed(enc_key: &[u8; 32]) -> Result<[u8; 32], String> {
+    let mut s = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rng(), &mut s);
+    store_seed_with_integrity(enc_key, &s)?;
+    Ok(s)
+}
+
+/// 存储种子 + `BLAKE2b` 完整性校验值
+fn store_seed_with_integrity(_enc_key: &[u8; 32], seed: &[u8; 32]) -> Result<(), String> {
+    if crate::auth::tpm::is_tpm_available() {
+        match crate::auth::tpm::tpm_seal(seed) {
+            Ok(sealed) => {
+                let mut out = Vec::with_capacity(TPM_SEED_MAGIC.len().saturating_add(sealed.len()));
+                out.extend_from_slice(TPM_SEED_MAGIC);
+                out.extend_from_slice(&sealed);
+                return write_sensitive_file(KEY_FILE, &out);
+            }
+            Err(e) => eprintln!("[Relay] TPM seal 不可用，改用 OS 凭据保护: {e}"),
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let sealed = dpapi_protect_seed(seed)?;
+        let mut out = Vec::with_capacity(DPAPI_SEED_MAGIC.len().saturating_add(sealed.len()));
+        out.extend_from_slice(DPAPI_SEED_MAGIC);
+        out.extend_from_slice(&sealed);
+        write_sensitive_file(KEY_FILE, &out)
+    }
+
+    #[cfg(not(windows))]
+    {
+        eprintln!(
+            "[Relay] WARNING: TPM 不可用，relay seed 使用兼容 machine-bound 格式；请收紧文件权限"
+        );
+        let checksum = {
+            let mut hasher = Blake2s256::new();
+            hasher.update(seed);
+            let hash = hasher.finalize();
+            let mut c = [0u8; 32];
+            c.copy_from_slice(&hash);
+            c
+        };
+        let mut blob = Vec::with_capacity(64);
+        blob.extend_from_slice(seed);
+        blob.extend_from_slice(&checksum);
+        let out = sealed_box::seal(_enc_key, &blob);
+        write_sensitive_file(KEY_FILE, &out)
+    }
+}
+
+#[cfg(windows)]
+fn dpapi_protect_seed(seed: &[u8; 32]) -> Result<Vec<u8>, String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(seed.len()).map_err(|_| "DPAPI input too large".to_owned())?,
+        pbData: seed.as_ptr().cast_mut(),
+    };
+    let mut output = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptProtectData(
+            &raw const input,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &raw mut output,
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "CryptProtectData: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let output_len = usize::try_from(output.cbData).map_err(|_| "DPAPI output too large")?;
+    let result = unsafe { std::slice::from_raw_parts(output.pbData, output_len).to_vec() };
+    unsafe {
+        _ = LocalFree(output.pbData.cast());
+    }
+    Ok(result)
+}
+
+#[cfg(windows)]
+fn dpapi_unprotect_seed(blob: &[u8]) -> Result<[u8; 32], String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(blob.len()).map_err(|_| "DPAPI input too large".to_owned())?,
+        pbData: blob.as_ptr().cast_mut(),
+    };
+    let mut output = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        CryptUnprotectData(
+            &raw const input,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &raw mut output,
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "CryptUnprotectData: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let output_len = usize::try_from(output.cbData).map_err(|_| "DPAPI output too large")?;
+    if output_len != 32 {
+        unsafe {
+            if !output.pbData.is_null() {
+                std::ptr::write_bytes(output.pbData, 0, output_len);
+                _ = LocalFree(output.pbData.cast());
+            }
+        }
+        return Err("DPAPI relay seed length invalid".into());
+    }
+    let mut seed = [0u8; 32];
+    unsafe {
+        seed.copy_from_slice(std::slice::from_raw_parts(output.pbData, output_len));
+        std::ptr::write_bytes(output.pbData, 0, output_len);
+        _ = LocalFree(output.pbData.cast());
+    }
+    Ok(seed)
+}
+
+#[cfg(not(windows))]
+fn dpapi_unprotect_seed(_blob: &[u8]) -> Result<[u8; 32], String> {
+    Err("DPAPI relay seed cannot be opened on this platform".into())
+}
+
+fn write_sensitive_file(path: &str, data: &[u8]) -> Result<(), String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|e| format!("open sensitive file {path}: {e}"))?;
+    file.write_all(data)
+        .map_err(|e| format!("write sensitive file {path}: {e}"))?;
+    file.sync_all()
+        .map_err(|e| format!("sync sensitive file {path}: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod sensitive file {path}: {e}"))?;
+    }
+    Ok(())
 }
 
 // ── 房间状态持久化 ──
 
-/// 保存全部房间的完整状态（含 config + `pq_room_key` 加密等）
-pub(super) fn save_relay_rooms(db: &RelayDb, key: &[u8; 32], rooms: &HashMap<[u8; 32], RelayRoom>) {
-    let ids: Vec<String> = rooms.keys().map(hex::encode).collect();
-    if let Ok(json) = serde_json::to_string(&ids) {
-        let enc = relay_encrypt(key, json.as_bytes());
-        _ = db.insert(b"relay:rooms", &enc);
-    }
+/// 原子保存全部房间状态；序列化或提交失败时不留下部分记录。
+pub(super) fn save_relay_rooms(
+    db: &RelayDb,
+    key: &[u8; 32],
+    rooms: &HashMap<[u8; 32], RelayRoom>,
+) -> Result<(), String> {
+    let mut records: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut ids: Vec<String> = rooms.keys().map(hex::encode).collect();
+    ids.sort_unstable();
+    let index = serde_json::to_vec(&ids).map_err(|e| format!("encode relay room index: {e}"))?;
+    records.push((b"relay:rooms".to_vec(), relay_encrypt(key, &index)));
+
     for (rid, room) in rooms {
         let rid_hex = hex::encode(rid);
-        if let Ok(json) = serde_json::to_string(&room.config) {
-            let enc = relay_encrypt(key, json.as_bytes());
-            let k = format!("relay:room_config:{rid_hex}");
-            _ = db.insert(k.as_bytes(), &enc);
-        }
-        let ck = format!("relay:room_creator:{rid_hex}");
-        _ = db.insert(ck.as_bytes(), hex::encode(room.creator).as_bytes());
+        let config = serde_json::to_vec(&room.config)
+            .map_err(|e| format!("encode relay room config {rid_hex}: {e}"))?;
+        records.push((
+            format!("relay:room_config:{rid_hex}").into_bytes(),
+            relay_encrypt(key, &config),
+        ));
+        records.push((
+            format!("relay:room_creator:{rid_hex}").into_bytes(),
+            hex::encode(room.creator).into_bytes(),
+        ));
+        records.push((
+            format!("relay:room_genesis:{rid_hex}").into_bytes(),
+            relay_encrypt(key, &room.genesis.encode()),
+        ));
+
+        let mut member_records: Vec<(String, String)> = room
+            .members
+            .iter()
+            .map(|(peer_id, (_, identity_pk))| (hex::encode(peer_id), hex::encode(identity_pk)))
+            .collect();
+        member_records.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        let members = serde_json::to_vec(&member_records)
+            .map_err(|e| format!("encode relay room members {rid_hex}: {e}"))?;
+        records.push((
+            format!("relay:room_members:{rid_hex}").into_bytes(),
+            relay_encrypt(key, &members),
+        ));
+
+        let mut invite_records: Vec<(String, u64)> = room
+            .invite_tokens
+            .iter()
+            .map(|(token, expiry)| (hex::encode(token), *expiry))
+            .collect();
+        invite_records.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        let invites = serde_json::to_vec(&invite_records)
+            .map_err(|e| format!("encode relay room invites {rid_hex}: {e}"))?;
+        records.push((
+            format!("relay:room_invites:{rid_hex}").into_bytes(),
+            relay_encrypt(key, &invites),
+        ));
+
         let meta = format!("{}:{}", room.file_count, room.file_total_size);
-        let mk = format!("relay:filemeta:{rid_hex}");
-        _ = db.insert(mk.as_bytes(), &relay_encrypt(key, meta.as_bytes()));
+        records.push((
+            format!("relay:filemeta:{rid_hex}").into_bytes(),
+            relay_encrypt(key, meta.as_bytes()),
+        ));
     }
+
+    let mut tx = db
+        .db
+        .write_tx()
+        .map_err(|e| format!("write relay rooms: {e}"))?;
+    for (record_key, value) in &records {
+        tx.insert(&db.ks, record_key.as_slice(), value.as_slice());
+    }
+    tx.commit()
+        .map_err(|e| format!("commit relay rooms: {e}"))?
+        .map_err(|e| format!("relay room write conflict: {e:?}"))
 }
 
-/// 从持久化存储加载全部房间（含 config + `pq_room_key` 解密）
-pub(super) fn load_relay_rooms(db: &RelayDb, key: &[u8; 32]) -> HashMap<[u8; 32], RelayRoom> {
+fn load_encrypted_room_record(
+    db: &RelayDb,
+    key: &[u8; 32],
+    record_key: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    db.get(record_key.as_bytes())?
+        .map(|data| {
+            relay_decrypt(key, &data)
+                .ok_or_else(|| format!("decrypt persisted relay record {record_key}"))
+        })
+        .transpose()
+}
+
+fn decode_persisted_hex<const N: usize>(value: &str, label: &str) -> Result<[u8; N], String> {
+    let bytes = hex::decode(value).map_err(|e| format!("decode {label}: {e}"))?;
+    bytes
+        .try_into()
+        .map_err(|_| format!("{label} must be {N} bytes"))
+}
+
+/// 从持久化存储加载全部房间。索引不存在表示首次启动；已存在记录损坏时失败关闭。
+pub(super) fn load_relay_rooms(
+    db: &RelayDb,
+    key: &[u8; 32],
+) -> Result<HashMap<[u8; 32], RelayRoom>, String> {
+    let Some(index_data) = db.get(b"relay:rooms")? else {
+        return Ok(HashMap::new());
+    };
+    let index_plain = relay_decrypt(key, &index_data)
+        .ok_or_else(|| "decrypt persisted relay room index".to_owned())?;
+    let ids: Vec<String> = serde_json::from_slice(&index_plain)
+        .map_err(|e| format!("parse persisted relay room index: {e}"))?;
+
     let mut rooms = HashMap::new();
-    if let Ok(Some(data)) = db.get(b"relay:rooms") {
-        if let Some(plain) = relay_decrypt(key, &data) {
-            if let Ok(ids) = serde_json::from_str::<Vec<String>>(&String::from_utf8_lossy(&plain)) {
-                for rid_hex in ids {
-                    if let Ok(rid) = hex::decode(&rid_hex) {
-                        if rid.len() == 32 {
-                            let mut rid_arr = [0u8; 32];
-                            rid_arr.copy_from_slice(&rid);
-                            let config = {
-                                let ck = format!("relay:room_config:{rid_hex}");
-                                if let Ok(Some(cdata)) = db.get(ck.as_bytes()) {
-                                    relay_decrypt(key, &cdata)
-                                        .map(|plain| {
-                                            serde_json::from_str::<RoomConfig>(
-                                                &String::from_utf8_lossy(&plain),
-                                            )
-                                            .unwrap_or_default()
-                                        })
-                                        .unwrap_or_default()
-                                } else {
-                                    RoomConfig::default()
-                                }
-                            };
-                            let mk = format!("relay:filemeta:{rid_hex}");
-                            let (file_count, file_total_size) =
-                                if let Ok(Some(mdata)) = db.get(mk.as_bytes()) {
-                                    relay_decrypt(key, &mdata)
-                                        .map(|plain| {
-                                            let s = String::from_utf8_lossy(&plain);
-                                            let parts: Vec<&str> = s.split(':').collect();
-                                            if parts.len() == 2 {
-                                                (
-                                                    parts
-                                                        .first()
-                                                        .copied()
-                                                        .and_then(|p| p.parse().ok())
-                                                        .unwrap_or(0),
-                                                    parts
-                                                        .get(1)
-                                                        .copied()
-                                                        .and_then(|p| p.parse().ok())
-                                                        .unwrap_or(0),
-                                                )
-                                            } else {
-                                                (0, 0)
-                                            }
-                                        })
-                                        .unwrap_or((0, 0))
-                                } else {
-                                    (0, 0)
-                                };
+    for (room_index, rid_hex) in ids.into_iter().enumerate() {
+        let rid = decode_persisted_hex::<32>(&rid_hex, &format!("room id at index {room_index}"))?;
+        if rooms.contains_key(&rid) {
+            return Err(format!(
+                "duplicate room id in persisted relay index at position {room_index}"
+            ));
+        }
 
-                            let creator = {
-                                let ck = format!("relay:room_creator:{rid_hex}");
-                                if let Ok(Some(cdata)) = db.get(ck.as_bytes()) {
-                                    let cstr = String::from_utf8_lossy(&cdata);
-                                    hex::decode(cstr.as_ref())
-                                        .ok()
-                                        .and_then(|cbytes| {
-                                            if cbytes.len() == 32 {
-                                                let mut arr = [0u8; 32];
-                                                arr.copy_from_slice(&cbytes);
-                                                Some(arr)
-                                            } else {
-                                                None
-                                            }
-                                        })
-                                        .unwrap_or([0u8; 32])
-                                } else {
-                                    [0u8; 32]
-                                }
-                            };
+        let config_key = format!("relay:room_config:{rid_hex}");
+        let config_plain = load_encrypted_room_record(db, key, &config_key)?
+            .ok_or_else(|| format!("missing persisted relay record {config_key}"))?;
+        let config = serde_json::from_slice::<RoomConfig>(&config_plain)
+            .map_err(|e| format!("parse persisted relay record {config_key}: {e}"))?;
 
-                            rooms.insert(
-                                rid_arr,
-                                RelayRoom {
-                                    members: HashMap::new(),
-                                    creator,
-                                    creator_pending: false,
-                                    config,
-                                    file_count,
-                                    file_total_size,
-                                    invite_tokens: HashMap::new(),
-                                },
-                            );
-                        }
-                    }
+        let filemeta_key = format!("relay:filemeta:{rid_hex}");
+        let filemeta_plain = load_encrypted_room_record(db, key, &filemeta_key)?
+            .ok_or_else(|| format!("missing persisted relay record {filemeta_key}"))?;
+        let filemeta = std::str::from_utf8(&filemeta_plain)
+            .map_err(|e| format!("parse persisted relay record {filemeta_key}: {e}"))?;
+        let (file_count, file_total_size) = filemeta
+            .split_once(':')
+            .ok_or_else(|| format!("invalid persisted relay record {filemeta_key}"))?;
+        let file_count = file_count
+            .parse::<u32>()
+            .map_err(|e| format!("parse file count in {filemeta_key}: {e}"))?;
+        let file_total_size = file_total_size
+            .parse::<u64>()
+            .map_err(|e| format!("parse file total size in {filemeta_key}: {e}"))?;
+
+        let creator_key = format!("relay:room_creator:{rid_hex}");
+        let creator_data = db
+            .get(creator_key.as_bytes())?
+            .ok_or_else(|| format!("missing persisted relay record {creator_key}"))?;
+        let creator_hex = std::str::from_utf8(&creator_data)
+            .map_err(|e| format!("parse persisted relay record {creator_key}: {e}"))?;
+        let creator = decode_persisted_hex::<32>(creator_hex, &creator_key)?;
+
+        let genesis_key = format!("relay:room_genesis:{rid_hex}");
+        let genesis_plain = load_encrypted_room_record(db, key, &genesis_key)?
+            .ok_or_else(|| format!("missing persisted relay record {genesis_key}"))?;
+        let genesis = SignedDevelopmentRoomGenesis::decode(&genesis_plain)
+            .map_err(|error| format!("parse persisted relay record {genesis_key}: {error}"))?;
+        if genesis.core.room_id != rid {
+            return Err(format!("persisted relay genesis room id mismatch for {rid_hex}"));
+        }
+
+        // These records were introduced after the original room format. Missing records migrate
+        // as empty, but a present record must always decrypt and parse successfully.
+        let invite_key = format!("relay:room_invites:{rid_hex}");
+        let mut invite_tokens = HashMap::new();
+        if let Some(invite_plain) = load_encrypted_room_record(db, key, &invite_key)? {
+            let records = serde_json::from_slice::<Vec<(String, u64)>>(&invite_plain)
+                .map_err(|e| format!("parse persisted relay record {invite_key}: {e}"))?;
+            for (record_index, (token_hex, expiry)) in records.into_iter().enumerate() {
+                let token = decode_persisted_hex::<16>(
+                    &token_hex,
+                    &format!("invite token {record_index} for room {rid_hex}"),
+                )?;
+                if invite_tokens.insert(token, expiry).is_some() {
+                    return Err(format!(
+                        "duplicate invite token {record_index} for room {rid_hex}"
+                    ));
                 }
             }
         }
+
+        let members_key = format!("relay:room_members:{rid_hex}");
+        let mut members = HashMap::new();
+        if let Some(members_plain) = load_encrypted_room_record(db, key, &members_key)? {
+            let records = serde_json::from_slice::<Vec<(String, String)>>(&members_plain)
+                .map_err(|e| format!("parse persisted relay record {members_key}: {e}"))?;
+            for (record_index, (peer_hex, identity_hex)) in records.into_iter().enumerate() {
+                let peer = decode_persisted_hex::<32>(
+                    &peer_hex,
+                    &format!("member peer id {record_index} for room {rid_hex}"),
+                )?;
+                let identity = decode_persisted_hex::<32>(
+                    &identity_hex,
+                    &format!("member identity {record_index} for room {rid_hex}"),
+                )?;
+                let (tx, rx) = mpsc::unbounded_channel();
+                drop(rx);
+                if members.insert(peer, (tx, identity)).is_some() {
+                    return Err(format!(
+                        "duplicate member peer id {record_index} for room {rid_hex}"
+                    ));
+                }
+            }
+        }
+
+        rooms.insert(
+            rid,
+            RelayRoom {
+                members,
+                creator,
+                creator_pending: false,
+                config,
+                file_count,
+                file_total_size,
+                invite_tokens,
+                genesis,
+            },
+        );
     }
-    rooms
+
+    Ok(rooms)
 }
 
 // -- Mailbox storage --
@@ -417,11 +679,11 @@ pub(super) fn room_history_store(
         .try_into()
         .map_err(|_e| PqcError::Crypto("relay key length invalid".into()))?;
     let value = relay_encrypt(&relay_key, &blob);
-    let k = format!("relay:hist:{}:{}", hex::encode(room_id), ts);
-    if let Err(e) = db.insert(k.as_bytes(), &value) {
-        eprintln!("[Relay] 房间历史存储失败: {e}");
-    }
-    Ok(())
+    // 毫秒时间戳不足以作为唯一键；同一毫秒内的并发消息需要随机后缀避免覆盖。
+    let nonce = rand::random::<u64>();
+    let k = format!("relay:hist:{}:{ts:020}:{nonce:016x}", hex::encode(room_id));
+    db.insert(k.as_bytes(), &value)
+        .map_err(|e| PqcError::Storage(format!("room history insert: {e}")))
 }
 
 pub(super) fn room_history_replay(
@@ -502,4 +764,74 @@ pub(crate) async fn relay_decrypt_recv<S: AsyncRead + AsyncWrite + Unpin + ?Size
     transport::recv(stream, key)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_test_db() -> (tempfile::TempDir, RelayDb) {
+        let temp = tempfile::tempdir_in(".").expect("temp relay db");
+        let db_path = temp.path().join("fjall").to_string_lossy().into_owned();
+        let db = RelayDb::open(&db_path).expect("open relay db");
+        (temp, db)
+    }
+
+    #[test]
+    fn missing_room_index_is_a_fresh_database() {
+        let (_temp, db) = open_test_db();
+        let rooms = load_relay_rooms(&db, &[0x11; 32]).expect("load fresh relay db");
+        assert!(rooms.is_empty());
+    }
+
+    #[test]
+    fn corrupt_existing_room_index_is_rejected() {
+        let (_temp, db) = open_test_db();
+        db.insert(b"relay:rooms", b"not encrypted")
+            .expect("write corrupt room index");
+
+        let error = load_relay_rooms(&db, &[0x22; 32])
+            .err()
+            .expect("reject corrupt room index");
+        assert!(error.contains("decrypt persisted relay room index"));
+    }
+
+    #[test]
+    fn missing_legacy_optional_records_migrate_but_present_corruption_fails() {
+        let (_temp, db) = open_test_db();
+        let key = [0x33; 32];
+        let room_id = [0x44; 32];
+        let creator = [0x55; 32];
+        let rid_hex = hex::encode(room_id);
+
+        let index = serde_json::to_vec(&vec![rid_hex.clone()]).expect("serialize room index");
+        db.insert(b"relay:rooms", &relay_encrypt(&key, &index))
+            .expect("write room index");
+        let config_key = format!("relay:room_config:{rid_hex}");
+        let config = serde_json::to_vec(&RoomConfig::default()).expect("serialize room config");
+        db.insert(config_key.as_bytes(), &relay_encrypt(&key, &config))
+            .expect("write room config");
+        let creator_key = format!("relay:room_creator:{rid_hex}");
+        db.insert(creator_key.as_bytes(), hex::encode(creator).as_bytes())
+            .expect("write room creator");
+        let filemeta_key = format!("relay:filemeta:{rid_hex}");
+        db.insert(filemeta_key.as_bytes(), &relay_encrypt(&key, b"0:0"))
+            .expect("write file metadata");
+
+        let rooms = load_relay_rooms(&db, &key).expect("load legacy room state");
+        let room = rooms.get(&room_id).expect("restored room");
+        assert!(room.members.is_empty());
+        assert!(room.invite_tokens.is_empty());
+
+        let members_key = format!("relay:room_members:{rid_hex}");
+        db.insert(
+            members_key.as_bytes(),
+            &relay_encrypt(&key, b"invalid members json"),
+        )
+        .expect("write corrupt member record");
+        let error = load_relay_rooms(&db, &key)
+            .err()
+            .expect("reject corrupt member record");
+        assert!(error.contains(&members_key));
+    }
 }

@@ -171,44 +171,34 @@ pub(crate) fn setup_identity_and_network(
     port: u16,
     _data_dir: PathBuf,
     runtime: Option<tokio::runtime::Handle>,
+    identity_seed_override: Option<Zeroizing<[u8; 32]>>,
 ) -> Result<crate::app::types::AppInitResult, String> {
-    let identity_seed = match storage.load_identity_seed().map_err(|e| format!("{e:?}"))? {
-        Some(seed) => Zeroizing::new(seed),
-        None => {
-            let pending_seed = AppStorage::ks_read(&storage.db, &storage.auth_ks, |snap, ks| {
-                Ok(snap
-                    .get(ks, b"identity:raw_entropy")
-                    .map_err(|e| crate::error::PqcError::Storage(format!("get: {e}")))?
-                    .map(|v| v.as_ref().to_vec()))
-            })
-            .map_err(|e| format!("read pending seed: {e:?}"))?;
-
-            if let Some(raw) = pending_seed {
-                let raw = Zeroizing::new(raw);
-                if raw.len() != 32 {
-                    return Err("pending identity seed length invalid".into());
-                }
-                let mut seed = Zeroizing::new([0u8; 32]);
-                seed.copy_from_slice(raw.as_slice());
-                seed
-            } else {
-                let id = Identity::generate();
-                let seed = id.to_seed();
-                storage
-                    .save_identity_seed(&seed)
-                    .map_err(|e| format!("Save seed: {e:?}"))?;
-                seed
+    let login_mode = passphrase::login_mode(&storage)
+        .map_err(|e| format!("cannot inspect login policy: {e:?}"))?;
+    let identity_seed = if let Some(seed) = identity_seed_override {
+        seed
+    } else {
+        match login_mode {
+            passphrase::LoginMode::Passphrase => {
+                return Err("passphrase login requires an unwrapped identity seed".into());
+            }
+            passphrase::LoginMode::UnsupportedLegacy => {
+                return Err(
+                    "legacy identity profiles are unsupported and cannot be recovered or migrated"
+                        .into(),
+                );
+            }
+            passphrase::LoginMode::Uninitialized => {
+                return Err("uninitialized identity requires an in-memory seed override".into());
             }
         }
     };
     let identity = Identity::from_seed(&identity_seed).map_err(|e| format!("{e:?}"))?;
 
     // 设置 data_key 到 CACHED_KEY（历史消息持久化依赖此密钥）
-    let data_key = Zeroizing::new(
-        kdf::hkdf_expand_32(&*identity_seed, b"nyarl-data-key-v3")
-            .map_err(|e| format!("data key derive: {e:?}"))?,
-    );
-    passphrase::set_cached_key_for_test(*data_key);
+    let data_key =
+        kdf::derive_data_key(&identity_seed).map_err(|e| format!("data key derive: {e:?}"))?;
+    passphrase::cache_data_key(&*data_key).map_err(|e| format!("data key memory lock: {e:?}"))?;
 
     let peer_id_hex = identity.peer_id_hex();
     let safety_code = Identity::safety_code(&identity.verifying_key);
@@ -236,4 +226,41 @@ pub(crate) fn setup_identity_and_network(
         identity_pk_bytes,
         messages,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passphrase_setup_requires_unwrapped_seed_override() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let data_dir = temp_dir.path().to_path_buf();
+        let storage = Arc::new(AppStorage::open(&data_dir.to_string_lossy()).unwrap());
+        passphrase::set_login_passphrase(&storage, "CorrectHorse9", &[0x77u8; 32]).unwrap();
+
+        let result = setup_identity_and_network(storage, 0, data_dir, None, None);
+        assert!(matches!(
+            result,
+            Err(ref error) if error.contains("requires an unwrapped identity seed")
+        ));
+    }
+
+    #[test]
+    fn uninitialized_setup_without_override_does_not_persist_a_seed() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let data_dir = temp_dir.path().to_path_buf();
+        let storage = Arc::new(AppStorage::open(&data_dir.to_string_lossy()).unwrap());
+
+        let result = setup_identity_and_network(storage.clone(), 0, data_dir, None, None);
+        assert!(matches!(
+            result,
+            Err(ref error) if error.contains("in-memory seed override")
+        ));
+        let raw_exists = AppStorage::ks_read(&storage.db, &storage.auth_ks, |snap, ks| {
+            Ok(snap.get(ks, b"identity:raw_entropy")?.is_some())
+        })
+        .unwrap();
+        assert!(!raw_exists);
+    }
 }

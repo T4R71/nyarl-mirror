@@ -55,8 +55,7 @@ pub fn start_lock_monitor(
     on_unlock: Arc<dyn Fn() + Send + Sync>,
 ) {
     use windows_sys::Win32::System::RemoteDesktop::{
-        NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification,
-        WTSUnRegisterSessionNotification,
+        WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExA, DestroyWindow, DispatchMessageA, GetMessageA, HWND_MESSAGE,
@@ -88,13 +87,18 @@ pub fn start_lock_monitor(
                     class_name.as_ptr(),
                     class_name.as_ptr(),
                     0,
-                    0, 0, 0, 0,
+                    0,
+                    0,
+                    0,
+                    0,
                     HWND_MESSAGE,
                     std::mem::zeroed(),
                     std::mem::zeroed(),
                     std::ptr::null(),
                 );
-                if hwnd.is_null() { return; }
+                if hwnd.is_null() {
+                    return;
+                }
 
                 // 注册会话通知
                 let ret = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
@@ -138,17 +142,15 @@ unsafe extern "system" fn lock_monitor_wndproc(
     };
 
     match msg {
-        WM_WTSSESSION_CHANGE => {
-            match wparam {
-                WTS_SESSION_LOCK => {
-                    SCREEN_LOCKED.store(true, Ordering::Relaxed);
-                }
-                WTS_SESSION_UNLOCK => {
-                    SCREEN_LOCKED.store(false, Ordering::Relaxed);
-                }
-                _ => {}
+        WM_WTSSESSION_CHANGE => match wparam {
+            WTS_SESSION_LOCK => {
+                SCREEN_LOCKED.store(true, Ordering::Relaxed);
             }
-        }
+            WTS_SESSION_UNLOCK => {
+                SCREEN_LOCKED.store(false, Ordering::Relaxed);
+            }
+            _ => {}
+        },
         WM_DESTROY => {
             PostQuitMessage(0);
         }

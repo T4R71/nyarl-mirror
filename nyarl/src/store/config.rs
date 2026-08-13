@@ -1,22 +1,31 @@
-use serde::{Deserialize, Serialize};
+use crate::error::PqcError;
+use crate::store::storage::AppStorage;
+use fjall::{PersistMode, Readable};
 use rand::RngCore as _;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::Arc;
 use std::sync::OnceLock;
-use hkdf::Hkdf;
-use sha2::Sha256;
-use sled::Db;
+use zeroize::Zeroizing;
 
 const CONFIG_KEY: &[u8] = b"config:main";
+const CONFIG_RECORD_PREFIX: &[u8] = b"nyarl-config-record-v1\0";
+const CONFIG_SALT_LEN: usize = 16;
+const SEALED_BOX_MIN_LEN: usize = 40;
+const MAX_CONFIG_JSON_LEN: usize = 64 * 1024;
+const MAX_CONFIG_RECORD_LEN: usize =
+    CONFIG_RECORD_PREFIX.len() + CONFIG_SALT_LEN + SEALED_BOX_MIN_LEN + MAX_CONFIG_JSON_LEN;
+const ROOM_TRANSPORT_RECORD_PREFIX: &[u8] = b"nyarl-room-transport-record-v2\0";
 
-/// 全局 sled Db 句柄，由 main.rs 初始化
-static GLOBAL_DB: OnceLock<Db> = OnceLock::new();
+/// 全局 AppStorage 句柄，由 main.rs 初始化
+static GLOBAL_DB: OnceLock<Arc<AppStorage>> = OnceLock::new();
 
-pub fn init_db(db: Db) {
-    _ = GLOBAL_DB.set(db);
+pub fn init_db(storage: Arc<AppStorage>) {
+    _ = GLOBAL_DB.set(storage);
 }
 
-fn get_db() -> Option<&'static Db> {
+pub fn get_db() -> Option<&'static Arc<AppStorage>> {
     GLOBAL_DB.get()
 }
 
@@ -35,6 +44,41 @@ pub static COMPRESSION_LEVEL: AtomicU8 = AtomicU8::new(7);
 pub static TOR_ENABLED: AtomicBool = AtomicBool::new(false);
 pub static TOR_FAILED: AtomicBool = AtomicBool::new(false);
 pub static USERNAME: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransportPolicy {
+    DirectLocalOnly,
+    TorRequired,
+}
+
+impl TransportPolicy {
+    pub const TOR_REQUIRED_WIRE: u8 = 1;
+    pub const DIRECT_LOCAL_ONLY_WIRE: u8 = 2;
+
+    #[must_use]
+    pub const fn requires_tor(self) -> bool {
+        matches!(self, Self::TorRequired)
+    }
+
+    pub const fn to_wire(self) -> u8 {
+        match self {
+            Self::DirectLocalOnly => Self::DIRECT_LOCAL_ONLY_WIRE,
+            Self::TorRequired => Self::TOR_REQUIRED_WIRE,
+        }
+    }
+
+    /// Decode the frozen protocol value. Unknown values are never treated as
+    /// direct connectivity.
+    pub fn from_wire(value: u8) -> Result<Self, PqcError> {
+        match value {
+            Self::TOR_REQUIRED_WIRE => Ok(Self::TorRequired),
+            Self::DIRECT_LOCAL_ONLY_WIRE => Ok(Self::DirectLocalOnly),
+            _ => Err(PqcError::Crypto(
+                "unknown room transport policy value".into(),
+            )),
+        }
+    }
+}
 
 /// 缓存用户名（供 network 层快速读取）
 pub fn cached_username() -> String {
@@ -56,13 +100,13 @@ pub struct AppConfig {
     #[serde(default = "default_compression_level")]
     pub compression_level: u8,
     #[serde(default)]
-    pub mode: String,        // "direct" / "relay" / "tor"
+    pub mode: String, // "direct" / "relay" / "tor"
     #[serde(default)]
-    pub tor_bridge: String,   // Tor bridge 地址
+    pub tor_bridge: String, // Tor bridge 地址
     #[serde(default)]
-    pub username: String,     // 用户昵称
+    pub username: String, // 用户昵称
     #[serde(default = "default_lang")]
-    pub lang: String,         // "zh" / "en"
+    pub lang: String, // "zh" / "en"
     #[serde(default = "default_false")]
     pub device_lock: bool,
     #[serde(default = "default_false")]
@@ -71,13 +115,85 @@ pub struct AppConfig {
     pub use_tor: bool,
 }
 
-const fn default_port() -> u16 { 9000 }
-fn default_download_dir() -> String { "downloads".to_owned() }
-fn default_storage_dir() -> String { "vault".to_owned() }
-const fn default_true() -> bool { true }
-const fn default_compression_level() -> u8 { 7 }
-const fn default_false() -> bool { false }
-fn default_lang() -> String { "zh".into() }
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredAppConfig {
+    port: u16,
+    download_dir: String,
+    storage_dir: String,
+    last_invite_ip: String,
+    compression: bool,
+    compression_level: u8,
+    mode: String,
+    tor_bridge: String,
+    username: String,
+    lang: String,
+    device_lock: bool,
+    tpm_enabled: bool,
+    use_tor: bool,
+}
+
+impl From<&AppConfig> for StoredAppConfig {
+    fn from(config: &AppConfig) -> Self {
+        Self {
+            port: config.port,
+            download_dir: config.download_dir.clone(),
+            storage_dir: config.storage_dir.clone(),
+            last_invite_ip: config.last_invite_ip.clone(),
+            compression: config.compression,
+            compression_level: config.compression_level,
+            mode: config.mode.clone(),
+            tor_bridge: config.tor_bridge.clone(),
+            username: config.username.clone(),
+            lang: config.lang.clone(),
+            device_lock: config.device_lock,
+            tpm_enabled: config.tpm_enabled,
+            use_tor: config.use_tor,
+        }
+    }
+}
+
+impl From<StoredAppConfig> for AppConfig {
+    fn from(config: StoredAppConfig) -> Self {
+        Self {
+            port: config.port,
+            download_dir: config.download_dir,
+            storage_dir: config.storage_dir,
+            last_invite_ip: config.last_invite_ip,
+            compression: config.compression,
+            compression_level: config.compression_level,
+            mode: config.mode,
+            tor_bridge: config.tor_bridge,
+            username: config.username,
+            lang: config.lang,
+            device_lock: config.device_lock,
+            tpm_enabled: config.tpm_enabled,
+            use_tor: config.use_tor,
+        }
+    }
+}
+
+const fn default_port() -> u16 {
+    9000
+}
+fn default_download_dir() -> String {
+    "downloads".to_owned()
+}
+fn default_storage_dir() -> String {
+    "vault".to_owned()
+}
+const fn default_true() -> bool {
+    true
+}
+const fn default_compression_level() -> u8 {
+    7
+}
+const fn default_false() -> bool {
+    false
+}
+fn default_lang() -> String {
+    "zh".into()
+}
 
 impl Default for AppConfig {
     fn default() -> Self {
@@ -100,37 +216,306 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    /// 使用口令 + hostname 派生配置文件加密密钥（绑定机器）
-    fn derive_key() -> Option<[u8; 32]> {
-        let master = crate::auth::passphrase::get_data_key().ok()?;
-        let hkdf = Hkdf::<Sha256>::new(None, &master);
-        let host = hostname::get()
-            .ok()
-            .and_then(|h| h.into_string().ok())
-            .unwrap_or_else(|| "unknown".to_owned());
-        let info = format!("nyarl-config-v4:{host}");
-        let mut key = [0u8; 32];
-        hkdf.expand(info.as_bytes(), &mut key).ok()?;
-        Some(key)
+    fn hostname_context() -> Result<String, PqcError> {
+        let hostname = hostname::get()
+            .map_err(|e| PqcError::Crypto(format!("read configuration hostname: {e}")))?
+            .into_string()
+            .map_err(|_| PqcError::Crypto("configuration hostname is not valid Unicode".into()))?;
+        if hostname.is_empty() || hostname.len() > 255 || hostname.chars().any(char::is_control) {
+            return Err(PqcError::Crypto("configuration hostname is invalid".into()));
+        }
+        Ok(hostname)
+    }
+
+    /// 使用口令 + hostname 派生旧配置记录密钥。
+    fn derive_key() -> Result<Zeroizing<[u8; 32]>, PqcError> {
+        let data_key = Zeroizing::new(crate::auth::passphrase::get_data_key()?);
+        let hostname = Self::hostname_context()?;
+        crate::crypto::kdf::derive_legacy_config_key(&data_key, hostname.as_bytes())
+    }
+
+    fn validate_text_field(
+        field: &str,
+        value: &str,
+        max_len: usize,
+        allow_empty: bool,
+        reject_controls: bool,
+    ) -> Result<(), PqcError> {
+        if (!allow_empty && value.is_empty()) || value.len() > max_len {
+            return Err(PqcError::Format(format!(
+                "configuration field {field} has an invalid length"
+            )));
+        }
+        if value.contains('\0') || (reject_controls && value.chars().any(char::is_control)) {
+            return Err(PqcError::Format(format!(
+                "configuration field {field} contains invalid control characters"
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), PqcError> {
+        if self.port == 0 {
+            return Err(PqcError::Format(
+                "configuration port must be non-zero".into(),
+            ));
+        }
+        if self.compression_level > 22 {
+            return Err(PqcError::Format(
+                "configuration compression level must be between 0 and 22".into(),
+            ));
+        }
+        if !matches!(
+            self.mode.as_str(),
+            "direct" | "relay" | "relay-server" | "tor"
+        ) {
+            return Err(PqcError::Format(
+                "configuration mode is not supported".into(),
+            ));
+        }
+        if !matches!(self.lang.as_str(), "zh" | "en") {
+            return Err(PqcError::Format(
+                "configuration language is not supported".into(),
+            ));
+        }
+        Self::validate_text_field("download_dir", &self.download_dir, 32_767, false, false)?;
+        Self::validate_text_field("storage_dir", &self.storage_dir, 32_767, false, false)?;
+        Self::validate_text_field("last_invite_ip", &self.last_invite_ip, 512, true, true)?;
+        Self::validate_text_field("tor_bridge", &self.tor_bridge, 4_096, true, true)?;
+        Self::validate_text_field("username", &self.username, 256, true, true)?;
+        Ok(())
+    }
+
+    fn read_required_record(storage: &AppStorage) -> Result<Option<Vec<u8>>, PqcError> {
+        AppStorage::ks_read(&storage.db, &storage.config_ks, |snapshot, ks| {
+            snapshot
+                .get(ks, CONFIG_KEY)
+                .map(|record| record.map(|value| value.as_ref().to_vec()))
+                .map_err(|e| PqcError::Storage(format!("read required configuration: {e}")))
+        })
+    }
+
+    fn required_key(salt: &[u8; CONFIG_SALT_LEN]) -> Result<Zeroizing<[u8; 32]>, PqcError> {
+        let data_key = Zeroizing::new(crate::auth::passphrase::get_data_key()?);
+        let hostname = Self::hostname_context()?;
+        crate::crypto::kdf::derive_config_storage_key(&data_key, salt, hostname.as_bytes())
+    }
+
+    fn seal_required_payload(payload: &[u8]) -> Result<Vec<u8>, PqcError> {
+        if payload.is_empty() || payload.len() > MAX_CONFIG_JSON_LEN {
+            return Err(PqcError::Format(
+                "required configuration payload length is invalid".into(),
+            ));
+        }
+        let mut salt = [0u8; CONFIG_SALT_LEN];
+        rand::rng().fill_bytes(&mut salt);
+        let config_key = Self::required_key(&salt)?;
+        let sealed = crate::crypto::sealed_box::seal(&config_key, payload);
+        let capacity = CONFIG_RECORD_PREFIX
+            .len()
+            .checked_add(CONFIG_SALT_LEN)
+            .and_then(|len| len.checked_add(sealed.len()))
+            .ok_or_else(|| PqcError::Format("configuration record length overflow".into()))?;
+        let mut record = Vec::with_capacity(capacity);
+        record.extend_from_slice(CONFIG_RECORD_PREFIX);
+        record.extend_from_slice(&salt);
+        record.extend_from_slice(&sealed);
+        Ok(record)
+    }
+
+    fn encode_required_record(&self) -> Result<Vec<u8>, PqcError> {
+        self.validate()?;
+        let stored = StoredAppConfig::from(self);
+        let payload = Zeroizing::new(
+            serde_json::to_vec(&stored)
+                .map_err(|e| PqcError::Format(format!("serialize configuration: {e}")))?,
+        );
+        Self::seal_required_payload(&payload)
+    }
+
+    fn decode_required_record(record: &[u8]) -> Result<Self, PqcError> {
+        let minimum_len = CONFIG_RECORD_PREFIX
+            .len()
+            .checked_add(CONFIG_SALT_LEN)
+            .and_then(|len| len.checked_add(SEALED_BOX_MIN_LEN))
+            .ok_or_else(|| PqcError::Format("configuration record length overflow".into()))?;
+        if record.len() < minimum_len {
+            return Err(PqcError::Format(
+                "required configuration record is truncated".into(),
+            ));
+        }
+        if record.len() > MAX_CONFIG_RECORD_LEN {
+            return Err(PqcError::Format(
+                "required configuration record is too large".into(),
+            ));
+        }
+        if !record.starts_with(CONFIG_RECORD_PREFIX) {
+            return Err(PqcError::Format(
+                "required configuration record version is unsupported".into(),
+            ));
+        }
+
+        let salt_start = CONFIG_RECORD_PREFIX.len();
+        let salt_end = salt_start
+            .checked_add(CONFIG_SALT_LEN)
+            .ok_or_else(|| PqcError::Format("configuration salt offset overflow".into()))?;
+        let mut salt = [0u8; CONFIG_SALT_LEN];
+        salt.copy_from_slice(
+            record
+                .get(salt_start..salt_end)
+                .ok_or_else(|| PqcError::Format("configuration salt is missing".into()))?,
+        );
+        let sealed = record
+            .get(salt_end..)
+            .ok_or_else(|| PqcError::Format("configuration ciphertext is missing".into()))?;
+        let config_key = Self::required_key(&salt)?;
+        let payload = Zeroizing::new(crate::crypto::sealed_box::open(&config_key, sealed)?);
+        if payload.is_empty() || payload.len() > MAX_CONFIG_JSON_LEN {
+            return Err(PqcError::Format(
+                "decrypted configuration payload length is invalid".into(),
+            ));
+        }
+        let stored: StoredAppConfig = serde_json::from_slice(&payload)
+            .map_err(|e| PqcError::Format(format!("parse required configuration JSON: {e}")))?;
+        let config = Self::from(stored);
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn persist_required(storage: &AppStorage) -> Result<(), PqcError> {
+        storage
+            .db
+            .persist(PersistMode::SyncAll)
+            .map_err(|e| PqcError::Storage(format!("persist required configuration: {e}")))
+    }
+
+    fn sync_globals_required(config: &Self) -> Result<(), PqcError> {
+        let mut username = USERNAME
+            .write()
+            .map_err(|_| PqcError::Storage("configuration username lock is poisoned".into()))?;
+        config.username.clone_into(&mut *username);
+        COMPRESSION_ENABLED.store(config.compression, Ordering::Relaxed);
+        COMPRESSION_LEVEL.store(config.compression_level, Ordering::Relaxed);
+        if config.lang == "en" {
+            crate::ui::l10n::set_lang_en();
+        } else {
+            crate::ui::l10n::set_lang_zh();
+        }
+        Ok(())
+    }
+
+    /// Load the authenticated configuration record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the record is missing, the application is locked,
+    /// storage fails, or any record, cryptographic, JSON, or field validation
+    /// check fails.
+    pub fn load_required(storage: &AppStorage) -> Result<Self, PqcError> {
+        let record = Self::read_required_record(storage)?
+            .ok_or_else(|| PqcError::Storage("required configuration record is missing".into()))?;
+        let config = Self::decode_required_record(&record)?;
+        Self::sync_globals_required(&config)?;
+        Ok(config)
+    }
+
+    /// Initialize the authenticated configuration exactly once.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a record already exists or validation, encryption,
+    /// storage, persistence, or runtime synchronization fails.
+    pub fn initialize(storage: &AppStorage, config: Self) -> Result<(), PqcError> {
+        let record = config.encode_required_record()?;
+        AppStorage::ks_write(&storage.db, &storage.config_ks, |tx, ks| {
+            if tx
+                .contains_key(ks, CONFIG_KEY)
+                .map_err(|e| PqcError::Storage(format!("inspect required configuration: {e}")))?
+            {
+                return Err(PqcError::Storage(
+                    "required configuration is already initialized".into(),
+                ));
+            }
+            tx.insert(ks, CONFIG_KEY, record.as_slice());
+            Ok(())
+        })?;
+        Self::persist_required(storage)?;
+        Self::sync_globals_required(&config)
+    }
+
+    /// Replace an existing authenticated configuration.
+    ///
+    /// This operation never creates a missing record and never overwrites a
+    /// malformed or concurrently changed record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the current record is missing or invalid, or if
+    /// validation, encryption, storage, persistence, or synchronization fails.
+    pub fn save_required(&self, storage: &AppStorage) -> Result<(), PqcError> {
+        self.validate()?;
+        let previous = Self::read_required_record(storage)?
+            .ok_or_else(|| PqcError::Storage("required configuration record is missing".into()))?;
+        Self::decode_required_record(&previous)?;
+        let replacement = self.encode_required_record()?;
+        AppStorage::ks_write(&storage.db, &storage.config_ks, |tx, ks| {
+            let current = tx
+                .get(ks, CONFIG_KEY)
+                .map_err(|e| PqcError::Storage(format!("read current configuration: {e}")))?
+                .ok_or_else(|| {
+                    PqcError::Storage("required configuration record is missing".into())
+                })?;
+            if current.as_ref() != previous.as_slice() {
+                return Err(PqcError::Storage(
+                    "required configuration changed concurrently".into(),
+                ));
+            }
+            tx.insert(ks, CONFIG_KEY, replacement.as_slice());
+            Ok(())
+        })?;
+        Self::persist_required(storage)?;
+        Self::sync_globals_required(self)
     }
 
     pub fn load() -> Self {
-        // 优先尝试纯 JSON 配置文件（无需解锁，支持 relay-server 等模式）
-        if let Ok(cfg) = Self::load_plain_json() {
-            Self::sync_globals(&cfg);
-            return cfg;
+        // 优先尝试未加密配置文件（无需解锁，支持 relay-server 等模式）。
+        let path = Self::path();
+        match std::fs::read_to_string(&path) {
+            Ok(data) => match parse_plain_config(&data) {
+                Ok(cfg) => {
+                    Self::sync_globals(&cfg);
+                    return cfg;
+                }
+                Err(error) => {
+                    eprintln!("[Config] failed to parse {}: {error}", path.display());
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                eprintln!("[Config] failed to read {}: {error}", path.display());
+            }
         }
 
         if !crate::auth::passphrase::is_unlocked() {
             return Self::default();
         }
-        // 从 sled 读取
-        if let Some(db) = get_db() {
-            if let Ok(Some(data)) = db.get(CONFIG_KEY) {
+        // 从 fjall 读取
+        if let Some(storage) = get_db().map(|a| a.as_ref()) {
+            let data: Option<Vec<u8>> =
+                AppStorage::ks_read(&storage.db, &storage.config_ks, |snapshot, ks| {
+                    Ok(snapshot
+                        .get(ks, CONFIG_KEY)
+                        .map_err(|e| PqcError::Storage(format!("get: {e}")))?
+                        .map(|v| v.to_vec()))
+                })
+                .unwrap_or(None);
+            if let Some(ref data) = data {
                 if data.len() > 40 {
-                    if let Some(raw_key) = Self::derive_key() {
+                    if let Ok(raw_key) = Self::derive_key() {
                         if let Some(sealed_data) = data.get(16..) {
-                            if let Ok(json) = crate::crypto::sealed_box::open(&raw_key, sealed_data) {
+                            if let Ok(json) = crate::crypto::sealed_box::open(&raw_key, sealed_data)
+                                .map(Zeroizing::new)
+                            {
                                 if let Ok(c) = serde_json::from_slice::<Self>(&json) {
                                     Self::sync_globals(&c);
                                     return c;
@@ -141,56 +526,33 @@ impl AppConfig {
                 }
             }
         }
-        Self::fallback()
-    }
-
-    fn fallback() -> Self {
-        // fallback: 尝试旧文件格式
-        if let Ok(cfg) = Self::load_legacy_file() {
-            Self::sync_globals(&cfg);
-            return cfg;
-        }
         Self::default()
     }
 
-    fn load_legacy_file() -> Result<Self, ()> {
-        let path = Self::path();
-        let data = std::fs::read(&path).map_err(|_e| ())?;
-        if data.len() <= 40 { return Err(()); }
-        let sealed_data = data.get(16..).ok_or(())?;
-        if let Some(raw_key) = Self::derive_key() {
-            if let Ok(json) = crate::crypto::sealed_box::open(&raw_key, sealed_data) {
-                return serde_json::from_slice::<Self>(&json).map_err(|_e| ());
-            }
-        }
-        Err(())
-    }
-
-    /// 读取纯 JSON 配置文件（未加密），支持 relay-server 等头戴模式
-    fn load_plain_json() -> Result<Self, ()> {
-        let path = Self::path();
-        let data = std::fs::read_to_string(&path).map_err(|_e| ())?;
-        serde_json::from_str::<Self>(&data).map_err(|_e| ())
-    }
-
     pub fn save(&self) {
-        if !crate::auth::passphrase::is_unlocked() { return; }
-        let Ok(json) = serde_json::to_vec_pretty(self) else { return; };
+        if !crate::auth::passphrase::is_unlocked() {
+            return;
+        }
+        let Ok(json) = serde_json::to_vec_pretty(self).map(Zeroizing::new) else {
+            return;
+        };
 
         let mut salt = [0u8; 16];
         rand::rng().fill_bytes(&mut salt);
 
-        if let Some(raw_key) = Self::derive_key() {
+        if let Ok(raw_key) = Self::derive_key() {
             let sealed = crate::crypto::sealed_box::seal(&raw_key, &json);
 
             let mut out = Vec::with_capacity(16_usize.saturating_add(sealed.len()));
             out.extend_from_slice(&salt);
             out.extend_from_slice(&sealed);
 
-            // 写入 sled
-            if let Some(db) = get_db() {
-                _ = db.insert(CONFIG_KEY, out.as_slice());
-                _ = db.flush();
+            // 写入 fjall
+            if let Some(storage) = get_db().map(|a| a.as_ref()) {
+                _ = AppStorage::ks_write(&storage.db, &storage.config_ks, |tx, ks| {
+                    tx.insert(ks, CONFIG_KEY, out.as_slice());
+                    Ok(())
+                });
             }
         }
         Self::sync_globals(self);
@@ -199,7 +561,9 @@ impl AppConfig {
     fn sync_globals(cfg: &Self) {
         COMPRESSION_ENABLED.store(cfg.compression, Ordering::Relaxed);
         COMPRESSION_LEVEL.store(cfg.compression_level, Ordering::Relaxed);
-        if let Ok(mut w) = USERNAME.write() { cfg.username.clone_into(&mut *w); }
+        if let Ok(mut w) = USERNAME.write() {
+            cfg.username.clone_into(&mut *w);
+        }
         if cfg.lang == "en" {
             crate::ui::l10n::set_lang_en();
         } else {
@@ -208,6 +572,12 @@ impl AppConfig {
     }
 
     fn path() -> PathBuf {
+        // 环境变量 NYARL_CONF 覆盖配置文件路径
+        if let Ok(env_path) = std::env::var("NYARL_CONF") {
+            if !env_path.is_empty() {
+                return PathBuf::from(env_path);
+            }
+        }
         let base = std::env::current_exe()
             .unwrap_or_default()
             .parent()
@@ -215,7 +585,16 @@ impl AppConfig {
             .to_path_buf();
         match INSTANCE_NAME.get() {
             Some(name) if !name.is_empty() => base.join(format!("nyarl-{name}.conf")),
-            _ => base.join(CONF_FILE),
+            _ => {
+                let executable_config = base.join(CONF_FILE);
+                if executable_config.exists() {
+                    executable_config
+                } else {
+                    std::env::current_dir()
+                        .unwrap_or_else(|_| PathBuf::from("."))
+                        .join(CONF_FILE)
+                }
+            }
         }
     }
 
@@ -225,42 +604,43 @@ impl AppConfig {
     }
 }
 
+fn parse_plain_config(data: &str) -> Result<AppConfig, String> {
+    match serde_json::from_str(data) {
+        Ok(config) => Ok(config),
+        Err(json_error) => toml::from_str(data)
+            .map_err(|toml_error| format!("JSON error: {json_error}; TOML error: {toml_error}")),
+    }
+}
+
 /// 获取本机 IPv4 地址（跳过回环，遍历网卡），永不返回 127.0.0.1
 pub fn my_ipv4() -> Option<String> {
-    // 方法1：UDP 连接技巧
-    if let Ok(s) = std::net::UdpSocket::bind("0.0.0.0:0") {
-        if s.connect("1.1.1.1:80").is_ok() {
-            if let Ok(std::net::SocketAddr::V4(v4)) = s.local_addr() {
-                let ip = v4.ip().to_string();
-                if !ip.starts_with("127.") { return Some(ip); }
-            }
-        }
-    }
-    // 方法2：遍历网卡
-    for iface in get_if_addrs::get_if_addrs().ok()? {
-        if !iface.is_loopback() {
-            if let std::net::IpAddr::V4(ipv4) = iface.ip() {
-                let ip = ipv4.to_string();
-                if !ip.starts_with("127.") && !ip.starts_with("169.254.") && !ip.starts_with("0.") {
-                    return Some(ip);
-                }
-            }
+    // Only inspect local interfaces. Address discovery must not contact a
+    // public route, STUN server, or public-IP service.
+    for iface in if_addrs::get_if_addrs().ok()? {
+        let std::net::IpAddr::V4(ipv4) = iface.ip() else {
+            continue;
+        };
+        if !iface.is_loopback()
+            && crate::network::tor::is_direct_local_ip(std::net::IpAddr::V4(ipv4))
+        {
+            return Some(ipv4.to_string());
         }
     }
     None
 }
 
-/// 获取所有 IPv6 全球单播地址
+/// 获取所有可用于 `DirectLocalOnly` 邀请的 IPv6 ULA 地址。
 pub fn my_ipv6_all() -> Vec<String> {
     let mut addrs = Vec::new();
-    if let Ok(ifaces) = get_if_addrs::get_if_addrs() {
+    if let Ok(ifaces) = if_addrs::get_if_addrs() {
         for iface in ifaces {
             if let std::net::IpAddr::V6(ipv6) = iface.ip() {
-                if iface.is_loopback() { continue; }
-                let s = ipv6.to_string();
-                let lower = s.to_lowercase();
-                if lower.starts_with("fe80:") || lower.starts_with("fd") || lower == "::1" { continue; }
-                addrs.push(s);
+                if iface.is_loopback() {
+                    continue;
+                }
+                if crate::network::tor::is_direct_local_ip(std::net::IpAddr::V6(ipv6)) {
+                    addrs.push(ipv6.to_string());
+                }
             }
         }
     }
@@ -272,145 +652,443 @@ pub fn my_ipv6() -> Option<String> {
     my_ipv6_all().into_iter().next()
 }
 
-/// 获取本机 IPv4（兼容旧接口）
-pub fn local_ip() -> Option<String> {
-    my_ipv4()
+fn room_transport_storage_key(rid: &[u8; 32]) -> String {
+    format!("room_transport_v2:{}", hex::encode(rid))
 }
 
-/// 通过 STUN 协议获取公网 IPv4 + 端口
-/// 返回 (`public_ip`, `public_port`, `local_port_used`)
-pub fn stun_address() -> Option<(String, u16, u16)> {
-    let stun_servers = [
-        ("stun.miwifi.com:3478",   "小米"),
-        ("stun.qq.com:3478",       "腾讯"),
-        ("stun.cloudflare.com:3478","Cloudflare"),
-        ("stun.l.google.com:19302","Google"),
-    ];
-    for (server, _name) in stun_servers {
-        if let Some(addr) = try_stun(server) {
-            return Some(addr);
+fn room_transport_record(rid: &[u8; 32], policy: TransportPolicy) -> Result<Vec<u8>, PqcError> {
+    let data_key = crate::auth::passphrase::get_data_key()?;
+    let policy_key = crate::crypto::kdf::derive_room_transport_policy_key(&data_key, rid)?;
+    let mut plaintext = Vec::with_capacity(ROOM_TRANSPORT_RECORD_PREFIX.len().saturating_add(1));
+    plaintext.extend_from_slice(ROOM_TRANSPORT_RECORD_PREFIX);
+    plaintext.push(policy.to_wire());
+    Ok(crate::crypto::sealed_box::seal(&policy_key, &plaintext))
+}
+
+/// Read a room's immutable transport policy.
+///
+/// Missing, legacy, malformed, or unauthenticated records are errors. Network
+/// callers must not turn any of those states into direct connectivity.
+///
+/// # Errors
+///
+/// Returns an error for storage failures, a locked data key, missing policy,
+/// or an invalid authenticated record.
+pub fn room_transport_policy(
+    storage: &AppStorage,
+    rid: &[u8; 32],
+) -> Result<TransportPolicy, PqcError> {
+    let storage_key = room_transport_storage_key(rid);
+    let record: Option<Vec<u8>> =
+        AppStorage::ks_read(&storage.db, &storage.config_ks, |snapshot, ks| {
+            Ok(snapshot
+                .get(ks, storage_key.as_bytes())
+                .map_err(|e| PqcError::Storage(format!("get room transport policy: {e}")))?
+                .map(|value| value.as_ref().to_vec()))
+        })?;
+    let record = record.ok_or_else(|| {
+        PqcError::Storage("room transport policy is missing; network access denied".into())
+    })?;
+
+    let data_key = crate::auth::passphrase::get_data_key()?;
+    let policy_key = crate::crypto::kdf::derive_room_transport_policy_key(&data_key, rid)?;
+    let plaintext = crate::crypto::sealed_box::open(&policy_key, &record)?;
+    let expected_len = ROOM_TRANSPORT_RECORD_PREFIX
+        .len()
+        .checked_add(1)
+        .ok_or_else(|| PqcError::Crypto("room transport record length overflow".into()))?;
+    if plaintext.len() != expected_len || !plaintext.starts_with(ROOM_TRANSPORT_RECORD_PREFIX) {
+        return Err(PqcError::Crypto(
+            "invalid room transport policy record".into(),
+        ));
+    }
+    TransportPolicy::from_wire(
+        *plaintext
+            .last()
+            .ok_or_else(|| PqcError::Crypto("room transport policy value missing".into()))?,
+    )
+}
+
+/// Persist a room's authenticated transport policy.
+///
+/// # Errors
+///
+/// Returns an error when key derivation, encryption, or storage fails.
+pub fn set_room_transport_policy(
+    storage: &AppStorage,
+    rid: &[u8; 32],
+    policy: TransportPolicy,
+) -> Result<(), PqcError> {
+    let storage_key = room_transport_storage_key(rid);
+    let record = room_transport_record(rid, policy)?;
+    AppStorage::ks_write(&storage.db, &storage.config_ks, |tx, ks| {
+        if tx
+            .contains_key(ks, storage_key.as_bytes())
+            .map_err(|e| PqcError::Storage(format!("inspect room transport policy: {e}")))?
+        {
+            return Err(PqcError::Storage(
+                "room transport policy is immutable once stored".into(),
+            ));
+        }
+        tx.insert(ks, storage_key.as_bytes(), record.as_slice());
+        Ok(())
+    })
+}
+
+/// Atomically persist a newly created local room state and its immutable
+/// transport policy before any network command is queued.
+///
+/// # Errors
+///
+/// Returns an error when either record already exists or the transaction
+/// cannot be committed.
+pub fn initialize_room_state_and_transport_policy(
+    storage: &AppStorage,
+    rid: &[u8; 32],
+    encrypted_room_state: &[u8],
+    policy: TransportPolicy,
+) -> Result<(), PqcError> {
+    let room_state_key = format!("room:state:{}", hex::encode(rid));
+    let transport_key = room_transport_storage_key(rid);
+    let transport_record = room_transport_record(rid, policy)?;
+
+    storage.write_tx(|tx| {
+        if tx
+            .contains_key(&storage.rooms_ks, room_state_key.as_bytes())
+            .map_err(|e| PqcError::Storage(format!("inspect room state: {e}")))?
+            || tx
+                .contains_key(&storage.config_ks, transport_key.as_bytes())
+                .map_err(|e| PqcError::Storage(format!("inspect room transport policy: {e}")))?
+        {
+            return Err(PqcError::Storage(
+                "room state or transport policy already exists".into(),
+            ));
+        }
+        tx.insert(
+            &storage.rooms_ks,
+            room_state_key.as_bytes(),
+            encrypted_room_state,
+        );
+        tx.insert(
+            &storage.config_ks,
+            transport_key.as_bytes(),
+            transport_record.as_slice(),
+        );
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod plain_config_tests {
+    use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    static STRICT_CONFIG_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct StrictConfigTestGuard {
+        _strict: MutexGuard<'static, ()>,
+        _cached_key: parking_lot::MutexGuard<'static, ()>,
+        compression_enabled: bool,
+        compression_level: u8,
+        username: String,
+        language: u8,
+    }
+
+    impl StrictConfigTestGuard {
+        fn acquire() -> Self {
+            let strict = STRICT_CONFIG_TEST_LOCK.lock().unwrap();
+            let cached_key = crate::auth::passphrase::cached_key_test_lock();
+            let username = USERNAME.read().unwrap().clone();
+            Self {
+                _strict: strict,
+                _cached_key: cached_key,
+                compression_enabled: COMPRESSION_ENABLED.load(Ordering::Relaxed),
+                compression_level: COMPRESSION_LEVEL.load(Ordering::Relaxed),
+                username,
+                language: crate::ui::l10n::lang_code(),
+            }
         }
     }
-    // 回退：HTTP 方式
-    let http_sources = [
-        ("ip.3322.net", "/"),
-        ("cip.cc", "/"),
-        ("v4.ident.me", "/"),
-    ];
-    for (host, path) in &http_sources {
-        if let Some(ip) = try_fetch_public_ip(host, path) {
-            return Some((ip, 0, 0));
+
+    impl Drop for StrictConfigTestGuard {
+        fn drop(&mut self) {
+            crate::auth::passphrase::screen_lock_wipe();
+            COMPRESSION_ENABLED.store(self.compression_enabled, Ordering::Relaxed);
+            COMPRESSION_LEVEL.store(self.compression_level, Ordering::Relaxed);
+            if let Ok(mut username) = USERNAME.write() {
+                self.username.clone_into(&mut *username);
+            }
+            if self.language == 1 {
+                crate::ui::l10n::set_lang_en();
+            } else {
+                crate::ui::l10n::set_lang_zh();
+            }
         }
     }
-    None
-}
 
-/// 保留兼容旧接口
-pub fn public_ip() -> Option<String> {
-    stun_address().map(|(ip, _, _)| ip)
-}
-
-/// STUN Binding Request，解析 XOR-MAPPED-ADDRESS 获取公网 IP + 端口
-/// 注意：STUN 协议本身无认证，结果仅作参考，不应用于安全关键决策
-fn try_stun(server: &str) -> Option<(String, u16, u16)> {
-    use std::net::UdpSocket;
-    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
-    let local_port = socket.local_addr().ok()?.port();
-    socket.set_read_timeout(Some(std::time::Duration::from_secs(3))).ok()?;
-
-    let mut req = Vec::with_capacity(20);
-    req.extend_from_slice(&0x0001u16.to_be_bytes());
-    req.extend_from_slice(&0x0000u16.to_be_bytes());
-    req.extend_from_slice(&0x2112_A442_u32.to_be_bytes());
-    let mut tid = [0u8; 12];
-    rand::rng().fill_bytes(&mut tid);
-    req.extend_from_slice(&tid);
-
-    socket.send_to(&req, server).ok()?;
-
-    let mut buf = [0u8; 128];
-    let (n, _) = socket.recv_from(&mut buf).ok()?;
-    let resp = buf.get(..n)?;
-
-    if resp.len() < 20 { return None; }
-    let msg_type = u16::from_be_bytes([*resp.first()?, *resp.get(1)?]);
-    if msg_type != 0x0101 { return None; }
-
-    // 验证事务 ID 匹配（防止响应伪造）
-    if resp.len() < 8 + 12 { return None; }
-    let resp_tid = resp.get(8..20)?;
-    if resp_tid != tid { return None; } // 事务 ID 不匹配，丢弃
-
-    let mut pos: usize = 20;
-    while pos.checked_add(4).is_some_and(|e| e <= resp.len()) {
-        let a0 = *resp.get(pos)?;
-        let a1 = *resp.get(pos.checked_add(1)?)?;
-        let attr_type = u16::from_be_bytes([a0, a1]);
-        let a2 = *resp.get(pos.checked_add(2)?)?;
-        let a3 = *resp.get(pos.checked_add(3)?)?;
-        let attr_len = usize::from(u16::from_be_bytes([a2, a3]));
-        pos = pos.checked_add(4)?;
-        if pos.checked_add(attr_len)? > resp.len() { break; }
-
-        if attr_type == 0x0020 && attr_len >= 8 {
-            let f0 = *resp.get(pos.checked_add(1)?)?;
-            let f1 = *resp.get(pos.checked_add(2)?)?;
-            let _family = u16::from_be_bytes([f0, f1]);
-            let p0 = *resp.get(pos.checked_add(2)?)?;
-            let p1 = *resp.get(pos.checked_add(3)?)?;
-            let port_xor = u16::from_be_bytes([p0, p1]);
-            let i0 = *resp.get(pos.checked_add(4)?)?;
-            let i1 = *resp.get(pos.checked_add(5)?)?;
-            let i2 = *resp.get(pos.checked_add(6)?)?;
-            let i3 = *resp.get(pos.checked_add(7)?)?;
-            let ip_xor = u32::from_be_bytes([i0, i1, i2, i3]);
-            let port = port_xor ^ u16::try_from(0x2112_A442_u32 >> 16).unwrap();
-            let ip_raw = ip_xor ^ 0x2112_A442;
-            let ip = format!("{}.{}.{}.{}",
-                u8::try_from((ip_raw >> 24) & 0xFF).unwrap(), u8::try_from((ip_raw >> 16) & 0xFF).unwrap(),
-                u8::try_from((ip_raw >> 8) & 0xFF).unwrap(), u8::try_from(ip_raw & 0xFF).unwrap());
-            return Some((ip, port, local_port));
-        }
-        pos = pos.saturating_add((attr_len.saturating_add(3)) & !3);
+    fn temp_storage() -> (tempfile::TempDir, AppStorage) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = AppStorage::open(dir.path().to_str().unwrap()).unwrap();
+        (dir, storage)
     }
-    None
-}
 
-fn try_fetch_public_ip(host: &str, path: &str) -> Option<String> {
-    use std::io::{Read as _, Write as _};
-    let addr = format!("{host}:80");
-    let mut stream = std::net::TcpStream::connect_timeout(
-        &addr.parse().ok()?,
-        std::time::Duration::from_secs(3),
-    ).ok()?;
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(3))).ok()?;
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).ok()?;
-    let mut resp = String::new();
-    stream.read_to_string(&mut resp).ok()?;
-    // 解析 HTTP 响应：找到 \r\n\r\n 后的 body
-    let body = resp.split("\r\n\r\n").nth(1)?;
-    // body 可能包含 \n 或 \r\n 结尾，取第一个非空行
-    let ip = body.lines()
-        .map(str::trim)
-        .find(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || c == '.'))?;
-    if ip.len() < 7 || ip.len() > 45 { return None; }
-    Some(ip.to_owned())
-}
+    fn put_required_record(storage: &AppStorage, record: &[u8]) {
+        AppStorage::ks_write(&storage.db, &storage.config_ks, |tx, ks| {
+            tx.insert(ks, CONFIG_KEY, record);
+            Ok(())
+        })
+        .unwrap();
+    }
 
-/// 读取房间是否启用 Tor
-pub fn room_use_tor(db: &sled::Db, rid: &[u8; 32]) -> bool {
-    let key = format!("room_tor:{}", hex::encode(rid));
-    db.get(key.as_bytes())
-        .ok()
-        .flatten()
-        .map(|v| v.first() == Some(&b'1'))
-        .unwrap_or(false)
-}
+    fn required_record(storage: &AppStorage) -> Option<Vec<u8>> {
+        AppConfig::read_required_record(storage).unwrap()
+    }
 
-/// 设置房间是否启用 Tor
-pub fn set_room_use_tor(db: &sled::Db, rid: &[u8; 32], val: bool) {
-    let key = format!("room_tor:{}", hex::encode(rid));
-    _ = db.insert(key.as_bytes(), if val { b"1" } else { b"0" });
-    _ = db.flush();
+    fn sample_config() -> AppConfig {
+        AppConfig {
+            port: 41_111,
+            compression: false,
+            compression_level: 3,
+            username: "strict-user".into(),
+            ..AppConfig::default()
+        }
+    }
+
+    #[test]
+    fn parses_json_config() {
+        let config = parse_plain_config(r#"{"mode":"relay-server","port":50100}"#).unwrap();
+
+        assert_eq!(config.mode, "relay-server");
+        assert_eq!(config.port, 50100);
+        assert_eq!(config.download_dir, "downloads");
+    }
+
+    #[test]
+    fn parses_toml_config() {
+        let config = parse_plain_config("mode = \"relay-server\"\nport = 50100\n").unwrap();
+
+        assert_eq!(config.mode, "relay-server");
+        assert_eq!(config.port, 50100);
+        assert!(config.compression);
+    }
+
+    #[test]
+    fn reports_both_parser_errors() {
+        let error = parse_plain_config("mode = [").unwrap_err();
+
+        assert!(error.contains("JSON error:"));
+        assert!(error.contains("TOML error:"));
+    }
+
+    #[test]
+    fn required_config_initializes_loads_and_saves_without_implicit_creation() {
+        let _guard = StrictConfigTestGuard::acquire();
+        let (_dir, storage) = temp_storage();
+        crate::auth::passphrase::set_cached_key_for_test([0x31; 32]);
+        let config = sample_config();
+
+        AppConfig::initialize(&storage, config.clone()).unwrap();
+        let first_record = required_record(&storage).unwrap();
+        assert!(first_record.starts_with(CONFIG_RECORD_PREFIX));
+        assert_eq!(cached_username(), "strict-user");
+        assert!(!COMPRESSION_ENABLED.load(Ordering::Relaxed));
+        assert_eq!(COMPRESSION_LEVEL.load(Ordering::Relaxed), 3);
+
+        let loaded = AppConfig::load_required(&storage).unwrap();
+        assert_eq!(loaded.port, config.port);
+        assert_eq!(loaded.username, config.username);
+        assert!(AppConfig::initialize(&storage, AppConfig::default()).is_err());
+
+        let mut replacement = config;
+        replacement.port = 41_112;
+        replacement.username = "updated-user".into();
+        replacement.compression = true;
+        replacement.compression_level = 9;
+        replacement.save_required(&storage).unwrap();
+        let second_record = required_record(&storage).unwrap();
+        assert_ne!(first_record, second_record);
+        assert_eq!(cached_username(), "updated-user");
+        assert!(COMPRESSION_ENABLED.load(Ordering::Relaxed));
+        assert_eq!(COMPRESSION_LEVEL.load(Ordering::Relaxed), 9);
+        assert_eq!(AppConfig::load_required(&storage).unwrap().port, 41_112);
+    }
+
+    #[test]
+    fn required_config_missing_locked_and_invalid_fields_fail_closed() {
+        let _guard = StrictConfigTestGuard::acquire();
+        let (_dir, storage) = temp_storage();
+        crate::auth::passphrase::set_cached_key_for_test([0x42; 32]);
+
+        assert!(matches!(
+            AppConfig::load_required(&storage),
+            Err(PqcError::Storage(message)) if message.contains("missing")
+        ));
+        COMPRESSION_ENABLED.store(true, Ordering::Relaxed);
+        COMPRESSION_LEVEL.store(21, Ordering::Relaxed);
+        *USERNAME.write().unwrap() = "sentinel".into();
+        assert!(sample_config().save_required(&storage).is_err());
+        assert!(required_record(&storage).is_none());
+        assert!(COMPRESSION_ENABLED.load(Ordering::Relaxed));
+        assert_eq!(COMPRESSION_LEVEL.load(Ordering::Relaxed), 21);
+        assert_eq!(cached_username(), "sentinel");
+
+        let mut invalid = sample_config();
+        invalid.port = 0;
+        assert!(AppConfig::initialize(&storage, invalid).is_err());
+        assert!(required_record(&storage).is_none());
+
+        AppConfig::initialize(&storage, sample_config()).unwrap();
+        crate::auth::passphrase::screen_lock_wipe();
+        assert!(matches!(
+            AppConfig::load_required(&storage),
+            Err(PqcError::Locked)
+        ));
+    }
+
+    #[test]
+    fn required_config_rejects_short_tampered_wrong_key_and_bad_json_records() {
+        let _guard = StrictConfigTestGuard::acquire();
+        let (_dir, storage) = temp_storage();
+        let data_key = [0x53; 32];
+        crate::auth::passphrase::set_cached_key_for_test(data_key);
+
+        put_required_record(&storage, b"short");
+        assert!(matches!(
+            AppConfig::load_required(&storage),
+            Err(PqcError::Format(message)) if message.contains("truncated")
+        ));
+        assert!(sample_config().save_required(&storage).is_err());
+        assert_eq!(
+            required_record(&storage).as_deref(),
+            Some(b"short".as_slice())
+        );
+
+        let authenticated = sample_config().encode_required_record().unwrap();
+        let mut salt_tampered = authenticated.clone();
+        salt_tampered[CONFIG_RECORD_PREFIX.len()] ^= 0x80;
+        put_required_record(&storage, &salt_tampered);
+        assert!(matches!(
+            AppConfig::load_required(&storage),
+            Err(PqcError::Crypto(_))
+        ));
+
+        let mut ciphertext_tampered = authenticated;
+        *ciphertext_tampered.last_mut().unwrap() ^= 0x80;
+        put_required_record(&storage, &ciphertext_tampered);
+        assert!(matches!(
+            AppConfig::load_required(&storage),
+            Err(PqcError::Crypto(_))
+        ));
+
+        put_required_record(&storage, &sample_config().encode_required_record().unwrap());
+        crate::auth::passphrase::set_cached_key_for_test([0x54; 32]);
+        assert!(matches!(
+            AppConfig::load_required(&storage),
+            Err(PqcError::Crypto(_))
+        ));
+        crate::auth::passphrase::set_cached_key_for_test(data_key);
+
+        put_required_record(&storage, &AppConfig::seal_required_payload(b"{").unwrap());
+        assert!(matches!(
+            AppConfig::load_required(&storage),
+            Err(PqcError::Format(message)) if message.contains("JSON")
+        ));
+
+        put_required_record(&storage, &AppConfig::seal_required_payload(b"{}").unwrap());
+        assert!(matches!(
+            AppConfig::load_required(&storage),
+            Err(PqcError::Format(message)) if message.contains("JSON")
+        ));
+
+        let mut invalid = sample_config();
+        invalid.compression_level = 23;
+        let invalid_payload = serde_json::to_vec(&invalid).unwrap();
+        put_required_record(
+            &storage,
+            &AppConfig::seal_required_payload(&invalid_payload).unwrap(),
+        );
+        assert!(matches!(
+            AppConfig::load_required(&storage),
+            Err(PqcError::Format(message)) if message.contains("compression")
+        ));
+    }
+
+    #[test]
+    fn required_config_storage_errors_do_not_sync_globals() {
+        let _guard = StrictConfigTestGuard::acquire();
+        let (_dir, storage) = temp_storage();
+        crate::auth::passphrase::set_cached_key_for_test([0x65; 32]);
+        COMPRESSION_ENABLED.store(false, Ordering::Relaxed);
+        COMPRESSION_LEVEL.store(21, Ordering::Relaxed);
+        *USERNAME.write().unwrap() = "sentinel".into();
+
+        storage
+            .db
+            .inner()
+            .delete_keyspace(storage.config_ks.as_ref().clone())
+            .unwrap();
+        assert!(matches!(
+            AppConfig::load_required(&storage),
+            Err(PqcError::Storage(_))
+        ));
+        assert!(matches!(
+            AppConfig::initialize(&storage, sample_config()),
+            Err(PqcError::Storage(_))
+        ));
+        assert!(matches!(
+            sample_config().save_required(&storage),
+            Err(PqcError::Storage(_))
+        ));
+        assert!(!COMPRESSION_ENABLED.load(Ordering::Relaxed));
+        assert_eq!(COMPRESSION_LEVEL.load(Ordering::Relaxed), 21);
+        assert_eq!(cached_username(), "sentinel");
+    }
+
+    #[test]
+    fn room_transport_policy_roundtrips_and_missing_fails_closed() {
+        let _guard = crate::auth::passphrase::cached_key_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let storage = AppStorage::open(dir.path().to_str().unwrap()).unwrap();
+        let room_id = [0x41; 32];
+        crate::auth::passphrase::set_cached_key_for_test([0x52; 32]);
+
+        assert!(room_transport_policy(&storage, &room_id).is_err());
+        set_room_transport_policy(&storage, &room_id, TransportPolicy::TorRequired).unwrap();
+        assert_eq!(
+            room_transport_policy(&storage, &room_id).unwrap(),
+            TransportPolicy::TorRequired
+        );
+        assert!(
+            set_room_transport_policy(&storage, &room_id, TransportPolicy::DirectLocalOnly)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn room_transport_policy_rejects_tampering_and_legacy_boolean() {
+        let _guard = crate::auth::passphrase::cached_key_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let storage = AppStorage::open(dir.path().to_str().unwrap()).unwrap();
+        let room_id = [0x63; 32];
+        crate::auth::passphrase::set_cached_key_for_test([0x74; 32]);
+        let storage_key = room_transport_storage_key(&room_id);
+
+        set_room_transport_policy(&storage, &room_id, TransportPolicy::DirectLocalOnly).unwrap();
+        AppStorage::ks_write(&storage.db, &storage.config_ks, |tx, ks| {
+            tx.insert(ks, storage_key.as_bytes(), b"1");
+            Ok(())
+        })
+        .unwrap();
+        assert!(room_transport_policy(&storage, &room_id).is_err());
+
+        let mut record = room_transport_record(&room_id, TransportPolicy::TorRequired).unwrap();
+        let last = record.last_mut().unwrap();
+        *last ^= 0x80;
+        AppStorage::ks_write(&storage.db, &storage.config_ks, |tx, ks| {
+            tx.insert(ks, storage_key.as_bytes(), record.as_slice());
+            Ok(())
+        })
+        .unwrap();
+        assert!(room_transport_policy(&storage, &room_id).is_err());
+    }
 }
