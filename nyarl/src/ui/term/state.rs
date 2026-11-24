@@ -1,6 +1,6 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct FileListEntry {
     pub file_id_hex: String,
     pub name: String,
@@ -14,7 +14,7 @@ pub struct FileListEntry {
     pub wrapped_key: String,
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
 pub enum PanelFocus {
     Toolbar,
     Rooms,
@@ -25,7 +25,7 @@ pub enum PanelFocus {
 // ── 子结构体 ──
 
 /// 弹窗相关状态
-#[derive(Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DialogState {
     pub show_settings: bool,
     pub settings_edit_field: usize,
@@ -57,6 +57,7 @@ pub struct DialogState {
 }
 
 /// 创建/加入房间表单状态
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomFormState {
     pub create_room_name: String,
     pub create_room_error: String,
@@ -88,6 +89,7 @@ impl Default for RoomFormState {
 }
 
 /// Onboarding 引导状态
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OnboardingUiState {
     pub onboarding_step: u8,
     pub onboarding_lang_choice: u8,
@@ -117,7 +119,7 @@ impl Default for OnboardingUiState {
 }
 
 /// 登录界面状态
-#[derive(Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LoginUiState {
     pub show_login: bool,
     pub login_password: String,

@@ -271,6 +271,19 @@ pub struct App {
     pub room: AppRoom,
     pub cfg: AppCfg,
     pub ipc_server: Option<crate::ipc::server::IpcServer>,
+    /// 远程（daemon 驱动）模式下的镜像字段
+    pub mirror: AppMirror,
+}
+
+/// 远程模式下由 daemon 下发、本地无法自行计算的渲染字段
+#[derive(Default)]
+pub struct AppMirror {
+    /// 是否由 daemon 驱动（前端不持有网络与存储句柄）
+    pub remote: bool,
+    /// 房间 id → 是否持有 PQ 房间密钥
+    pub room_has_key: HashMap<[u8; 32], bool>,
+    /// 房间 id → 传输策略码：0=Tor 必需，1=仅本地直连，2=未知/不可用
+    pub room_transport: HashMap<[u8; 32], u8>,
 }
 
 pub(crate) struct SetupPayload {

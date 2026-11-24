@@ -1,0 +1,166 @@
+//! daemon ⇄ 前端 IPC 的端到端冒烟：真起 nyarl-daemon 子进程，走 json 行帧。
+//!
+//! 覆盖：拉起 daemon → 读 token 连上 → 收到首个快照 → 输入帧改变状态并回推 →
+//! 杀掉 daemon 后前端拿到明确的断开错误。
+
+use nyarl::daemon::client::DaemonClient;
+use nyarl::ipc::proto::{ClientMsg, DaemonMsg, KeyCodeMsg, UiSnapshot};
+use nyarl::ipc::token;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const READY_TIMEOUT: Duration = Duration::from_secs(60);
+const FRAME_TIMEOUT: Duration = Duration::from_secs(20);
+
+struct DaemonChild {
+    child: Child,
+}
+
+impl Drop for DaemonChild {
+    fn drop(&mut self) {
+        _ = self.child.kill();
+        _ = self.child.wait();
+    }
+}
+
+fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+    listener.local_addr().expect("local addr").port()
+}
+
+fn spawn_daemon(dir: &Path, port: u16) -> DaemonChild {
+    let child = Command::new(env!("CARGO_BIN_EXE_nyarl-daemon"))
+        .env("NYARL_PORT", port.to_string())
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn nyarl-daemon");
+    DaemonChild { child }
+}
+
+fn wait_for_state(dir: &Path) -> token::DaemonState {
+    let deadline = Instant::now() + READY_TIMEOUT;
+    while Instant::now() < deadline {
+        if let Some(state) = token::read_state(dir) {
+            return state;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!(
+        "daemon state file did not appear in data dir: {}",
+        dir.display()
+    );
+}
+
+/// 发一个按键帧。前端按键有 150ms 去抖（与进程内模式同一份代码），帧间要留间隔。
+fn send_key(client: &mut DaemonClient, code: KeyCodeMsg) {
+    std::thread::sleep(Duration::from_millis(200));
+    client
+        .send(&ClientMsg::Key {
+            code,
+            modifiers: 0,
+        })
+        .expect("send key frame");
+}
+
+fn next_snapshot(client: &mut DaemonClient) -> UiSnapshot {
+    let deadline = Instant::now() + FRAME_TIMEOUT;
+    while Instant::now() < deadline {
+        let frames = client.poll().expect("poll daemon frames");
+        for frame in frames {
+            if let DaemonMsg::Snapshot(snapshot) = frame {
+                return *snapshot;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("no snapshot within {FRAME_TIMEOUT:?}");
+}
+
+#[test]
+fn daemon_accepts_token_round_trips_input_and_reports_disconnect() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let port = free_port();
+    let data_dir = PathBuf::from(format!("./nyarl-data-{port}"));
+    let child = spawn_daemon(temp.path(), port);
+
+    let state = wait_for_state(&temp.path().join(&data_dir));
+    assert!(state.port > 0, "状态文件里带 IPC 端口");
+    assert!(state.token.len() >= 32, "token 应有足够熵");
+    assert!(state.pid > 0, "状态文件里带 pid");
+
+    // 错 token 必须被拒
+    let wrong = token::DaemonState {
+        port: state.port,
+        token: "00".repeat(state.token.len()),
+        pid: state.pid,
+    };
+    assert!(
+        DaemonClient::connect(&wrong).is_err(),
+        "错误 token 不应连上"
+    );
+
+    let (mut client, first) = DaemonClient::connect(&state).expect("connect with real token");
+    assert!(first.app.is_first, "全新 profile 应处于首次使用状态");
+    assert_eq!(first.tui.onboarding.onboarding_step, 1, "应停在引导第一步");
+
+    // 输入帧：粘贴文本 → daemon 状态机写入输入框 → 新快照回推
+    client
+        .send(&ClientMsg::Paste {
+            text: "hello-ipc".to_owned(),
+        })
+        .expect("send paste");
+    let after_paste = next_snapshot(&mut client);
+    assert_eq!(
+        after_paste.app.input_text, "hello-ipc",
+        "输入应经 daemon 处理后回推"
+    );
+
+    // 键帧：引导第一步是语言选择，Down 把选择从 1 换到 2，再回推快照
+    assert_ne!(
+        after_paste.tui.onboarding.onboarding_lang_choice, 2,
+        "初始语言选择不是英文"
+    );
+    send_key(&mut client, KeyCodeMsg::Down);
+    let after_key = next_snapshot(&mut client);
+    assert_eq!(
+        after_key.tui.onboarding.onboarding_lang_choice, 2,
+        "按键应经 daemon 状态机处理并回推"
+    );
+
+    // 连续两个 Enter：语言选定 → 昵称默认 → 走到认证选择，命令由 daemon 状态机执行
+    send_key(&mut client, KeyCodeMsg::Enter);
+    let step2 = next_snapshot(&mut client);
+    assert_eq!(step2.tui.onboarding.onboarding_step, 2, "Enter 应推进到昵称输入");
+    // 前面 Down 把语言选择切到了 English，Enter 选定后 daemon 的 l10n 切英文、快照带 lang=1
+    assert_eq!(step2.lang, 1, "选定英文后语言码应为 1");
+
+    send_key(&mut client, KeyCodeMsg::Enter);
+    let step3 = next_snapshot(&mut client);
+    assert_eq!(step3.tui.onboarding.onboarding_step, 3, "第二个 Enter 应推进到认证选择");
+    assert!(
+        !step3.app.username.is_empty(),
+        "daemon 侧应已生成昵称并回推"
+    );
+
+    // daemon 退出 → 前端必须拿到明确错误
+    drop(child);
+    let deadline = Instant::now() + FRAME_TIMEOUT;
+    let mut disconnect_error = String::new();
+    while Instant::now() < deadline {
+        match client.poll() {
+            Ok(_) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => {
+                disconnect_error = e;
+                break;
+            }
+        }
+    }
+    assert!(
+        disconnect_error.contains("nyarl-daemon 已退出"),
+        "daemon 退出时应给出明确提示，实际: {disconnect_error:?}"
+    );
+}

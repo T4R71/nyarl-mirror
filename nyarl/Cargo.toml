@@ -16,6 +16,10 @@ path = "src/main.rs"
 name = "nyarl-relay"
 path = "src/bin/nyarl-relay.rs"
 
+[[bin]]
+name = "nyarl-daemon"
+path = "src/bin/nyarl-daemon.rs"
+
 [dependencies]
 # 加密
 dryoc = "0.8"                                    # XChaCha20-Poly1305 + BLAKE2b
@@ -73,7 +77,7 @@ rcgen = "0.14"
 
 # Windows API（时区获取）
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_System_Time", "Win32_Security_Cryptography", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_Foundation", "Win32_System_RemoteDesktop"] }
+windows-sys = { version = "0.59", features = ["Win32_System_Time", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_Foundation", "Win32_System_RemoteDesktop"] }
 
 [profile.release]
 opt-level = "z"     # 最大化体积优化，省带宽

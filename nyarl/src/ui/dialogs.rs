@@ -660,38 +660,15 @@ pub fn render_room_settings_inline(
         .and_then(|idx| app.room.rooms.get(idx))
         .map(|(rid, name)| (name.clone(), hex::encode(rid)))
         .unwrap_or((l10n::tr("empty").to_owned(), String::new()));
-    let has_key = app
+    let selected_rid = app
         .room
         .selected_room
         .and_then(|idx| app.room.rooms.get(idx))
-        .map(|(rid, _)| {
-            app.room
-                .room_keys
-                .get(rid)
-                .map(|s| s.has_pq_room_key())
-                .unwrap_or(false)
-        })
-        .unwrap_or(false);
-    let tor_str = app
-        .room
-        .selected_room
-        .and_then(|idx| app.room.rooms.get(idx))
-        .map(|(rid, _)| {
-            if let Some(ref storage) = app.storage {
-                match crate::store::config::room_transport_policy(storage, rid) {
-                    Ok(crate::store::config::TransportPolicy::TorRequired) => {
-                        l10n::tr("settings_on")
-                    }
-                    Ok(crate::store::config::TransportPolicy::DirectLocalOnly) => {
-                        l10n::tr("settings_off_val")
-                    }
-                    Err(_) => l10n::tr("settings_use_tor_na"),
-                }
-            } else {
-                l10n::tr("settings_use_tor_na")
-            }
-        })
-        .unwrap_or(l10n::tr("settings_off_val"));
+        .map(|(rid, _)| *rid);
+    let has_key = selected_rid.is_some_and(|rid| app.room_has_pq_room_key(&rid));
+    let tor_str = selected_rid.map_or(l10n::tr("settings_off_val"), |rid| {
+        app.room_transport_label(&rid)
+    });
     let text = format!(
         "{}{}\n\n{}{}...\n\n{}{}\n\n{}{}\n\n{}",
         l10n::tr("settings_name"),
@@ -1215,14 +1192,7 @@ pub fn render_room_settings_popup(f: &mut Frame, area: Rect, app: &mut App, _tui
         .room
         .selected_room
         .and_then(|idx| app.room.rooms.get(idx))
-        .map(|(rid, _)| {
-            app.room
-                .room_keys
-                .get(rid)
-                .map(|s| s.has_pq_room_key())
-                .unwrap_or(false)
-        })
-        .unwrap_or(false);
+        .is_some_and(|(rid, _)| app.room_has_pq_room_key(rid));
 
     let text = format!(
         "{} {}\n\n{} {}...\n\n{} {}\n\n{}",

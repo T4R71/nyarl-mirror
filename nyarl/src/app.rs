@@ -4,6 +4,7 @@ pub mod helpers;
 pub mod runtime;
 pub mod setup;
 pub mod types;
+pub mod view;
 
 pub use events::handle_net_event;
 pub use types::App;

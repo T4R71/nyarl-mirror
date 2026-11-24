@@ -100,6 +100,89 @@ impl App {
                 cfg_storage_dir: cfg.storage_dir.clone(),
             },
             ipc_server: None,
+            mirror: AppMirror::default(),
+        }
+    }
+
+    /// 前端侧状态：不持有网络与存储句柄，所有渲染字段由 daemon 快照覆盖
+    pub fn new_remote(port: u16) -> Self {
+        let cfg = AppConfig::load();
+        Self {
+            data_dir: PathBuf::new(),
+            storage: None,
+            runtime: None,
+            setup_pending: false,
+            setup_shared: None,
+            pending_identity_seed: None,
+            net: AppNet {
+                peer_id_hex: String::new(),
+                safety_code: String::new(),
+                identity_pk_hex: String::new(),
+                identity_pk_bytes: [0u8; 32],
+                identity_loaded: false,
+                port,
+                cmd_tx: None,
+                event_rx: None,
+                user_tx: None,
+                status_text: String::new(),
+                has_1v1: false,
+            },
+            ui: AppUI {
+                messages: Vec::new(),
+                input_text: String::new(),
+                room_input_text: String::new(),
+                auto_scroll: true,
+                popup_msg: None,
+                pending_clipboard: None,
+                file_rx: None,
+                file_progress: Arc::new(ParkingMutex::new(None)),
+                username: String::new(),
+                show_username_popup: false,
+                room_file_list_json: String::new(),
+            },
+            auth: AppAuth {
+                is_first: false,
+                passphrase_error: String::new(),
+                onboarding_step: 0,
+                ob_compression: cfg.compression,
+                ob_compression_level: cfg.compression_level.to_string(),
+                ob_self_destruct: false,
+                ob_auth_error: String::new(),
+                pin_enabled: false,
+                pin_hash: [0u8; 32],
+                pin_locked_permanent: false,
+            },
+            room: AppRoom {
+                room_keys: HashMap::new(),
+                rooms: Vec::new(),
+                selected_room: None,
+                peer_key_packages: HashMap::new(),
+                message_cache: HashMap::new(),
+                room_relays: HashMap::new(),
+                room_relay_fingerprints: HashMap::new(),
+                authorized_mls_peers: HashMap::new(),
+                pending_peer_messages: Vec::new(),
+                room_creators: HashMap::new(),
+                invite_binding: InviteBinding::default(),
+            },
+            cfg: AppCfg {
+                cfg_tor_bridge: cfg.tor_bridge.clone(),
+                cfg_compression: cfg.compression,
+                cfg_compression_level: cfg.compression_level.to_string(),
+                cfg_port_str: cfg.port.to_string(),
+                cfg_status: String::new(),
+                cfg_lang: if cfg.lang == "en" { 1 } else { 0 },
+                cfg_device_lock: cfg.device_lock,
+                cfg_pin_enabled: false,
+                cfg_username: cfg.username.clone(),
+                cfg_download_dir: cfg.download_dir.clone(),
+                cfg_storage_dir: cfg.storage_dir.clone(),
+            },
+            ipc_server: None,
+            mirror: AppMirror {
+                remote: true,
+                ..AppMirror::default()
+            },
         }
     }
 

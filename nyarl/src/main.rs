@@ -1,7 +1,13 @@
+//! nyarl TUI 前端：只负责启动/连接 nyarl-daemon、渲染与输入。
+//!
+//! 网络、加密、存储与应用状态机都在 `nyarl-daemon` 里；本进程把键鼠事件送过去，
+//! 把 daemon 回推的状态快照渲染出来。
+
 use nyarl::app::App;
+use nyarl::daemon::client::DaemonClient;
+use nyarl::ipc::mirror;
 use nyarl::store::config::AppConfig;
-use nyarl::store::storage::AppStorage;
-use nyarl::ui::term::{run_tui, TuiState};
+use nyarl::ui::term::{remote::run_tui_remote, TuiState};
 
 macro_rules! log {
     ($($arg:tt)*) => {{
@@ -77,185 +83,27 @@ fn main() {
         std::process::exit(2);
     }
 
-    log!("创建 Tokio 运行时...");
-    let rt = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(_e) => {
-            log!("致命错误: 无法创建 Tokio 运行时");
+    log!("连接 nyarl-daemon（端口 {port}）...");
+    let (mut client, snapshot) = match DaemonClient::connect_or_spawn(port) {
+        Ok(ready) => ready,
+        Err(e) => {
+            eprintln!("无法连接 nyarl-daemon：{e}");
+            log!("连接 nyarl-daemon 失败: {e}");
             std::process::exit(1);
         }
     };
-    log!("Tokio 运行时已就绪");
+    log!("nyarl-daemon 已连接");
 
-    log!("进入异步初始化...");
-    let gui_app = rt.block_on(async {
-        log!("[init] 加载配置...");
+    let mut app = App::new_remote(port);
+    let mut tui = TuiState::new();
+    mirror::apply(&snapshot, &mut app, &mut tui);
 
-        let data_dir = format!("./nyarl-data-{port}");
-        let tor_data_dir = std::path::Path::new(&data_dir).join("tor");
-
-        // 始终后台启动 Tor（不阻塞，失败不报错）
-        {
-            let bridge = if config.tor_bridge.is_empty() {
-                None
-            } else {
-                Some(config.tor_bridge.as_str())
-            };
-            let bridge_owned = bridge.map(std::borrow::ToOwned::to_owned);
-            tokio::spawn(async move {
-                match nyarl::network::tor::init_tor_client(bridge_owned.as_deref(), &tor_data_dir)
-                    .await
-                {
-                    Ok(()) => log!("[Tor] 就绪"),
-                    Err(e) => {
-                        log!("[Tor] 不可用: {} — 匿名开关将灰化", e);
-                        nyarl::store::config::TOR_FAILED
-                            .store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                }
-            });
-        }
-
-        log!("[init] 数据目录: {}", data_dir);
-        let storage = match AppStorage::open(&data_dir) {
-            Ok(s) => s,
-            Err(_e) => {
-                log!("[init] 无法打开存储");
-                std::process::exit(1);
-            }
-        };
-        log!("[init] 存储已打开");
-        let storage_arc = std::sync::Arc::new(storage);
-        let ipc_storage = storage_arc.clone();
-        nyarl::store::config::init_db(storage_arc.clone());
-
-        let (_dummy_tx, _dummy_rx) = tokio::sync::mpsc::unbounded_channel();
-        let rt_handle = tokio::runtime::Handle::current();
-        let app = App::new_minimal(
-            port,
-            storage_arc,
-            std::path::PathBuf::from(&data_dir),
-            _dummy_tx,
-            rt_handle,
-        );
-        log!("[init] 状态已创建");
-        (app, ipc_storage)
-    });
-
-    let (mut gui_app, ipc_storage) = gui_app;
-
-    // 启动 IPC 服务端（聊天子进程通信）
-    let ipc_result = {
-        let room_names: Vec<(String, String)> = gui_app
-            .room
-            .rooms
-            .iter()
-            .map(|(rid, name)| (hex::encode(rid), name.clone()))
-            .collect();
-        rt.block_on(nyarl::ipc::server::IpcServer::start_with_handler(
-            move |target: &str| -> (String, Vec<nyarl::app::Message>) {
-                let title = room_names
-                    .iter()
-                    .find(|(rid_hex, _)| rid_hex == target)
-                    .map_or_else(
-                        || {
-                            let short = if target.len() > 12 {
-                                &target[..12]
-                            } else {
-                                target
-                            };
-                            format!("Nyarl - {short}")
-                        },
-                        |(_, name)| format!("Nyarl - {name}"),
-                    );
-                let msgs = if target.len() == 64 {
-                    if let Ok(bytes) = hex::decode(target) {
-                        if bytes.len() == 32 {
-                            let mut arr = [0u8; 32];
-                            arr.copy_from_slice(&bytes);
-                            nyarl::store::history::load_room_messages(&ipc_storage, &arr)
-                                .unwrap_or_default()
-                        } else {
-                            vec![]
-                        }
-                    } else {
-                        vec![]
-                    }
-                } else {
-                    vec![]
-                };
-                nyarl::dlog!(
-                    "[IPC] on_hello target={} title={} msgs_count={}",
-                    target,
-                    title,
-                    msgs.len()
-                );
-                (title, msgs)
-            },
-        ))
-    };
-    match ipc_result {
-        Ok(ipc_server) => {
-            log!("[IPC] 服务端已启动，端口: {}", ipc_server.port);
-            gui_app.ipc_server = Some(ipc_server);
-        }
-        Err(e) => {
-            log!("[IPC] 服务端启动失败: {}", e);
-        }
-    }
-
-    log!("初始化完成，启动 TUI...");
-
-    let is_first = gui_app.auth.is_first;
-
-    // 直接启动 TUI，登录/引导由 TUI 负责
-    log!("启动终端界面...");
-    let _rt_guard = rt;
-
-    // 锁屏清理已移除：它只清 CACHED_KEY，而房间密钥、身份种子、已解密消息都还在内存，
-    // 不解密也不停止，给不出实际保护。真锁屏见审查报告待决项。
-
-    let mut tui_state = TuiState::new();
-
-    if is_first {
-        // First use: collect the mandatory application passphrase before the
-        // in-memory identity seed can be committed.
-        if let Err(e) = gui_app.prepare_first_use() {
-            gui_app.auth.passphrase_error = e;
-        }
-        tui_state.onboarding.onboarding_step = 1;
-        gui_app.auth.onboarding_step = 1;
-    } else {
-        let login_mode = gui_app
-            .storage
-            .as_ref()
-            .ok_or("storage unavailable")
-            .and_then(|storage| {
-                nyarl::auth::passphrase::login_mode(storage).map_err(|_| "login policy unavailable")
-            });
-        match login_mode {
-            Ok(nyarl::auth::passphrase::LoginMode::Passphrase) => {
-                log!("[main] waiting for passphrase authentication");
-                tui_state.login.show_login = true;
-            }
-            Ok(nyarl::auth::passphrase::LoginMode::UnsupportedLegacy) => {
-                gui_app.auth.passphrase_error =
-                    "Legacy identity profiles cannot be recovered or migrated".into();
-                tui_state.login.show_login = true;
-            }
-            Ok(nyarl::auth::passphrase::LoginMode::Uninitialized) | Err(_) => {
-                gui_app.auth.passphrase_error = "Login policy is unavailable".into();
-                tui_state.login.show_login = true;
-            }
-        }
-    }
-
-    match run_tui(&mut gui_app, &mut tui_state) {
+    match run_tui_remote(&mut client, &mut app, &mut tui) {
         Ok(()) => log!("终端正常退出"),
-        Err(e) => log!("终端错误: {}", e),
+        Err(e) => {
+            log!("终端错误: {e}");
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
     }
-    _rt_guard.block_on(nyarl::network::tor::shutdown_tor_client());
 }
