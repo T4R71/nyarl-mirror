@@ -5,6 +5,7 @@
 
 pub mod crypto;
 pub mod file;
+pub mod mailbox;
 pub mod manager;
 pub mod protocol;
 pub mod room;

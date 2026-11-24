@@ -803,6 +803,8 @@ const AUTH_SIGNATURE_LEN: usize = 64;
 pub(crate) enum RelayChannel {
     Manager,
     Room([u8; 32]),
+    /// 信箱链：与 manager / 任何房间连接不可互换，标签存取只能在这条链上做。
+    Mailbox,
 }
 
 impl RelayChannel {
@@ -815,6 +817,7 @@ impl RelayChannel {
                 out.extend_from_slice(&room_id);
                 out
             }
+            Self::Mailbox => vec![0x03],
         }
     }
 }

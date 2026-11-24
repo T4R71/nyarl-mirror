@@ -1,3 +1,4 @@
+pub mod mailbox;
 pub mod node;
 pub mod relay;
 pub mod secure;

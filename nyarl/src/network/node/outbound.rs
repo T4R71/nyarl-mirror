@@ -118,6 +118,19 @@ async fn handle_outbound_stream(
     let bundle = de_bundle(&bd_enc)?;
     let result = crate::crypto::handshake::initiate_handshake(&identity, &peer_pk, &bundle)?;
     crate::network::transport::send(&mut stream, &transport_key, &result.initial_message).await?;
+    // 信箱 PMK：必须在 root_key 被移进棘轮之前派生；两端用同一对 peer id。
+    let mailbox_pmk = crate::network::mailbox::derive_pmk(
+        &result.root_key,
+        &crate::network::relay::peer_id(&identity),
+        &pid,
+    )
+    .ok();
+    if let Some(pmk) = mailbox_pmk {
+        _ = event_tx.send(NetEvent::PeerMailboxPmk {
+            peer_id_hex: peer_id_hex.clone(),
+            pmk,
+        });
+    }
     let mut ratchet = RatchetState::new_with_role(
         result.root_key,
         result.chain_key,

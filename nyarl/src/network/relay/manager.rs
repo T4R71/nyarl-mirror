@@ -197,6 +197,24 @@ pub async fn run_manager(port: u16) -> Result<(), String> {
         cli_loop(cli_rooms, &cli_db, port, &cli_signing).await;
     });
 
+    // 信箱过期清理：按中继自身时钟的 1 小时桶整批删除，不逐条记时间。
+    let purge_db = Arc::clone(&db);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            let now_ms = match crate::room_protocol::unix_time_ms() {
+                Ok(now) => now,
+                Err(_) => continue,
+            };
+            let bucket = crate::network::mailbox::hour_bucket(now_ms);
+            match crate::network::relay::mailbox::purge_expired(&purge_db, bucket) {
+                Ok(0) => {}
+                Ok(removed) => eprintln!("[Manager] 已清理过期信箱条目 {removed} 条"),
+                Err(e) => eprintln!("[Manager] 信箱清理失败: {e}"),
+            }
+        }
+    });
+
     // 主循环
     loop {
         let (stream, addr) = listener.accept().await.map_err(|e| e.to_string())?;
@@ -227,6 +245,29 @@ pub async fn run_manager(port: u16) -> Result<(), String> {
                 }
                 Err(_) => {
                     eprintln!("[Manager] {addr} tls timeout");
+                    return;
+                }
+            };
+            // 连接意图：信箱连接握手前先发一个意图字节，其余连接读到首字节后原样回放。
+            let stream = match crate::network::relay::mailbox::read_channel_selector(stream).await {
+                Ok((is_mailbox, stream)) => {
+                    if is_mailbox {
+                        if let Err(e) = crate::network::relay::mailbox::serve_mailbox_connection(
+                            stream,
+                            &dispatch_db,
+                            &dispatch_signing,
+                        )
+                        .await
+                        {
+                            // 信箱路径不记来源地址、不写访问日志：只留不绑定连接的错误摘要
+                            eprintln!("[Manager] mailbox connection closed: {e}");
+                        }
+                        return;
+                    }
+                    stream
+                }
+                Err(e) => {
+                    eprintln!("[Manager] {addr} {e}");
                     return;
                 }
             };
@@ -300,6 +341,19 @@ async fn dispatch_manager(
         }
         CMD_ROOM_JOIN => {
             handle_query_room(&mut stream, &tk, payload, &state.rooms, tls_fingerprint).await?;
+        }
+        // 信箱命令：只存字节，不写访日志、不记来源地址
+        CMD_MAILBOX_PUT | CMD_MAILBOX_FETCH | CMD_MAILBOX_ACK => {
+            crate::network::relay::mailbox::serve_mailbox_commands(
+                stream,
+                tk,
+                full_frame,
+                &handshake.peer_signing_key,
+                db,
+            )
+            .await
+            .map_err(|_| "mailbox command rejected".to_owned())?;
+            return Ok(());
         }
         _ => {
             transport::send(&mut stream, &tk, &[STATUS_ERR])

@@ -303,6 +303,11 @@ pub enum NetEvent {
         from: String,
         endpoints: Vec<(String, [u8; 32])>,
     },
+    /// 1v1 握手派生出的信箱密钥：由 app 持久化，重启后按 peer 读回。
+    PeerMailboxPmk {
+        peer_id_hex: String,
+        pmk: [u8; 32],
+    },
 }
 
 #[derive(Debug)]
@@ -394,7 +399,37 @@ pub enum NetCmd {
         /// 要写进邀请码的可达地址；节点会把每条绑定到自己的 peer_id
         endpoints: Vec<String>,
     },
+    /// 信箱投递：把已端到端加密的明文按标签写到中继（对端离线时用）。
+    ///
+    /// PMK 由 app 从持久化存储取出后随命令传入，节点不落盘密钥。
+    MailboxSend {
+        peer_id_hex: String,
+        pmk: [u8; 32],
+        /// 与对端共享的房间：决定中继信任锚（长期签名公钥）
+        room_id: [u8; 32],
+        relay_addr: String,
+        tls_fingerprint: Fingerprint,
+        plaintext: Vec<u8>,
+        use_tor: bool,
+    },
+    /// 信箱拉取：按标签取回对端发给本机的密文，取回后立即 ACK。
+    MailboxPoll {
+        peer_id_hex: String,
+        pmk: [u8; 32],
+        room_id: [u8; 32],
+        relay_addr: String,
+        tls_fingerprint: Fingerprint,
+        use_tor: bool,
+    },
 }
 
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
+
+/// 把一条用户消息编码成会话载荷。
+///
+/// 信箱投递与在线会话用同一份格式，收端走同一条分发路径。
+#[must_use]
+pub(crate) fn encode_user_payload(msg: &UserMsg) -> Vec<u8> {
+    super::wire::encode_user_msg(msg)
+}

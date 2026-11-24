@@ -69,6 +69,21 @@ pub(crate) fn send_or_queue_peer_message(
     } else {
         msg
     };
+    // 对端离线：先按标签投递到中继（保留 23-24 小时），投不进去才落本地队列。
+    let deposit_result = crate::app::mailbox_flow::deposit(app, &peer_id_hex, &pending);
+    match deposit_result {
+        Ok(()) => return true,
+        Err(reason) => {
+            // 同一个对端只提示一次，避免每条消息都刷屏
+            if crate::app::mailbox_flow::notice_once(&reason) {
+                app.add_msg(
+                    MsgDir::System,
+                    "",
+                    &format!("离线投递不可用：{reason}；消息先存在本机队列，对端上线后重试"),
+                );
+            }
+        }
+    }
     if app.room.pending_peer_messages.len() >= 256 {
         app.room.pending_peer_messages.remove(0);
     }
@@ -248,6 +263,15 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
                 &app.net.peer_id_hex
             };
             app.net.status_text = crate::ui::l10n::tr_fmt2("port_peerid", &p, &short_id);
+            // 重启后继续按已持久化的 PMK 补拉信箱：不依赖对端先上线
+            let polled = crate::app::mailbox_flow::poll_all_known(app);
+            if polled > 0 {
+                app.add_msg(
+                    MsgDir::System,
+                    "",
+                    &format!("按已保存的信箱密钥向 {polled} 个对端补拉离线消息"),
+                );
+            }
         }
         NetEvent::Connected { addr } => {
             app.add_msg(
@@ -413,6 +437,21 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
         NetEvent::Message { from, text } => {
             let sender: String = from.chars().take(16).collect();
             app.add_msg(MsgDir::Received, &sender, &text);
+            // 先拉后继续：对端在线了，把它在离线期间写进信箱的行取回来
+            _ = crate::app::mailbox_flow::poll_throttled(app, &from);
+        }
+        NetEvent::PeerMailboxPmk { peer_id_hex, pmk } => {
+            match crate::app::mailbox_flow::store_pmk(app, &peer_id_hex, &pmk) {
+                Ok(()) => {
+                    // 刚拿到信箱密钥：开始收这个对端的离线消息
+                    _ = crate::app::mailbox_flow::poll_throttled(app, &peer_id_hex);
+                }
+                Err(e) => app.add_msg(
+                    MsgDir::System,
+                    "",
+                    &format!("信箱密钥保存失败（重启后需重新握手才能收离线消息）：{e}"),
+                ),
+            }
         }
         NetEvent::FileStartRx {
             from,

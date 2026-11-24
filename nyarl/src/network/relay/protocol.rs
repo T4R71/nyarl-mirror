@@ -16,6 +16,12 @@ pub const CMD_FILE_RESUME: u8 = 0x1B;
 pub const CMD_FILE_DELETE: u8 = 0x1C;
 pub const CMD_INVITE_GEN: u8 = 0x1D;
 pub const CMD_INVITE_REVOKE: u8 = 0x1E;
+/// 信箱投递（同一段密文可携带多个标签）
+pub const CMD_MAILBOX_PUT: u8 = 0x20;
+/// 信箱拉取（按标签取回，不删除）
+pub const CMD_MAILBOX_FETCH: u8 = 0x21;
+/// 信箱 ACK（按标签 + nonce 删除）
+pub const CMD_MAILBOX_ACK: u8 = 0x22;
 
 /// Authenticated live-room stream envelope marker and version.
 pub(crate) const ROOM_STREAM_MAGIC: &[u8; 8] = b"NYARLRS1";
