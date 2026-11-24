@@ -67,6 +67,7 @@ pub fn create_room(
             let genesis = match DevelopmentRoomGenesisCore::new(
                 rid,
                 capability.relay_tls_fingerprint,
+                capability.relay_signing_public_key,
                 transport_policy,
                 state.room_auth_public_key(),
             )

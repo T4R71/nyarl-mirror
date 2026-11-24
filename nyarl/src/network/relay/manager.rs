@@ -7,7 +7,8 @@
 //! - CLI 管理界面
 
 use crate::network::relay::crypto::{
-    derive_relay_key, relay_decrypt, relay_ecd_h, relay_encrypt, RelayDb,
+    derive_relay_key, relay_auth_handshake, relay_decrypt, relay_encrypt, HandshakeRole,
+    RelayChannel, RelayDb, RelaySigningIdentity, RELAY_SIGNING_KEY_FILE,
 };
 use crate::network::relay::protocol::*;
 use crate::network::relay::room::{RoomProcessAuthorization, ROOM_PROCESS_READY_LINE};
@@ -166,6 +167,14 @@ pub async fn run_manager(port: u16) -> Result<(), String> {
         "[Manager] TLS fingerprint {}",
         crate::network::tls::format_fingerprint_hex(&tls_identity.fingerprint())
     );
+    // 与 TLS 身份同目录；内层握手的长期密钥，公钥写进 genesis 与邀请码。
+    let signing_identity = Arc::new(RelaySigningIdentity::load_or_generate(
+        RELAY_SIGNING_KEY_FILE,
+    )?);
+    eprintln!(
+        "[Manager] relay signing public key {}",
+        hex::encode(signing_identity.public_key())
+    );
 
     let db = Arc::new(RelayDb::open("relay-manager-data/fjall_db")?);
 
@@ -183,8 +192,9 @@ pub async fn run_manager(port: u16) -> Result<(), String> {
     // 启动 CLI
     let cli_rooms = rooms.clone();
     let cli_db = Arc::clone(&db);
+    let cli_signing = Arc::clone(&signing_identity);
     tokio::spawn(async move {
-        cli_loop(cli_rooms, &cli_db, port).await;
+        cli_loop(cli_rooms, &cli_db, port, &cli_signing).await;
     });
 
     // 主循环
@@ -201,6 +211,7 @@ pub async fn run_manager(port: u16) -> Result<(), String> {
         let dispatch_state = Arc::clone(&state);
         let dispatch_db = Arc::clone(&db);
         let tls_identity = Arc::clone(&tls_identity);
+        let dispatch_signing = Arc::clone(&signing_identity);
         tokio::spawn(async move {
             let _permit = permit;
             let stream = match tokio::time::timeout(
@@ -226,6 +237,7 @@ pub async fn run_manager(port: u16) -> Result<(), String> {
                 room_port_base,
                 port,
                 tls_identity.fingerprint(),
+                &dispatch_signing,
             )
             .await
             {
@@ -242,12 +254,21 @@ async fn dispatch_manager(
     room_port_base: u16,
     manager_port: u16,
     tls_fingerprint: [u8; 32],
+    signing: &RelaySigningIdentity,
 ) -> Result<(), String> {
-    let tk = transport::Channel::server(
-        &tokio::time::timeout(CONNECTION_HANDSHAKE_TIMEOUT, relay_ecd_h(&mut stream))
-            .await
-            .map_err(|_| "manager ECDH timeout".to_owned())??,
-    );
+    let handshake = tokio::time::timeout(
+        CONNECTION_HANDSHAKE_TIMEOUT,
+        relay_auth_handshake(
+            &mut stream,
+            HandshakeRole::Server {
+                identity: signing,
+                channel: RelayChannel::Manager,
+            },
+        ),
+    )
+    .await
+    .map_err(|_| "manager handshake timeout".to_owned())??;
+    let tk = transport::Channel::server(&handshake.transport_key);
 
     let full_frame =
         match tokio::time::timeout(FIRST_FRAME_TIMEOUT, transport::recv(&mut stream, &tk)).await {
@@ -259,6 +280,8 @@ async fn dispatch_manager(
 
     let cmd = *full_frame.first().ok_or("empty frame")?;
     let payload = full_frame.get(1..).unwrap_or(&[]);
+    // 命令里声称的 peer_id / identity_pk 必须等于握手验证过的客户端静态公钥。
+    bind_authenticated_peer(cmd, payload, &handshake.peer_signing_key)?;
 
     match cmd {
         CMD_ROOM_CREATE => {
@@ -271,6 +294,7 @@ async fn dispatch_manager(
                 room_port_base,
                 manager_port,
                 tls_fingerprint,
+                signing,
             )
             .await?;
         }
@@ -297,6 +321,7 @@ async fn handle_create_room(
     room_port_base: u16,
     manager_port: u16,
     tls_fingerprint: [u8; 32],
+    signing: &RelaySigningIdentity,
 ) -> Result<(), String> {
     let request = parse_room_create_wire(payload)?;
     let my_id = request.peer_id;
@@ -314,6 +339,9 @@ async fn handle_create_room(
         || genesis.core.room_id != room_id
         || genesis.core.relay_tls_fingerprint != capability.relay_tls_fingerprint
         || genesis.core.transport_policy != capability.transport_policy
+        // 能力与 genesis 必须指名本中继的长期签名公钥。
+        || capability.relay_signing_public_key != signing.public_key()
+        || genesis.core.relay_signing_public_key != capability.relay_signing_public_key
     {
         transport::send(stream, tk, &[STATUS_ERR])
             .await
@@ -695,7 +723,12 @@ async fn wait_for_room_ready(child: &mut std::process::Child) -> Result<(), Stri
 
 // ── CLI ──
 
-async fn cli_loop(rooms: Arc<Mutex<HashMap<[u8; 32], RoomInfo>>>, db: &RelayDb, port: u16) {
+async fn cli_loop(
+    rooms: Arc<Mutex<HashMap<[u8; 32], RoomInfo>>>,
+    db: &RelayDb,
+    port: u16,
+    signing: &RelaySigningIdentity,
+) {
     let tls_fingerprint = match load_relay_tls_identity() {
         Ok(identity) => identity.fingerprint(),
         Err(error) => {
@@ -770,6 +803,7 @@ async fn cli_loop(rooms: Arc<Mutex<HashMap<[u8; 32], RoomInfo>>>, db: &RelayDb, 
                                     relay_port: port,
                                     relay_tls_fingerprint: tls_fingerprint,
                                     transport_policy: TransportPolicy::DirectLocalOnly,
+                                    relay_signing_public_key: signing.public_key(),
                                     issued_at_ms,
                                     expires_at_ms,
                                     token,
@@ -794,6 +828,7 @@ async fn cli_loop(rooms: Arc<Mutex<HashMap<[u8; 32], RoomInfo>>>, db: &RelayDb, 
                                     &capability.relay_host,
                                     capability.relay_port,
                                     &capability.relay_tls_fingerprint,
+                                    &capability.relay_signing_public_key,
                                     capability.transport_policy,
                                     capability.issued_at_ms,
                                     &capability.token,

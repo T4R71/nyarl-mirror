@@ -1,6 +1,6 @@
 //! relay — 群聊房间服务 + 加密 mailbox
 //!
-//! TLS pinned 外层连接 + 内层 `relay_ecd_h` 与 XChaCha20-Poly1305 帧。
+//! TLS pinned 外层连接 + 内层 `relay_auth_handshake` 与 XChaCha20-Poly1305 帧。
 //! 持久化使用 fjall 并通过 `sealed_box` 加密敏感数据。
 
 pub mod crypto;
@@ -9,7 +9,10 @@ pub mod manager;
 pub mod protocol;
 pub mod room;
 
-pub(crate) use crypto::{relay_decrypt_recv, relay_ecd_h, relay_encrypt_send};
+pub(crate) use crypto::{
+    relay_auth_handshake, relay_decrypt_recv, relay_encrypt_send, HandshakeRole, RelayChannel,
+};
+pub(crate) use crypto::{RelaySigningIdentity, RELAY_SIGNING_KEY_FILE};
 pub use manager::run_manager;
 
 use crate::crypto::identity::Identity;
@@ -20,6 +23,7 @@ use crate::network::tls::{
 use crate::room_protocol::{
     DevelopmentRoomCreateCapability, DevelopmentRoomInviteCore, SignedDevelopmentRoomGenesis,
 };
+use tokio::io::{AsyncRead, AsyncWrite};
 
 /// 文件上传元数据（用于减少 `relay_file_upload_init` 参数数量）
 pub struct FileUploadMeta<'a> {
@@ -35,6 +39,8 @@ pub struct RelayCtx<'a> {
     pub tls_fingerprint: Fingerprint,
     pub my_id: &'a [u8; 32],
     pub room_id: &'a [u8; 32],
+    /// 房间的 relay 长期签名公钥，建房/入房时从 genesis 固定。
+    pub relay_signing_public_key: &'a [u8; 32],
 }
 
 pub(crate) fn relay_tls_cert_paths() -> (&'static str, &'static str) {
@@ -93,6 +99,27 @@ fn format_relay_endpoint(host: &str, port: u16) -> String {
     } else {
         format!("{host}:{port}")
     }
+}
+
+/// 客户端侧认证握手：只有拿到 `expected_relay_key` 作为信任锚才发起连接。
+pub(crate) async fn client_handshake<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
+    stream: &mut S,
+    identity: &Identity,
+    expected_relay_key: &[u8; 32],
+    channel: RelayChannel,
+) -> Result<crate::network::transport::Channel, String> {
+    let handshake = relay_auth_handshake(
+        stream,
+        HandshakeRole::Client {
+            identity,
+            expected_relay_key,
+            channel,
+        },
+    )
+    .await?;
+    Ok(crate::network::transport::Channel::client(
+        &handshake.transport_key,
+    ))
 }
 
 fn relay_signature(identity: &Identity, cmd: u8, parts: &[&[u8]]) -> [u8; 64] {
@@ -229,7 +256,13 @@ pub async fn relay_create_room(
         let mut mgr_stream = connect_relay_tls(relay_host, relay_port, use_tor, tls_fingerprint)
             .await
             .map_err(|e| format!("manager connect: {e}"))?;
-        let tk = crate::network::transport::Channel::client(&relay_ecd_h(&mut mgr_stream).await?);
+        let tk = client_handshake(
+            &mut mgr_stream,
+            identity,
+            &genesis.core.relay_signing_public_key,
+            RelayChannel::Manager,
+        )
+        .await?;
         relay_encrypt_send(&mut mgr_stream, &tk, &header).await?;
         let ok = relay_decrypt_recv(&mut mgr_stream, &tk).await?;
         if ok.first() != Some(&0x00) {
@@ -258,7 +291,13 @@ pub async fn relay_create_room(
     let mut room_stream = connect_relay_tls(relay_host, room_port, use_tor, tls_fingerprint)
         .await
         .map_err(|e| format!("room connect: {e}"))?;
-    let tk = crate::network::transport::Channel::client(&relay_ecd_h(&mut room_stream).await?);
+    let tk = client_handshake(
+        &mut room_stream,
+        identity,
+        &genesis.core.relay_signing_public_key,
+        RelayChannel::Room(*room_id),
+    )
+    .await?;
     relay_encrypt_send(&mut room_stream, &tk, &header).await?;
     let ok = relay_decrypt_recv(&mut room_stream, &tk).await?;
     if ok.first() != Some(&0x00) {
@@ -337,7 +376,13 @@ pub async fn relay_join_room(
         let mut mgr_stream = connect_relay_tls(relay_host, relay_port, use_tor, tls_fingerprint)
             .await
             .map_err(|e| format!("manager connect: {e}"))?;
-        let tk = crate::network::transport::Channel::client(&relay_ecd_h(&mut mgr_stream).await?);
+        let tk = client_handshake(
+            &mut mgr_stream,
+            identity,
+            &genesis.core.relay_signing_public_key,
+            RelayChannel::Manager,
+        )
+        .await?;
         relay_encrypt_send(&mut mgr_stream, &tk, &header).await?;
         let ok = relay_decrypt_recv(&mut mgr_stream, &tk).await?;
         if ok.first() != Some(&0x00) {
@@ -366,7 +411,13 @@ pub async fn relay_join_room(
     let mut room_stream = connect_relay_tls(relay_host, room_port, use_tor, tls_fingerprint)
         .await
         .map_err(|e| format!("room connect: {e}"))?;
-    let tk = crate::network::transport::Channel::client(&relay_ecd_h(&mut room_stream).await?);
+    let tk = client_handshake(
+        &mut room_stream,
+        identity,
+        &genesis.core.relay_signing_public_key,
+        RelayChannel::Room(*room_id),
+    )
+    .await?;
     relay_encrypt_send(&mut room_stream, &tk, &header).await?;
     let ok = relay_decrypt_recv(&mut room_stream, &tk).await?;
     if ok.first() != Some(&0x00) {
@@ -415,6 +466,7 @@ pub async fn relay_join_room(
 pub async fn relay_rejoin_room(
     room_endpoint: &str,
     tls_fingerprint: Fingerprint,
+    relay_signing_public_key: &[u8; 32],
     my_id: &[u8; 32],
     room_id: &[u8; 32],
     identity_pk: &[u8; 32],
@@ -443,7 +495,13 @@ pub async fn relay_rejoin_room(
     let (host, port) = crate::network::tor::parse_host_port(room_endpoint)
         .map_err(|e| format!("room endpoint parse: {e}"))?;
     let mut room_stream = connect_relay_tls(host, port, use_tor, tls_fingerprint).await?;
-    let tk = crate::network::transport::Channel::client(&relay_ecd_h(&mut room_stream).await?);
+    let tk = client_handshake(
+        &mut room_stream,
+        identity,
+        relay_signing_public_key,
+        RelayChannel::Room(*room_id),
+    )
+    .await?;
     relay_encrypt_send(&mut room_stream, &tk, &header).await?;
     let ok = relay_decrypt_recv(&mut room_stream, &tk).await?;
     if ok.first() != Some(&protocol::STATUS_OK) || ok.len() < 67 {
@@ -483,6 +541,7 @@ pub async fn relay_rejoin_room(
 pub async fn relay_send_room_msg(
     relay_addr: &str,
     tls_fingerprint: Fingerprint,
+    relay_signing_public_key: &[u8; 32],
     sender: &[u8; 32],
     room_id: &[u8; 32],
     data: &[u8],
@@ -492,7 +551,13 @@ pub async fn relay_send_room_msg(
     let (host, port) = crate::network::tor::parse_host_port(relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
     let mut stream = connect_relay_tls(host, port, use_tor, tls_fingerprint).await?;
-    let tk = crate::network::transport::Channel::client(&relay_ecd_h(&mut stream).await?);
+    let tk = client_handshake(
+        &mut stream,
+        identity,
+        relay_signing_public_key,
+        RelayChannel::Room(*room_id),
+    )
+    .await?;
     let mut header = vec![0x12u8];
     header.extend_from_slice(sender);
     header.extend_from_slice(room_id);
@@ -533,7 +598,13 @@ pub async fn relay_file_upload_init(
     let (host, port) = crate::network::tor::parse_host_port(ctx.relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
     let mut stream = connect_relay_tls(host, port, use_tor, ctx.tls_fingerprint).await?;
-    let tk = crate::network::transport::Channel::client(&relay_ecd_h(&mut stream).await?);
+    let tk = client_handshake(
+        &mut stream,
+        identity,
+        ctx.relay_signing_public_key,
+        RelayChannel::Room(*ctx.room_id),
+    )
+    .await?;
     let mut header = vec![0x13u8];
     header.extend_from_slice(ctx.my_id);
     header.extend_from_slice(ctx.room_id);
@@ -589,7 +660,13 @@ pub async fn relay_file_upload_data(
     let (host, port) = crate::network::tor::parse_host_port(ctx.relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
     let mut stream = connect_relay_tls(host, port, use_tor, ctx.tls_fingerprint).await?;
-    let tk = crate::network::transport::Channel::client(&relay_ecd_h(&mut stream).await?);
+    let tk = client_handshake(
+        &mut stream,
+        identity,
+        ctx.relay_signing_public_key,
+        RelayChannel::Room(*ctx.room_id),
+    )
+    .await?;
     let mut header = vec![0x14u8];
     header.extend_from_slice(ctx.my_id);
     header.extend_from_slice(ctx.room_id);
@@ -617,6 +694,7 @@ pub async fn relay_file_upload_data(
 pub async fn relay_file_upload_done(
     relay_addr: &str,
     tls_fingerprint: Fingerprint,
+    relay_signing_public_key: &[u8; 32],
     my_id: &[u8; 32],
     room_id: &[u8; 32],
     file_id: &[u8; 16],
@@ -626,7 +704,13 @@ pub async fn relay_file_upload_done(
     let (host, port) = crate::network::tor::parse_host_port(relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
     let mut stream = connect_relay_tls(host, port, use_tor, tls_fingerprint).await?;
-    let tk = crate::network::transport::Channel::client(&relay_ecd_h(&mut stream).await?);
+    let tk = client_handshake(
+        &mut stream,
+        identity,
+        relay_signing_public_key,
+        RelayChannel::Room(*room_id),
+    )
+    .await?;
     let mut header = vec![0x15u8];
     header.extend_from_slice(my_id);
     header.extend_from_slice(room_id);
@@ -654,6 +738,7 @@ pub async fn relay_file_upload_done(
 pub async fn relay_file_list(
     relay_addr: &str,
     tls_fingerprint: Fingerprint,
+    relay_signing_public_key: &[u8; 32],
     my_id: &[u8; 32],
     room_id: &[u8; 32],
     identity: &Identity,
@@ -662,7 +747,13 @@ pub async fn relay_file_list(
     let (host, port) = crate::network::tor::parse_host_port(relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
     let mut stream = connect_relay_tls(host, port, use_tor, tls_fingerprint).await?;
-    let tk = crate::network::transport::Channel::client(&relay_ecd_h(&mut stream).await?);
+    let tk = client_handshake(
+        &mut stream,
+        identity,
+        relay_signing_public_key,
+        RelayChannel::Room(*room_id),
+    )
+    .await?;
     let mut header = vec![0x16u8];
     header.extend_from_slice(my_id);
     header.extend_from_slice(room_id);
@@ -699,6 +790,7 @@ pub async fn relay_file_list(
 pub async fn relay_file_download(
     relay_addr: &str,
     tls_fingerprint: Fingerprint,
+    relay_signing_public_key: &[u8; 32],
     my_id: &[u8; 32],
     room_id: &[u8; 32],
     file_id: &[u8; 16],
@@ -709,7 +801,13 @@ pub async fn relay_file_download(
     let (host, port) = crate::network::tor::parse_host_port(relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
     let mut stream = connect_relay_tls(host, port, use_tor, tls_fingerprint).await?;
-    let tk = crate::network::transport::Channel::client(&relay_ecd_h(&mut stream).await?);
+    let tk = client_handshake(
+        &mut stream,
+        identity,
+        relay_signing_public_key,
+        RelayChannel::Room(*room_id),
+    )
+    .await?;
     let mut header = vec![0x17u8];
     header.extend_from_slice(my_id);
     header.extend_from_slice(room_id);
@@ -739,6 +837,7 @@ pub async fn relay_file_download(
 pub async fn relay_file_resume(
     relay_addr: &str,
     tls_fingerprint: Fingerprint,
+    relay_signing_public_key: &[u8; 32],
     my_id: &[u8; 32],
     room_id: &[u8; 32],
     file_id: &[u8; 16],
@@ -748,7 +847,13 @@ pub async fn relay_file_resume(
     let (host, port) = crate::network::tor::parse_host_port(relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
     let mut stream = connect_relay_tls(host, port, use_tor, tls_fingerprint).await?;
-    let tk = crate::network::transport::Channel::client(&relay_ecd_h(&mut stream).await?);
+    let tk = client_handshake(
+        &mut stream,
+        identity,
+        relay_signing_public_key,
+        RelayChannel::Room(*room_id),
+    )
+    .await?;
     let mut header = vec![0x1Bu8];
     header.extend_from_slice(my_id);
     header.extend_from_slice(room_id);
@@ -793,6 +898,7 @@ pub async fn relay_file_resume(
 pub async fn relay_file_delete(
     relay_addr: &str,
     tls_fingerprint: Fingerprint,
+    relay_signing_public_key: &[u8; 32],
     my_id: &[u8; 32],
     room_id: &[u8; 32],
     file_id: &[u8; 16],
@@ -802,7 +908,13 @@ pub async fn relay_file_delete(
     let (host, port) = crate::network::tor::parse_host_port(relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
     let mut stream = connect_relay_tls(host, port, use_tor, tls_fingerprint).await?;
-    let tk = crate::network::transport::Channel::client(&relay_ecd_h(&mut stream).await?);
+    let tk = client_handshake(
+        &mut stream,
+        identity,
+        relay_signing_public_key,
+        RelayChannel::Room(*room_id),
+    )
+    .await?;
     let sig_payload = {
         let mut s = Vec::new();
         s.extend_from_slice(file_id);
@@ -830,6 +942,7 @@ pub async fn relay_file_delete(
 pub async fn relay_config_update(
     relay_addr: &str,
     tls_fingerprint: Fingerprint,
+    relay_signing_public_key: &[u8; 32],
     my_id: &[u8; 32],
     room_id: &[u8; 32],
     config_json: &str,
@@ -839,7 +952,13 @@ pub async fn relay_config_update(
     let (host, port) = crate::network::tor::parse_host_port(relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
     let mut stream = connect_relay_tls(host, port, use_tor, tls_fingerprint).await?;
-    let tk = crate::network::transport::Channel::client(&relay_ecd_h(&mut stream).await?);
+    let tk = client_handshake(
+        &mut stream,
+        identity,
+        relay_signing_public_key,
+        RelayChannel::Room(*room_id),
+    )
+    .await?;
     let config_bytes = config_json.as_bytes();
     let mut sig_payload = Vec::new();
     sig_payload.extend_from_slice(room_id);
@@ -882,7 +1001,13 @@ pub async fn relay_generate_room_invite_core(
     let (room_host, room_port) = crate::network::tor::parse_host_port(room_endpoint)
         .map_err(|e| format!("relay parse: {e}"))?;
     let mut stream = connect_relay_tls(room_host, room_port, use_tor, tls_fingerprint).await?;
-    let tk = crate::network::transport::Channel::client(&relay_ecd_h(&mut stream).await?);
+    let tk = client_handshake(
+        &mut stream,
+        identity,
+        &genesis.core.relay_signing_public_key,
+        RelayChannel::Room(*room_id),
+    )
+    .await?;
     let sig = relay_signature(
         identity,
         protocol::CMD_INVITE_GEN,

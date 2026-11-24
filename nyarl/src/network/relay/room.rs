@@ -1108,6 +1108,16 @@ async fn run_room_process_with_identity(
         "[RoomProcess] TLS fingerprint {}",
         crate::network::tls::format_fingerprint_hex(&tls_identity.fingerprint())
     );
+    // 只读 manager 已生成的长期签名密钥；缺失即退出，不在子进程里另生成一份。
+    let signing_identity = match crate::network::relay::RelaySigningIdentity::load(
+        crate::network::relay::RELAY_SIGNING_KEY_FILE,
+    ) {
+        Ok(identity) => Arc::new(identity),
+        Err(e) => {
+            eprintln!("[RoomProcess] relay 签名身份加载失败: {e}");
+            return;
+        }
+    };
     if signal_ready {
         #[cfg(debug_assertions)]
         if let Ok(delay_ms) = std::env::var("NYARL_TEST_ROOM_READY_DELAY_MS") {
@@ -1146,6 +1156,7 @@ async fn run_room_process_with_identity(
         let db = db.clone();
         let tk_rk = rk;
         let tls_identity = Arc::clone(&tls_identity);
+        let signing = Arc::clone(&signing_identity);
 
         tokio::spawn(async move {
             let _permit = permit;
@@ -1165,7 +1176,7 @@ async fn run_room_process_with_identity(
                     return;
                 }
             };
-            if let Err(e) = dispatch_room(stream, rooms, &db, &tk_rk).await {
+            if let Err(e) = dispatch_room(stream, rooms, &db, &tk_rk, &signing, room_id).await {
                 eprintln!("[RoomProcess] {addr} err: {e}");
             }
         });
@@ -1178,15 +1189,22 @@ async fn dispatch_room(
     rooms: RoomRegistry,
     db: &RelayDb,
     rk: &[u8; 32],
+    signing: &crate::network::relay::RelaySigningIdentity,
+    room_id: [u8; 32],
 ) -> Result<(), String> {
-    let tk = transport::Channel::server(
-        &tokio::time::timeout(
-            CONNECTION_HANDSHAKE_TIMEOUT,
-            crate::network::relay::crypto::relay_ecd_h(&mut stream),
-        )
-        .await
-        .map_err(|_| "room ECDH timeout".to_owned())??,
-    );
+    let handshake = tokio::time::timeout(
+        CONNECTION_HANDSHAKE_TIMEOUT,
+        crate::network::relay::relay_auth_handshake(
+            &mut stream,
+            crate::network::relay::HandshakeRole::Server {
+                identity: signing,
+                channel: crate::network::relay::RelayChannel::Room(room_id),
+            },
+        ),
+    )
+    .await
+    .map_err(|_| "room handshake timeout".to_owned())??;
+    let tk = transport::Channel::server(&handshake.transport_key);
 
     let full_frame = tokio::time::timeout(FIRST_FRAME_TIMEOUT, transport::recv(&mut stream, &tk))
         .await
@@ -1198,6 +1216,8 @@ async fn dispatch_room(
 
     let cmd = *full_frame.first().ok_or("empty frame")?;
     let payload = full_frame.get(1..).unwrap_or(&[]);
+    // 命令里声称的 peer_id 必须等于握手验证过的客户端静态公钥。
+    bind_authenticated_peer(cmd, payload, &handshake.peer_signing_key)?;
 
     match cmd {
         CMD_ROOM_CREATE => {
@@ -1301,6 +1321,9 @@ mod tests {
         let core = crate::room_protocol::DevelopmentRoomGenesisCore::new(
             room_id,
             [0x31; 32],
+            ed25519_dalek::SigningKey::from_bytes(&[0x41; 32])
+                .verifying_key()
+                .to_bytes(),
             crate::store::config::TransportPolicy::DirectLocalOnly,
             signer.verifying_key().to_bytes(),
         )

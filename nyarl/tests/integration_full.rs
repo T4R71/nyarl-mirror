@@ -116,11 +116,13 @@ fn read_log(path: &Path) -> String {
 fn test_genesis(
     room_id: [u8; 32],
     fingerprint: [u8; 32],
+    relay_signing_public_key: [u8; 32],
 ) -> SignedDevelopmentRoomGenesis {
     let signer = ed25519_dalek::SigningKey::from_bytes(&[0x61; 32]);
     let core = DevelopmentRoomGenesisCore::new(
         room_id,
         fingerprint,
+        relay_signing_public_key,
         TransportPolicy::DirectLocalOnly,
         signer.verifying_key().to_bytes(),
     )
@@ -132,6 +134,7 @@ async fn run_relay_scenario(
     root: &Path,
     manager_port: u16,
     capability: DevelopmentRoomCreateCapability,
+    relay_signing_public_key: [u8; 32],
 ) -> Result<(), String> {
     let cert_path = root.join("relay-manager-data/tls-cert.der");
     wait_for_file(&cert_path).await?;
@@ -147,7 +150,7 @@ async fn run_relay_scenario(
     let identity_pk = *identity.verifying_key.as_bytes();
     let room_id = rand::random::<[u8; 32]>();
     let relay_addr = format!("127.0.0.1:{manager_port}");
-    let room_genesis = test_genesis(room_id, fingerprint);
+    let room_genesis = test_genesis(room_id, fingerprint, relay_signing_public_key);
 
     let wrong_pin = tokio::time::timeout(
         Duration::from_secs(5),
@@ -192,7 +195,7 @@ async fn run_relay_scenario(
     drop(stream);
 
     let second_room_id = rand::random::<[u8; 32]>();
-    let second_genesis = test_genesis(second_room_id, fingerprint);
+    let second_genesis = test_genesis(second_room_id, fingerprint, relay_signing_public_key);
     let reused_token = tokio::time::timeout(
         Duration::from_secs(5),
         nyarl::network::relay::relay_create_room(
@@ -232,12 +235,22 @@ async fn manager_uses_pinned_tls_and_authorized_room_creation() {
     )
     .expect("create relay TLS identity");
     let create_token = [0x42; 16];
+    // 预置中继长期签名密钥：capability 必须携带它的公钥，manager 只读取不重生成。
+    let signing_seed = [0x5a_u8; 32];
+    let signing_dir = root.join("relay-manager-data");
+    std::fs::create_dir_all(&signing_dir).expect("create relay data dir");
+    std::fs::write(signing_dir.join("relay-signing-key.bin"), signing_seed)
+        .expect("seed relay signing key");
+    let relay_signing_public_key = ed25519_dalek::SigningKey::from_bytes(&signing_seed)
+        .verifying_key()
+        .to_bytes();
     let issued_at_ms = nyarl::room_protocol::unix_time_ms().expect("read wall clock");
     let capability = DevelopmentRoomCreateCapability {
         relay_host: "127.0.0.1".to_owned(),
         relay_port: manager_port,
         relay_tls_fingerprint: tls_identity.fingerprint(),
         transport_policy: TransportPolicy::DirectLocalOnly,
+        relay_signing_public_key,
         issued_at_ms,
         expires_at_ms: issued_at_ms + DEVELOPMENT_CREATE_CAPABILITY_TTL_MS,
         token: create_token,
@@ -272,7 +285,7 @@ async fn manager_uses_pinned_tls_and_authorized_room_creation() {
     let result =
         tokio::time::timeout(
             SCENARIO_TIMEOUT,
-            run_relay_scenario(root, manager_port, capability),
+            run_relay_scenario(root, manager_port, capability, relay_signing_public_key),
         )
         .await;
     manager.stop();

@@ -17,6 +17,8 @@ use fjall::{KeyspaceCreateOptions, OptimisticTxDatabase, OptimisticTxKeyspace, R
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq as _;
 use x25519_dalek;
+use ed25519_dalek::Signer as _;
+use zeroize::Zeroize as _;
 
 use super::protocol::KEY_FILE;
 
@@ -723,31 +725,290 @@ pub(super) fn room_history_cleanup(db: &RelayDb, key: &[u8], ttl_secs: u64) {
     }
 }
 
+// ── Relay 长期签名身份 ──
+
+/// relay 长期签名私钥：与 TLS 私钥同目录、同权限（unix 0600）。
+pub(crate) const RELAY_SIGNING_KEY_FILE: &str = "relay-manager-data/relay-signing-key.bin";
+
+/// relay 的长期 Ed25519 签名身份。
+///
+/// 内层握手用它给 `transcript` 签名；公钥写进 genesis 与邀请码，客户端据此固定
+/// 中继身份。它与 relay 的 TLS 私钥一起留在 relay 数据目录里。
+pub(crate) struct RelaySigningIdentity {
+    signing_key: ed25519_dalek::SigningKey,
+    verifying_key: ed25519_dalek::VerifyingKey,
+}
+
+impl RelaySigningIdentity {
+    pub(crate) fn from_seed(seed: &[u8; 32]) -> Self {
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(seed);
+        Self {
+            verifying_key: signing_key.verifying_key(),
+            signing_key,
+        }
+    }
+
+    pub(crate) fn public_key(&self) -> [u8; 32] {
+        self.verifying_key.to_bytes()
+    }
+
+    fn sign(&self, message: &[u8]) -> [u8; 64] {
+        self.signing_key.sign(message).to_bytes()
+    }
+
+    fn from_stored_seed(path: &str, mut data: Vec<u8>) -> Result<Self, String> {
+        let parsed: Result<[u8; 32], String> = data.as_slice().try_into().map_err(|_| {
+            format!("relay signing key {path} has an invalid length")
+        });
+        let identity = parsed.map(|seed| Self::from_seed(&seed));
+        data.zeroize();
+        identity
+    }
+
+    /// 读取已存在的签名密钥；文件缺失或长度不对时失败关闭，不覆盖其中内容。
+    /// 房间子进程用它，只有 manager 有权首次生成。
+    pub(crate) fn load(path: &str) -> Result<Self, String> {
+        let data =
+            std::fs::read(path).map_err(|e| format!("read relay signing key {path}: {e}"))?;
+        Self::from_stored_seed(path, data)
+    }
+
+    /// 读取或首次生成签名密钥；文件存在但长度不对时失败关闭，不覆盖其中内容。
+    pub(crate) fn load_or_generate(path: &str) -> Result<Self, String> {
+        match std::fs::read(path) {
+            Ok(data) => Self::from_stored_seed(path, data),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut seed = [0u8; 32];
+                rand::RngCore::fill_bytes(&mut rand::rng(), &mut seed);
+                let identity = Self::from_seed(&seed);
+                seed.zeroize();
+                write_sensitive_file(path, &identity.signing_key.to_bytes())?;
+                Ok(identity)
+            }
+            Err(e) => Err(format!("read relay signing key {path}: {e}")),
+        }
+    }
+}
+
 // ── Relay transport encryption helpers ──
 
-/// X25519 ECDH handshake: exchange ephemeral keys, derive transport key
-pub(crate) async fn relay_ecd_h<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
-    stream: &mut S,
-) -> Result<[u8; 32], String> {
-    let eph_sk = crate::crypto::random_x25519_scalar();
-    let ephemeral_pk = crate::crypto::x25519_pk_from_sk(&eph_sk);
-    stream
-        .write_all(&ephemeral_pk)
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut peer_eph_pk = [0u8; 32];
-    stream
-        .read_exact(&mut peer_eph_pk)
-        .await
-        .map_err(|e| e.to_string())?;
-    let shared = x25519_dalek::x25519(*eph_sk, peer_eph_pk);
-    drop(eph_sk);
+const AUTH_MAGIC: &[u8; 8] = b"NYARLAH1";
+const AUTH_TRANSCRIPT_LABEL: &[u8] = b"nyarl-relay-auth-handshake-v1";
+/// `magic(8) || ephemeral_pk(32) || static_signing_pk(32)`
+const AUTH_FLIGHT_LEN: usize = 72;
+const AUTH_SIGNATURE_LEN: usize = 64;
+
+/// 认证握手绑定的通道：manager 连接与某个房间子进程连接不可互换。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RelayChannel {
+    Manager,
+    Room([u8; 32]),
+}
+
+impl RelayChannel {
+    fn bound(self) -> Vec<u8> {
+        match self {
+            Self::Manager => vec![0x01],
+            Self::Room(room_id) => {
+                let mut out = Vec::with_capacity(33);
+                out.push(0x02);
+                out.extend_from_slice(&room_id);
+                out
+            }
+        }
+    }
+}
+
+/// 认证握手结果。
+pub(crate) struct RelayHandshake {
+    pub transport_key: [u8; 32],
+    /// 对端长期签名公钥，已由签名验证确认。服务端用它把 `peer_id` 绑定到真实密钥。
+    pub peer_signing_key: [u8; 32],
+}
+
+/// 握手角色。客户端必须给出信任锚；服务端使用自己的长期签名身份。
+pub(crate) enum HandshakeRole<'a> {
+    Client {
+        identity: &'a crate::crypto::identity::Identity,
+        expected_relay_key: &'a [u8; 32],
+        channel: RelayChannel,
+    },
+    Server {
+        identity: &'a RelaySigningIdentity,
+        channel: RelayChannel,
+    },
+}
+
+/// `label || channel || client_eph || server_eph || client_static || server_static`
+fn auth_transcript(
+    channel: RelayChannel,
+    client_eph: &[u8; 32],
+    server_eph: &[u8; 32],
+    client_static: &[u8; 32],
+    server_static: &[u8; 32],
+) -> Vec<u8> {
+    let bound = channel.bound();
+    let mut out = Vec::with_capacity(AUTH_TRANSCRIPT_LABEL.len() + bound.len() + 128);
+    out.extend_from_slice(AUTH_TRANSCRIPT_LABEL);
+    out.extend_from_slice(&bound);
+    out.extend_from_slice(client_eph);
+    out.extend_from_slice(server_eph);
+    out.extend_from_slice(client_static);
+    out.extend_from_slice(server_static);
+    out
+}
+
+fn verify_handshake_signature(
+    public_key: &[u8; 32],
+    transcript: &[u8],
+    signature: &[u8; 64],
+    label: &str,
+) -> Result<(), String> {
+    let key = ed25519_dalek::VerifyingKey::from_bytes(public_key)
+        .map_err(|_| format!("{label} static signing key is invalid"))?;
+    let signature = ed25519_dalek::Signature::from_bytes(signature);
+    key.verify_strict(transcript, &signature)
+        .map_err(|_| format!("{label} handshake signature verification failed"))
+}
+
+fn auth_transport_key(eph_sk: &[u8; 32], peer_eph: &[u8; 32]) -> Result<[u8; 32], String> {
+    let shared = x25519_dalek::x25519(*eph_sk, *peer_eph);
     // 低阶点会让 X25519 输出全零，双方会派生出同一个可离线计算的常量密钥。
-    // libsodium 的 crypto_scalarmult 会直接报错，这里显式拒绝。
     if shared.iter().all(|byte| *byte == 0) {
-        return Err("relay ECDH rejected low-order peer key".into());
+        return Err("relay handshake rejected low-order peer key".into());
     }
     Ok(kdf::derive_transport_key(&shared))
+}
+
+async fn read_flight<const N: usize, S: AsyncRead + Unpin + ?Sized>(
+    stream: &mut S,
+    label: &str,
+) -> Result<[u8; N], String> {
+    let mut buffer = [0u8; N];
+    stream
+        .read_exact(&mut buffer)
+        .await
+        .map_err(|e| format!("relay handshake {label}: {e}"))?;
+    Ok(buffer)
+}
+
+/// 认证的内层密钥协商。
+///
+/// 字节流（客户端视角）：
+/// 1. C→S `magic || client_eph_pk || client_static_pk`（72 字节）
+/// 2. S→C `magic || server_eph_pk || server_static_pk`（72 字节）
+/// 3. C→S `ed25519(client, transcript)`（64 字节）
+/// 4. S→C `ed25519(server, transcript)`（64 字节）
+///
+/// 任一步不符合即返回错误，调用方断开连接；不存在退回无认证协商的分支。
+pub(crate) async fn relay_auth_handshake<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
+    stream: &mut S,
+    role: HandshakeRole<'_>,
+) -> Result<RelayHandshake, String> {
+    match role {
+        HandshakeRole::Client {
+            identity,
+            expected_relay_key,
+            channel,
+        } => {
+            let eph_sk = crate::crypto::random_x25519_scalar();
+            let client_eph = crate::crypto::x25519_pk_from_sk(&eph_sk);
+            let client_static = *identity.verifying_key.as_bytes();
+            let mut hello = Vec::with_capacity(AUTH_FLIGHT_LEN);
+            hello.extend_from_slice(AUTH_MAGIC);
+            hello.extend_from_slice(&client_eph);
+            hello.extend_from_slice(&client_static);
+            stream
+                .write_all(&hello)
+                .await
+                .map_err(|e| format!("relay handshake hello: {e}"))?;
+
+            let accept: [u8; AUTH_FLIGHT_LEN] = read_flight(stream, "accept").await?;
+            if accept.get(..AUTH_MAGIC.len()) != Some(AUTH_MAGIC.as_slice()) {
+                return Err("relay handshake response has an unexpected marker".into());
+            }
+            let server_eph: [u8; 32] = accept
+                .get(AUTH_MAGIC.len()..AUTH_MAGIC.len() + 32)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or("relay handshake response is truncated")?;
+            let server_static: [u8; 32] = accept
+                .get(AUTH_MAGIC.len() + 32..)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or("relay handshake response is truncated")?;
+            // 信任锚比对必须是常量时间，且先于任何密钥材料使用。
+            if !bool::from(server_static.ct_eq(expected_relay_key)) {
+                return Err(
+                    "relay static signing key does not match the invite or genesis record".into(),
+                );
+            }
+            let transcript =
+                auth_transcript(channel, &client_eph, &server_eph, &client_static, &server_static);
+            stream
+                .write_all(&identity.sign(&transcript).to_bytes())
+                .await
+                .map_err(|e| format!("relay handshake client signature: {e}"))?;
+            let server_signature: [u8; AUTH_SIGNATURE_LEN] =
+                read_flight(stream, "server signature").await?;
+            verify_handshake_signature(
+                &server_static,
+                &transcript,
+                &server_signature,
+                "relay",
+            )?;
+            Ok(RelayHandshake {
+                transport_key: auth_transport_key(&eph_sk, &server_eph)?,
+                peer_signing_key: server_static,
+            })
+        }
+        HandshakeRole::Server { identity, channel } => {
+            let hello: [u8; AUTH_FLIGHT_LEN] = read_flight(stream, "hello").await?;
+            if hello.get(..AUTH_MAGIC.len()) != Some(AUTH_MAGIC.as_slice()) {
+                return Err(
+                    "relay handshake marker is missing; unauthenticated handshake is not accepted"
+                        .into(),
+                );
+            }
+            let client_eph: [u8; 32] = hello
+                .get(AUTH_MAGIC.len()..AUTH_MAGIC.len() + 32)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or("relay handshake hello is truncated")?;
+            let client_static: [u8; 32] = hello
+                .get(AUTH_MAGIC.len() + 32..)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or("relay handshake hello is truncated")?;
+
+            let eph_sk = crate::crypto::random_x25519_scalar();
+            let server_eph = crate::crypto::x25519_pk_from_sk(&eph_sk);
+            let server_static = identity.public_key();
+            let mut accept = Vec::with_capacity(AUTH_FLIGHT_LEN);
+            accept.extend_from_slice(AUTH_MAGIC);
+            accept.extend_from_slice(&server_eph);
+            accept.extend_from_slice(&server_static);
+            stream
+                .write_all(&accept)
+                .await
+                .map_err(|e| format!("relay handshake accept: {e}"))?;
+
+            let transcript =
+                auth_transcript(channel, &client_eph, &server_eph, &client_static, &server_static);
+            let client_signature: [u8; AUTH_SIGNATURE_LEN] =
+                read_flight(stream, "client signature").await?;
+            verify_handshake_signature(
+                &client_static,
+                &transcript,
+                &client_signature,
+                "client",
+            )?;
+            stream
+                .write_all(&identity.sign(&transcript))
+                .await
+                .map_err(|e| format!("relay handshake server signature: {e}"))?;
+            Ok(RelayHandshake {
+                transport_key: auth_transport_key(&eph_sk, &client_eph)?,
+                peer_signing_key: client_static,
+            })
+        }
+    }
 }
 
 /// Encrypt and send data: [magic:2][ver:1][dir:1][seq:8][chan:16][nonce:24][len:4][ct][mac:32]
@@ -824,6 +1085,20 @@ mod tests {
         db.insert(filemeta_key.as_bytes(), &relay_encrypt(&key, b"0:0"))
             .expect("write file metadata");
 
+        // genesis 是房间的授权根：缺失必须拒绝，不能当可选记录迁移。
+        let error = load_relay_rooms(&db, &key)
+            .err()
+            .expect("reject room without genesis");
+        assert!(error.contains("relay:room_genesis"));
+
+        let genesis = test_genesis(room_id);
+        let genesis_key = format!("relay:room_genesis:{rid_hex}");
+        db.insert(
+            genesis_key.as_bytes(),
+            &relay_encrypt(&key, &genesis.encode()),
+        )
+        .expect("write room genesis");
+
         let rooms = load_relay_rooms(&db, &key).expect("load legacy room state");
         let room = rooms.get(&room_id).expect("restored room");
         assert!(room.members.is_empty());
@@ -839,5 +1114,114 @@ mod tests {
             .err()
             .expect("reject corrupt member record");
         assert!(error.contains(&members_key));
+    }
+
+    fn test_genesis(room_id: [u8; 32]) -> SignedDevelopmentRoomGenesis {
+        let signer = ed25519_dalek::SigningKey::from_bytes(&[0x21; 32]);
+        let core = crate::room_protocol::DevelopmentRoomGenesisCore::new(
+            room_id,
+            [0x31; 32],
+            ed25519_dalek::SigningKey::from_bytes(&[0x41; 32])
+                .verifying_key()
+                .to_bytes(),
+            crate::store::config::TransportPolicy::DirectLocalOnly,
+            signer.verifying_key().to_bytes(),
+        )
+        .expect("test genesis core");
+        SignedDevelopmentRoomGenesis::sign(core, &signer).expect("sign test genesis")
+    }
+
+    /// 信任锚（邀请码 / genesis 里的 relay 签名公钥，其来源由 TLS 指纹固定）
+    /// 与服务端长期签名公钥不符时，客户端必须在用任何密钥材料前拒绝。
+    #[tokio::test]
+    async fn handshake_rejects_relay_key_that_does_not_match_the_anchor() {
+        let relay = RelaySigningIdentity::from_seed(&[0x31; 32]);
+        let mut wrong_anchor = relay.public_key();
+        wrong_anchor[0] ^= 0xff;
+        let client = crate::crypto::identity::Identity::generate();
+        let channel = RelayChannel::Room([0x51; 32]);
+        let (mut client_io, mut server_io) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let _ = relay_auth_handshake(
+                &mut server_io,
+                HandshakeRole::Server {
+                    identity: &relay,
+                    channel,
+                },
+            )
+            .await;
+        });
+
+        let error = relay_auth_handshake(
+            &mut client_io,
+            HandshakeRole::Client {
+                identity: &client,
+                expected_relay_key: &wrong_anchor,
+                channel,
+            },
+        )
+        .await
+        .err()
+        .expect("a relay key that differs from the anchor must be rejected");
+        assert!(
+            error.contains("does not match the invite or genesis record"),
+            "{error}"
+        );
+        // 客户端已断开：关掉本端，服务端读签名才会得到 EOF 而不是永久阻塞。
+        drop(client_io);
+        let _ = server.await;
+    }
+
+    /// transcript 被篡改（accept 里的 server_eph 被改了一个字节）时，
+    /// 签名验证必须失败。
+    #[tokio::test]
+    async fn handshake_rejects_tampered_transcript() {
+        let relay = RelaySigningIdentity::from_seed(&[0x41; 32]);
+        let relay_pk = relay.public_key();
+        let client = crate::crypto::identity::Identity::generate();
+        let channel = RelayChannel::Manager;
+        let (mut client_io, mut server_io) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move {
+            let hello: [u8; AUTH_FLIGHT_LEN] = read_flight(&mut server_io, "hello").await.unwrap();
+            let client_eph: [u8; 32] = hello[AUTH_MAGIC.len()..AUTH_MAGIC.len() + 32]
+                .try_into()
+                .unwrap();
+            let client_static: [u8; 32] =
+                hello[AUTH_MAGIC.len() + 32..].try_into().unwrap();
+            let eph_sk = crate::crypto::random_x25519_scalar();
+            let server_eph = crate::crypto::x25519_pk_from_sk(&eph_sk);
+            // 中间人改掉 server_eph，服务端仍按真实 eph 计算 transcript。
+            let mut sent_eph = server_eph;
+            sent_eph[0] ^= 0x01;
+            let mut accept = Vec::with_capacity(AUTH_FLIGHT_LEN);
+            accept.extend_from_slice(AUTH_MAGIC);
+            accept.extend_from_slice(&sent_eph);
+            accept.extend_from_slice(&relay_pk);
+            server_io.write_all(&accept).await.unwrap();
+            let transcript = auth_transcript(
+                channel,
+                &client_eph,
+                &server_eph,
+                &client_static,
+                &relay_pk,
+            );
+            let _ = read_flight::<AUTH_SIGNATURE_LEN, _>(&mut server_io, "client signature")
+                .await;
+            let _ = server_io.write_all(&relay.sign(&transcript)).await;
+        });
+
+        let error = relay_auth_handshake(
+            &mut client_io,
+            HandshakeRole::Client {
+                identity: &client,
+                expected_relay_key: &relay_pk,
+                channel,
+            },
+        )
+        .await
+        .err()
+        .expect("a tampered transcript must be rejected");
+        assert!(error.contains("signature verification failed"), "{error}");
+        let _ = server.await;
     }
 }

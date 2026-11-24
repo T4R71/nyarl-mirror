@@ -1,5 +1,7 @@
 //! 中继协议常量定义
 
+use subtle::ConstantTimeEq as _;
+
 /// 协议命令字节
 pub const CMD_ROOM_CREATE: u8 = 0x10;
 pub const CMD_ROOM_JOIN: u8 = 0x11;
@@ -171,6 +173,37 @@ fn take_array<const N: usize>(
     take(input, position, N, label)?
         .try_into()
         .map_err(|_| format!("{label} has an invalid length"))
+}
+
+/// 把命令里声称的 peer 身份绑定到握手已认证的静态签名公钥。
+///
+/// `payload` 是去掉命令字节后的帧负载：所有命令都以 `peer_id`(32) 开头，
+/// `CMD_ROOM_CREATE` / `CMD_ROOM_JOIN` 在 64..96 字节再带一份 `identity_pk`。
+/// 任何不一致都拒绝连接，不使用其他身份体系代替。
+pub(crate) fn bind_authenticated_peer(
+    cmd: u8,
+    payload: &[u8],
+    authenticated_pk: &[u8; 32],
+) -> Result<(), String> {
+    let peer_id: [u8; 32] = payload
+        .get(..32)
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or("command payload does not carry a peer id")?;
+    if !bool::from(peer_id.ct_eq(&crate::crypto::kdf::peer_id_from_pk(authenticated_pk))) {
+        return Err("authenticated signing key does not match the claimed peer id".into());
+    }
+    if matches!(cmd, CMD_ROOM_CREATE | CMD_ROOM_JOIN) {
+        let claimed: [u8; 32] = payload
+            .get(64..96)
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or("command payload does not carry an identity key")?;
+        if !bool::from(claimed.ct_eq(authenticated_pk)) {
+            return Err(
+                "authenticated signing key does not match the claimed identity key".into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// 历史消息 TTL（秒）

@@ -16,11 +16,15 @@ pub const DEVELOPMENT_INVITE_TTL_MS: u64 = 1_800_000;
 pub const DEVELOPMENT_CREATE_CAPABILITY_TTL_MS: u64 = 1_800_000;
 pub const DEVELOPMENT_MAX_FUTURE_SKEW_MS: u64 = 600_000;
 
-const GENESIS_SCHEMA: u16 = 0xD101;
-const INVITE_CORE_SCHEMA: u16 = 0xD102;
-const CREATE_CODE_SCHEMA: u16 = 0xD103;
+const GENESIS_SCHEMA: u16 = 0xD111;
+const INVITE_CORE_SCHEMA: u16 = 0xD112;
+const CREATE_CODE_SCHEMA: u16 = 0xD113;
 const INVITE_CODE_SCHEMA: u16 = 0xD104;
 const CREATE_RECORD_SCHEMA: u16 = 0xD105;
+/// 未绑定 relay 长期签名公钥的旧版 schema：解码时明确要求重新生成。
+const LEGACY_GENESIS_SCHEMA: u16 = 0xD101;
+const LEGACY_INVITE_CORE_SCHEMA: u16 = 0xD102;
+const LEGACY_CREATE_CODE_SCHEMA: u16 = 0xD103;
 const GENESIS_SIGN_DOMAIN: &[u8] = b"nyarl-development/room-genesis-signature/v1";
 const GENESIS_HASH_DOMAIN: &[u8] = b"nyarl-development/room-genesis-hash/v1";
 const INVITE_SIGN_DOMAIN: &[u8] = b"nyarl-development/room-invite-signature/v1";
@@ -33,7 +37,7 @@ const MAX_ROOM_CODE_ENCODED_BYTES: usize = (MAX_ROOM_CODE_BYTES * 4).div_ceil(3)
 /// 邀请码后缀携带的一次性加入凭据（`join_secret`）的分隔符：`<邀请码>#<base64url(secret)>`
 const INVITE_SECRET_SEPARATOR: char = '#';
 const JOIN_SECRET_LEN: usize = 32;
-const SIGNED_GENESIS_LEN: usize = 2 + 32 + 32 + 32 + 1 + 32 + 64;
+const SIGNED_GENESIS_LEN: usize = 2 + 32 + 32 + 32 + 32 + 1 + 32 + 64;
 
 #[must_use]
 pub const fn formal_release_eligible() -> bool {
@@ -79,6 +83,19 @@ fn validate_tls_fingerprint(fingerprint: &[u8; 32]) -> Result<(), String> {
         return Err("relay TLS fingerprint must not be all zero".into());
     }
     Ok(())
+}
+
+fn validate_relay_signing_public_key(public_key: &[u8; 32]) -> Result<(), String> {
+    if public_key.iter().all(|byte| *byte == 0) {
+        return Err("relay signing public key must not be all zero".into());
+    }
+    VerifyingKey::from_bytes(public_key)
+        .map_err(|_| "relay signing public key is invalid".to_owned())?;
+    Ok(())
+}
+
+fn legacy_code_error(label: &str) -> String {
+    format!("{label} does not bind the relay signing key; regenerate it with the current build")
 }
 
 fn validate_endpoint_for_policy(
@@ -178,6 +195,7 @@ impl<'a> Reader<'a> {
 pub struct DevelopmentRoomGenesisCore {
     pub room_id: [u8; 32],
     pub relay_tls_fingerprint: [u8; 32],
+    pub relay_signing_public_key: [u8; 32],
     pub transport_policy: TransportPolicy,
     pub creator_room_auth_public_key: [u8; 32],
 }
@@ -186,12 +204,14 @@ impl DevelopmentRoomGenesisCore {
     pub fn new(
         room_id: [u8; 32],
         relay_tls_fingerprint: [u8; 32],
+        relay_signing_public_key: [u8; 32],
         transport_policy: TransportPolicy,
         creator_room_auth_public_key: [u8; 32],
     ) -> Result<Self, String> {
         let core = Self {
             room_id,
             relay_tls_fingerprint,
+            relay_signing_public_key,
             transport_policy,
             creator_room_auth_public_key,
         };
@@ -202,6 +222,7 @@ impl DevelopmentRoomGenesisCore {
     fn validate(&self) -> Result<(), String> {
         validate_room_id(&self.room_id)?;
         validate_tls_fingerprint(&self.relay_tls_fingerprint)?;
+        validate_relay_signing_public_key(&self.relay_signing_public_key)?;
         VerifyingKey::from_bytes(&self.creator_room_auth_public_key)
             .map_err(|_| "creator room authentication public key is invalid".to_owned())?;
         Ok(())
@@ -214,6 +235,7 @@ impl DevelopmentRoomGenesisCore {
         out.extend_from_slice(&development_profile_id());
         out.extend_from_slice(&self.room_id);
         out.extend_from_slice(&self.relay_tls_fingerprint);
+        out.extend_from_slice(&self.relay_signing_public_key);
         out.push(self.transport_policy.to_wire());
         out.extend_from_slice(&self.creator_room_auth_public_key);
         out
@@ -221,7 +243,11 @@ impl DevelopmentRoomGenesisCore {
 
     pub fn decode(input: &[u8]) -> Result<Self, String> {
         let mut reader = Reader::new(input);
-        if reader.u16("genesis schema")? != GENESIS_SCHEMA {
+        let schema = reader.u16("genesis schema")?;
+        if schema == LEGACY_GENESIS_SCHEMA {
+            return Err(legacy_code_error("development room genesis"));
+        }
+        if schema != GENESIS_SCHEMA {
             return Err("unsupported development room genesis schema".into());
         }
         if reader.array::<32>("development profile id")? != development_profile_id() {
@@ -229,6 +255,7 @@ impl DevelopmentRoomGenesisCore {
         }
         let room_id = reader.array("room id")?;
         let relay_tls_fingerprint = reader.array("relay TLS fingerprint")?;
+        let relay_signing_public_key = reader.array("relay signing public key")?;
         let transport_policy = TransportPolicy::from_wire(reader.u8("transport policy")?)
             .map_err(|error| error.to_string())?;
         let creator_room_auth_public_key = reader.array("creator room authentication key")?;
@@ -236,6 +263,7 @@ impl DevelopmentRoomGenesisCore {
         Self::new(
             room_id,
             relay_tls_fingerprint,
+            relay_signing_public_key,
             transport_policy,
             creator_room_auth_public_key,
         )
@@ -331,6 +359,7 @@ pub struct DevelopmentRoomCreateCapability {
     pub relay_host: String,
     pub relay_port: u16,
     pub relay_tls_fingerprint: [u8; 32],
+    pub relay_signing_public_key: [u8; 32],
     pub transport_policy: TransportPolicy,
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
@@ -345,6 +374,7 @@ impl DevelopmentRoomCreateCapability {
             self.transport_policy,
         )?;
         validate_tls_fingerprint(&self.relay_tls_fingerprint)?;
+        validate_relay_signing_public_key(&self.relay_signing_public_key)?;
         validate_issue_window(self.issued_at_ms, now_ms, "room creation capability")?;
         if self.expires_at_ms
             != checked_deadline(
@@ -366,10 +396,11 @@ impl DevelopmentRoomCreateCapability {
 
     pub fn encode(&self) -> Result<Vec<u8>, String> {
         self.validate_at(self.issued_at_ms)?;
-        let mut out = Vec::with_capacity(64 + self.relay_host.len());
+        let mut out = Vec::with_capacity(96 + self.relay_host.len());
         out.extend_from_slice(&CREATE_CODE_SCHEMA.to_be_bytes());
         out.push(self.transport_policy.to_wire());
         out.extend_from_slice(&self.relay_tls_fingerprint);
+        out.extend_from_slice(&self.relay_signing_public_key);
         push_u16(&mut out, self.relay_host.len(), "relay host")?;
         out.extend_from_slice(self.relay_host.as_bytes());
         out.extend_from_slice(&self.relay_port.to_be_bytes());
@@ -381,12 +412,17 @@ impl DevelopmentRoomCreateCapability {
 
     pub fn decode(input: &[u8]) -> Result<Self, String> {
         let mut reader = Reader::new(input);
-        if reader.u16("create-code schema")? != CREATE_CODE_SCHEMA {
+        let schema = reader.u16("create-code schema")?;
+        if schema == LEGACY_CREATE_CODE_SCHEMA {
+            return Err(legacy_code_error("development room create code"));
+        }
+        if schema != CREATE_CODE_SCHEMA {
             return Err("unsupported development create-code schema".into());
         }
         let transport_policy = TransportPolicy::from_wire(reader.u8("transport policy")?)
             .map_err(|error| error.to_string())?;
         let relay_tls_fingerprint = reader.array("relay TLS fingerprint")?;
+        let relay_signing_public_key = reader.array("relay signing public key")?;
         let host_len = usize::from(reader.u16("relay host length")?);
         let relay_host = String::from_utf8(reader.take(host_len, "relay host")?.to_vec())
             .map_err(|_| "relay host is not UTF-8".to_owned())?;
@@ -399,6 +435,7 @@ impl DevelopmentRoomCreateCapability {
             relay_host,
             relay_port,
             relay_tls_fingerprint,
+            relay_signing_public_key,
             transport_policy,
             issued_at_ms,
             expires_at_ms,
@@ -415,6 +452,7 @@ pub struct DevelopmentRoomInviteCore {
     pub room_id: [u8; 32],
     pub transport_policy: TransportPolicy,
     pub relay_tls_fingerprint: [u8; 32],
+    pub relay_signing_public_key: [u8; 32],
     pub relay_host: String,
     pub relay_port: u16,
     pub invite_token: [u8; 16],
@@ -438,6 +476,7 @@ impl DevelopmentRoomInviteCore {
             room_id: genesis.core.room_id,
             transport_policy: genesis.core.transport_policy,
             relay_tls_fingerprint,
+            relay_signing_public_key: genesis.core.relay_signing_public_key,
             relay_host,
             relay_port,
             invite_token,
@@ -460,11 +499,13 @@ impl DevelopmentRoomInviteCore {
             self.transport_policy,
         )?;
         validate_tls_fingerprint(&self.relay_tls_fingerprint)?;
+        validate_relay_signing_public_key(&self.relay_signing_public_key)?;
         validate_room_id(&self.room_id)?;
         if self.room_genesis_hash != genesis.hash()
             || self.room_id != genesis.core.room_id
             || self.transport_policy != genesis.core.transport_policy
             || self.relay_tls_fingerprint != genesis.core.relay_tls_fingerprint
+            || self.relay_signing_public_key != genesis.core.relay_signing_public_key
         {
             return Err("room invite does not match its authenticated genesis".into());
         }
@@ -485,12 +526,13 @@ impl DevelopmentRoomInviteCore {
 
     fn encode(&self) -> Result<Vec<u8>, String> {
         validate_relay_endpoint(&self.relay_host, self.relay_port)?;
-        let mut out = Vec::with_capacity(144 + self.relay_host.len());
+        let mut out = Vec::with_capacity(176 + self.relay_host.len());
         out.extend_from_slice(&INVITE_CORE_SCHEMA.to_be_bytes());
         out.extend_from_slice(&self.room_genesis_hash);
         out.extend_from_slice(&self.room_id);
         out.push(self.transport_policy.to_wire());
         out.extend_from_slice(&self.relay_tls_fingerprint);
+        out.extend_from_slice(&self.relay_signing_public_key);
         push_u16(&mut out, self.relay_host.len(), "relay host")?;
         out.extend_from_slice(self.relay_host.as_bytes());
         out.extend_from_slice(&self.relay_port.to_be_bytes());
@@ -502,7 +544,11 @@ impl DevelopmentRoomInviteCore {
 
     fn decode(input: &[u8]) -> Result<Self, String> {
         let mut reader = Reader::new(input);
-        if reader.u16("invite core schema")? != INVITE_CORE_SCHEMA {
+        let schema = reader.u16("invite core schema")?;
+        if schema == LEGACY_INVITE_CORE_SCHEMA {
+            return Err(legacy_code_error("development room invite"));
+        }
+        if schema != INVITE_CORE_SCHEMA {
             return Err("unsupported development room invite schema".into());
         }
         let room_genesis_hash = reader.array("room genesis hash")?;
@@ -510,6 +556,7 @@ impl DevelopmentRoomInviteCore {
         let transport_policy = TransportPolicy::from_wire(reader.u8("transport policy")?)
             .map_err(|error| error.to_string())?;
         let relay_tls_fingerprint = reader.array("relay TLS fingerprint")?;
+        let relay_signing_public_key = reader.array("relay signing public key")?;
         let host_len = usize::from(reader.u16("relay host length")?);
         let relay_host = String::from_utf8(reader.take(host_len, "relay host")?.to_vec())
             .map_err(|_| "relay host is not UTF-8".to_owned())?;
@@ -523,6 +570,7 @@ impl DevelopmentRoomInviteCore {
             room_id,
             transport_policy,
             relay_tls_fingerprint,
+            relay_signing_public_key,
             relay_host,
             relay_port,
             invite_token,
@@ -605,6 +653,10 @@ impl DevelopmentRoomInvite {
         }
         let genesis_len = usize::from(reader.u16("signed genesis length")?);
         if genesis_len != SIGNED_GENESIS_LEN {
+            // 旧邀请码的 genesis 不含 relay 签名公钥（正好少 32 字节），只能重新生成。
+            if genesis_len.checked_add(32) == Some(SIGNED_GENESIS_LEN) {
+                return Err(legacy_code_error("development room invite"));
+            }
             return Err("signed development room genesis length is not canonical".into());
         }
         let genesis = SignedDevelopmentRoomGenesis::decode(
@@ -635,6 +687,7 @@ pub fn format_room_create_code(
     host: &str,
     port: u16,
     tls_fingerprint: &[u8; 32],
+    relay_signing_public_key: &[u8; 32],
     transport_policy: TransportPolicy,
     issued_at_ms: u64,
     token: &[u8; 16],
@@ -648,6 +701,7 @@ pub fn format_room_create_code(
         relay_port: port,
         relay_tls_fingerprint: *tls_fingerprint,
         transport_policy,
+        relay_signing_public_key: *relay_signing_public_key,
         issued_at_ms,
         expires_at_ms,
         token: *token,
@@ -802,6 +856,7 @@ mod tests {
         let core = DevelopmentRoomGenesisCore::new(
             [0x41; 32],
             [0x51; 32],
+            SigningKey::from_bytes(&[0x61; 32]).verifying_key().to_bytes(),
             policy,
             signer.verifying_key().to_bytes(),
         )
@@ -830,7 +885,7 @@ mod tests {
     fn signed_genesis_rejects_policy_or_signature_tampering() {
         let (_signer, genesis) = signed_genesis(TransportPolicy::TorRequired);
         let mut wire = genesis.encode();
-        let policy_offset = 2 + 32 + 32 + 32;
+        let policy_offset = 2 + 32 + 32 + 32 + 32;
         wire[policy_offset] = TransportPolicy::DirectLocalOnly.to_wire();
         assert!(SignedDevelopmentRoomGenesis::decode(&wire).is_err());
 
@@ -846,6 +901,9 @@ mod tests {
             "127.0.0.1",
             9443,
             &[0x61; 32],
+            &SigningKey::from_bytes(&[0x51; 32])
+                .verifying_key()
+                .to_bytes(),
             TransportPolicy::DirectLocalOnly,
             issued_at,
             &[0x71; 16],
@@ -861,6 +919,58 @@ mod tests {
             issued_at + DEVELOPMENT_CREATE_CAPABILITY_TTL_MS
         );
         assert!(parse_room_invite("127.0.0.1:9443/token").is_err());
+    }
+
+    #[test]
+    fn legacy_invite_without_relay_signing_key_is_rejected() {
+        let (signer, genesis) = signed_genesis(TransportPolicy::TorRequired);
+        let issued_at = unix_time_ms().unwrap();
+        let core = DevelopmentRoomInviteCore::new(
+            &genesis,
+            "relay.example".to_owned(),
+            443,
+            genesis.core.relay_tls_fingerprint,
+            [0x82; 16],
+            issued_at,
+            issued_at + DEVELOPMENT_INVITE_TTL_MS,
+        )
+        .unwrap();
+        let invite = DevelopmentRoomInvite::sign(genesis, core, &signer).unwrap();
+        let code = format_room_invite_code(&invite).unwrap();
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(code.strip_prefix(INVITE_CODE_PREFIX).unwrap())
+            .unwrap();
+
+        // 旧布局：[schema][genesis_len][genesis…]；旧 genesis 无 relay 签名公钥且 schema 为旧值。
+        let genesis_offset = 2 + 2;
+        assert_eq!(
+            raw.get(genesis_offset..genesis_offset + 2).unwrap(),
+            GENESIS_SCHEMA.to_be_bytes()
+        );
+        let body_offset = genesis_offset + 2;
+        let signing_offset = body_offset + 32 + 32 + 32;
+        let mut legacy = Vec::with_capacity(raw.len() - 32);
+        legacy.extend_from_slice(&raw[..genesis_offset]);
+        legacy.extend_from_slice(&LEGACY_GENESIS_SCHEMA.to_be_bytes());
+        legacy.extend_from_slice(&raw[body_offset..signing_offset]);
+        legacy.extend_from_slice(&raw[signing_offset + 32..]);
+        legacy[2..4].copy_from_slice(
+            &u16::try_from(SIGNED_GENESIS_LEN - 32)
+                .unwrap()
+                .to_be_bytes(),
+        );
+        let legacy_code = format!(
+            "{INVITE_CODE_PREFIX}{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(legacy)
+        );
+
+        let error = parse_room_invite(&legacy_code)
+            .err()
+            .expect("legacy invite must be rejected");
+        assert!(
+            error.contains("regenerate it with the current build"),
+            "{error}"
+        );
     }
 
     #[test]

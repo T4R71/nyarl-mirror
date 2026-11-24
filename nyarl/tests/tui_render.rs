@@ -334,6 +334,9 @@ fn room_tor_requests_are_not_downgraded_when_tor_is_not_ready() {
     assert!(!nyarl::network::tor::is_tor_ready());
 
     let fingerprint = [0x31_u8; 32];
+    // relay 签名公钥必须是真实曲线点，不能是任意 32 字节。
+    let relay_signer = ed25519_dalek::SigningKey::from_bytes(&[0x72; 32]);
+    let relay_signing_public_key = relay_signer.verifying_key().to_bytes();
     let token = [0x42_u8; 16];
     let room_id = [0x53_u8; 32];
     let issued_at_ms = nyarl::room_protocol::unix_time_ms().expect("read wall clock");
@@ -343,6 +346,7 @@ fn room_tor_requests_are_not_downgraded_when_tor_is_not_ready() {
         "relay.example",
         443,
         &fingerprint,
+        &relay_signing_public_key,
         nyarl::store::config::TransportPolicy::TorRequired,
         issued_at_ms,
         &token,
@@ -376,6 +380,7 @@ fn room_tor_requests_are_not_downgraded_when_tor_is_not_ready() {
     let genesis_core = nyarl::room_protocol::DevelopmentRoomGenesisCore::new(
         room_id,
         fingerprint,
+        relay_signing_public_key,
         nyarl::store::config::TransportPolicy::TorRequired,
         room_signer.verifying_key().to_bytes(),
     )

@@ -22,6 +22,7 @@ pub(super) fn spawn_room_reader(
     relay_addr: String,
     tls_fingerprint: [u8; 32],
     room_id: [u8; 32],
+    relay_signing_public_key: [u8; 32],
     genesis_hash: [u8; 32],
     my_id: [u8; 32],
     identity_pk: [u8; 32],
@@ -97,6 +98,7 @@ pub(super) fn spawn_room_reader(
                 match crate::network::relay::relay_rejoin_room(
                     &relay_addr,
                     tls_fingerprint,
+                    &relay_signing_public_key,
                     &my_id,
                     &room_id,
                     &identity_pk,

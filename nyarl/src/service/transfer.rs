@@ -159,6 +159,8 @@ pub struct RelayFileTransfer {
     room_id: [u8; 32],
     peer_id: [u8; 32],
     identity: Arc<Identity>,
+    /// 房间的 relay 长期签名公钥，建房/入房时从 genesis 固定。
+    relay_signing_public_key: [u8; 32],
     /// `上传专用连接：upload_init` `创建，upload_chunk` `复用，upload_done` 关闭
     conn: Mutex<Option<RelayIoConn>>,
     /// 通用 I/O `连接：list_files` / `download_chunk` / `get_missing_chunks` 复用
@@ -172,6 +174,7 @@ impl RelayFileTransfer {
         room_id: [u8; 32],
         peer_id: [u8; 32],
         identity: Arc<Identity>,
+        relay_signing_public_key: [u8; 32],
     ) -> Self {
         Self {
             relay_addr,
@@ -179,6 +182,7 @@ impl RelayFileTransfer {
             room_id,
             peer_id,
             identity,
+            relay_signing_public_key,
             conn: Mutex::new(None),
             io_conn: Mutex::new(None),
         }
@@ -202,7 +206,13 @@ impl FileTransfer for RelayFileTransfer {
         let mut stream =
             crate::network::relay::connect_relay_tls(host, port, false, self.tls_fingerprint)
                 .await?;
-        let tk = crate::network::transport::Channel::client(&crate::network::relay::relay_ecd_h(&mut stream).await?);
+        let tk = crate::network::relay::client_handshake(
+            &mut stream,
+            &self.identity,
+            &self.relay_signing_public_key,
+            crate::network::relay::RelayChannel::Room(self.room_id),
+        )
+        .await?;
 
         // 发送 0x13 (upload init)
         let sig_payload = {
@@ -324,7 +334,13 @@ impl FileTransfer for RelayFileTransfer {
             let mut stream =
                 crate::network::relay::connect_relay_tls(host, port, false, self.tls_fingerprint)
                     .await?;
-            let tk = crate::network::transport::Channel::client(&crate::network::relay::relay_ecd_h(&mut stream).await?);
+            let tk = crate::network::relay::client_handshake(
+                &mut stream,
+                &self.identity,
+                &self.relay_signing_public_key,
+                crate::network::relay::RelayChannel::Room(self.room_id),
+            )
+            .await?;
             *guard = Some((stream, tk));
         }
         let (ref mut stream, tk) = guard.as_mut().ok_or("connection lost")?;
@@ -370,7 +386,13 @@ impl FileTransfer for RelayFileTransfer {
             let mut stream =
                 crate::network::relay::connect_relay_tls(host, port, false, self.tls_fingerprint)
                     .await?;
-            let tk = crate::network::transport::Channel::client(&crate::network::relay::relay_ecd_h(&mut stream).await?);
+            let tk = crate::network::relay::client_handshake(
+                &mut stream,
+                &self.identity,
+                &self.relay_signing_public_key,
+                crate::network::relay::RelayChannel::Room(self.room_id),
+            )
+            .await?;
             *guard = Some((stream, tk));
         }
         let (ref mut stream, tk) = guard.as_mut().ok_or("connection lost")?;
@@ -410,7 +432,13 @@ impl FileTransfer for RelayFileTransfer {
             let mut stream =
                 crate::network::relay::connect_relay_tls(host, port, false, self.tls_fingerprint)
                     .await?;
-            let tk = crate::network::transport::Channel::client(&crate::network::relay::relay_ecd_h(&mut stream).await?);
+            let tk = crate::network::relay::client_handshake(
+                &mut stream,
+                &self.identity,
+                &self.relay_signing_public_key,
+                crate::network::relay::RelayChannel::Room(self.room_id),
+            )
+            .await?;
             *guard = Some((stream, tk));
         }
         let (ref mut stream, tk) = guard.as_mut().ok_or("connection lost")?;
@@ -465,6 +493,7 @@ impl FileTransfer for RelayFileTransfer {
         crate::network::relay::relay_file_delete(
             &self.relay_addr,
             self.tls_fingerprint,
+            &self.relay_signing_public_key,
             &self.peer_id,
             &self.room_id,
             file_id,
