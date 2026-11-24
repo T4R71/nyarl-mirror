@@ -6,7 +6,7 @@ use crate::room_protocol::{
 use crate::store::config::TransportPolicy;
 use crate::ui::l10n;
 
-fn required_room_transport_policy(app: &mut App, rid: &[u8; 32]) -> Option<TransportPolicy> {
+pub(crate) fn required_room_transport_policy(app: &mut App, rid: &[u8; 32]) -> Option<TransportPolicy> {
     let result = app.storage.as_ref().map_or_else(
         || {
             Err(crate::error::PqcError::Storage(
@@ -59,7 +59,7 @@ pub fn create_room(
     rand::RngCore::fill_bytes(&mut rand::rng(), &mut rid);
     match crate::crypto::mls_group::MlsGroupState::create(
         rid.to_vec(),
-        room_name,
+        &app.net.peer_id_hex,
         invite_policy,
         approval,
     ) {
@@ -161,7 +161,10 @@ pub fn join_room(
         "room_default_name",
         &rid_hex[..8.min(rid_hex.len())].to_string(),
     );
-    match crate::crypto::mls_group::MlsGroupState::prepare_joiner("User") {
+    // 凭据用本机 peer id：后续发射 Welcome 时创建者会校验 KeyPackage 凭据等于已认证 peer id，
+    // 移除成员也按同一凭据定位叶子。
+    let self_peer = app.net.peer_id_hex.clone();
+    match crate::crypto::mls_group::MlsGroupState::prepare_joiner(&self_peer) {
         Ok(mut state) => {
             if let Err(error) = state.bind_development_room_genesis(invite.genesis.clone()) {
                 app.add_msg(

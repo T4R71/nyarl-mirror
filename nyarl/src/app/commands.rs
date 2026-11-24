@@ -79,6 +79,16 @@ pub fn exec_input(app: &mut App, tui: &mut TuiState) {
                 crate::service::room::room_info(app);
             }
 
+            "kick" => {
+                let arg = parts.get(1..).unwrap_or(&[]).join(" ");
+                crate::service::membership::kick_member(app, &arg);
+            }
+
+            "leave" => {
+                let arg = parts.get(1..).unwrap_or(&[]).join(" ");
+                crate::service::membership::leave_room(app, &arg);
+            }
+
             "help" | "h" => {
                 let help = [
                     l10n::tr("help_connect"),
@@ -86,6 +96,8 @@ pub fn exec_input(app: &mut App, tui: &mut TuiState) {
                     l10n::tr("help_createroom"),
                     l10n::tr("help_joinroom"),
                     l10n::tr("help_roominfo"),
+                    l10n::tr("help_kick"),
+                    l10n::tr("help_leave"),
                     l10n::tr("help_sendfile"),
                     l10n::tr("help_settings"),
                     l10n::tr("help_status"),

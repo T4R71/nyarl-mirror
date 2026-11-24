@@ -1,4 +1,4 @@
-use crate::app::types::Message;
+use crate::app::types::{App, Message};
 use crate::auth::passphrase;
 use crate::crypto::identity::Identity;
 use crate::crypto::kdf;
@@ -133,6 +133,61 @@ pub(crate) fn load_rooms_from_disk_raw(storage: &AppStorage) -> Vec<([u8; 32], M
         }
     }
     rooms
+}
+
+/// 从磁盘加载已持久化的房间创建者 peer id
+pub(crate) fn load_room_creators(storage: &AppStorage) -> HashMap<[u8; 32], String> {
+    let mut creators = HashMap::new();
+    let items: Vec<(Vec<u8>, Vec<u8>)> =
+        match AppStorage::ks_read(&storage.db, &storage.rooms_ks, |s, ks| {
+            Ok(s.iter(ks)
+                .filter_map(|item| {
+                    if let Ok((k, v)) = item.into_inner() {
+                        if k.starts_with(b"room:creator:") {
+                            return Some((k.to_vec(), v.to_vec()));
+                        }
+                    }
+                    None
+                })
+                .collect())
+        }) {
+            Ok(v) => v,
+            Err(_) => return creators,
+        };
+    for (key, val) in items {
+        let Ok(hex_id) = std::str::from_utf8(key.get(b"room:creator:".len()..).unwrap_or(&[])) else {
+            continue;
+        };
+        let Ok(id_bytes) = hex::decode(hex_id) else {
+            continue;
+        };
+        if id_bytes.len() != 32 {
+            continue;
+        }
+        let Ok(creator) = std::str::from_utf8(&val) else {
+            continue;
+        };
+        let mut rid = [0u8; 32];
+        rid.copy_from_slice(&id_bytes);
+        creators.insert(rid, creator.to_owned());
+    }
+    creators
+}
+
+/// 持久化房间创建者 peer id（在创建/加入两条路径上调用）
+pub(crate) fn persist_room_creator(app: &App, room_id: &[u8; 32]) -> Result<(), String> {
+    let Some(storage) = app.storage.as_ref() else {
+        return Ok(());
+    };
+    let Some(creator) = app.room.room_creators.get(room_id) else {
+        return Ok(());
+    };
+    let db_key = format!("room:creator:{}", hex::encode(room_id));
+    AppStorage::ks_write(&storage.db, &storage.rooms_ks, |tx, ks| {
+        tx.insert(ks, db_key.as_bytes(), creator.as_bytes());
+        Ok(())
+    })
+    .map_err(|e| e.to_string())
 }
 
 /// 从磁盘加载所有已持久化的对端 KeyPackage（公开数据，无需解密）

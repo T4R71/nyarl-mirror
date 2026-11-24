@@ -132,6 +132,9 @@ pub struct AppRoom {
     pub authorized_mls_peers: HashMap<([u8; 32], String), [u8; 32]>,
     /// MLS control messages waiting for a matching authenticated 1v1 session.
     pub pending_peer_messages: Vec<(String, UserMsg)>,
+    /// 房间创建者 peer id（来自 relay 加入/创建回执的 `creator_peer_id`）
+    /// 房间密钥更新只接受来自这里记的创建者
+    pub room_creators: HashMap<[u8; 32], String>,
 }
 
 /// 配置相关字段

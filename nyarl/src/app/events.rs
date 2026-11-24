@@ -6,7 +6,7 @@ use blake2::Digest as _;
 use fjall::Readable;
 use subtle::ConstantTimeEq as _;
 
-fn persist_room_state(app: &App, room_id: &[u8; 32]) -> Result<(), crate::error::PqcError> {
+pub(crate) fn persist_room_state(app: &App, room_id: &[u8; 32]) -> Result<(), crate::error::PqcError> {
     let Some(storage) = app.storage.as_ref() else {
         return Ok(());
     };
@@ -57,7 +57,11 @@ fn authorize_mls_peer(
     true
 }
 
-fn send_or_queue_peer_message(app: &mut App, peer_id_hex: String, msg: UserMsg) -> bool {
+pub(crate) fn send_or_queue_peer_message(
+    app: &mut App,
+    peer_id_hex: String,
+    msg: UserMsg,
+) -> bool {
     let pending = if let Some(router) = app.net.user_tx.as_ref() {
         match router.send_to_peer(&peer_id_hex, msg) {
             Ok(()) => return true,
@@ -71,6 +75,38 @@ fn send_or_queue_peer_message(app: &mut App, peer_id_hex: String, msg: UserMsg) 
     }
     app.room.pending_peer_messages.push((peer_id_hex, pending));
     false
+}
+
+/// 房间密钥更新的接收方判定（不变量：只认创建者、代号严格递增、必须已有房间状态）
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RoomKeyUpdateDecision {
+    Accept,
+    NoRoomState,
+    NoCreator,
+    NotCreator,
+    StaleGeneration { current: u32 },
+}
+
+/// 纯判定：`creator` 是本地记录的该房间创建者 peer id，`current_generation` 是房间内现有代号
+pub(crate) fn room_key_update_decision(
+    creator: Option<&str>,
+    current_generation: Option<u32>,
+    from: &str,
+    generation: u32,
+) -> RoomKeyUpdateDecision {
+    let Some(current) = current_generation else {
+        return RoomKeyUpdateDecision::NoRoomState;
+    };
+    let Some(creator) = creator else {
+        return RoomKeyUpdateDecision::NoCreator;
+    };
+    if creator != from {
+        return RoomKeyUpdateDecision::NotCreator;
+    }
+    if generation <= current {
+        return RoomKeyUpdateDecision::StaleGeneration { current };
+    }
+    RoomKeyUpdateDecision::Accept
 }
 
 fn remove_stored_key_package(app: &mut App, peer_room_key: &str) {
@@ -467,6 +503,26 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
                 app.add_msg(MsgDir::System, "", "忽略非创建者房间的 KeyPackage");
                 return;
             }
+            // KeyPackage 声明的凭据必须是这个已认证对端的 peer id，
+            // 否则攻击者可占用别人的凭据加入，导致后续按凭据移除时踢错叶子。
+            match crate::crypto::mls_group::MlsGroupState::key_package_credential_identity(&data) {
+                Ok(identity) if identity == from.as_bytes() => {}
+                Ok(_) => {
+                    app.add_msg(
+                        MsgDir::System,
+                        "",
+                        &format!(
+                            "拒绝 KeyPackage: 凭据与已认证 peer id {} 不一致",
+                            &from[..12.min(from.len())]
+                        ),
+                    );
+                    return;
+                }
+                Err(e) => {
+                    app.add_msg(MsgDir::System, "", &format!("拒绝 KeyPackage: {e}"));
+                    return;
+                }
+            }
             let room_hex = hex::encode(room_id);
             let peer_room_key = format!("{room_hex}:{from}");
             app.room
@@ -541,7 +597,7 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
                     state
                         .join_from_welcome(&welcome, &ratchet_tree)
                         .map_err(|e| e.to_string())?;
-                    state.set_pq_room_key(pq_room_key);
+                    state.install_initial_pq_room_key(pq_room_key);
                     Ok(())
                 });
             match joined {
@@ -565,6 +621,76 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
                     ),
                 },
                 Err(e) => app.add_msg(MsgDir::System, "", &format!("MLS Welcome 处理失败: {e}")),
+            }
+        }
+        NetEvent::RoomKeyUpdateRx {
+            from,
+            room_id,
+            generation,
+            key,
+        } => {
+            let short: String = from.chars().take(12).collect();
+            let room_hex = hex::encode(room_id);
+            let current_generation = app
+                .room
+                .room_keys
+                .get(&room_id)
+                .map(crate::crypto::mls_group::MlsGroupState::pq_room_key_gen);
+            let creator = app.room.room_creators.get(&room_id).map(String::as_str);
+            match room_key_update_decision(creator, current_generation, &from, generation) {
+                RoomKeyUpdateDecision::Accept => {
+                    let applied = app
+                        .room
+                        .room_keys
+                        .get_mut(&room_id)
+                        .is_some_and(|state| state.set_pq_room_key(key, generation));
+                    if !applied {
+                        app.add_msg(
+                            MsgDir::System,
+                            "",
+                            &format!("丢弃房间 {room_hex} 的密钥更新: 代号 {generation} 未生效"),
+                        );
+                        return;
+                    }
+                    match persist_room_state(app, &room_id) {
+                        Ok(()) => app.add_msg(
+                            MsgDir::System,
+                            "",
+                            &format!(
+                                "已接受 {short} 的房间 {room_hex} 密钥更新（代号 {generation}），旧密钥已覆盖"
+                            ),
+                        ),
+                        Err(e) => app.add_msg(
+                            MsgDir::System,
+                            "",
+                            &format!(
+                                "房间 {room_hex} 密钥已更新到代号 {generation}，但保存状态失败: {e}"
+                            ),
+                        ),
+                    }
+                }
+                RoomKeyUpdateDecision::NoRoomState => app.add_msg(
+                    MsgDir::System,
+                    "",
+                    &format!("拒绝房间密钥更新: 本地没有房间 {room_hex} 的状态"),
+                ),
+                RoomKeyUpdateDecision::NoCreator => app.add_msg(
+                    MsgDir::System,
+                    "",
+                    &format!("拒绝房间 {room_hex} 的密钥更新: 未记录房间创建者，无法验证发送者"),
+                ),
+                RoomKeyUpdateDecision::NotCreator => app.add_msg(
+                    MsgDir::System,
+                    "",
+                    &format!("拒绝房间 {room_hex} 的密钥更新: {short} 不是房间创建者"),
+                ),
+                RoomKeyUpdateDecision::StaleGeneration { current } => app.add_msg(
+                    MsgDir::System,
+                    "",
+                    &format!(
+                        "丢弃房间 {room_hex} 的密钥更新: 代号 {generation} 不大于当前 {current}"
+                    ),
+                ),
             }
         }
         NetEvent::Disconnected {
@@ -597,6 +723,12 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
             app.add_msg(MsgDir::System, "", &crate::ui::l10n::tr_fmt1("error", &msg));
         }
         NetEvent::RoomCreated { room_id, room_name } => {
+            // 自己建的房：创建者就是本机，后续踢人与密钥分发都以它为准
+            let self_peer = app.net.peer_id_hex.clone();
+            app.room.room_creators.insert(room_id, self_peer);
+            if let Err(e) = crate::app::helpers::persist_room_creator(app, &room_id) {
+                app.add_msg(MsgDir::System, "", &format!("记录房间创建者失败: {e}"));
+            }
             let rid_hex = hex::encode(room_id);
             app.add_msg(
                 MsgDir::System,
@@ -621,6 +753,13 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
                 creator_identity_pk,
             ) {
                 return;
+            }
+            // 创建者身份以 relay 回执的 creator_peer_id 为准，后续房间密钥更新只接受它
+            app.room
+                .room_creators
+                .insert(room_id, creator_peer_id_hex.clone());
+            if let Err(e) = crate::app::helpers::persist_room_creator(app, &room_id) {
+                app.add_msg(MsgDir::System, "", &format!("记录房间创建者失败: {e}"));
             }
             let key_package = app
                 .room
@@ -686,6 +825,25 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
                 return;
             };
             match decrypt_result {
+                Ok(plaintext) if plaintext == b"_COMMIT_ACK_" => {
+                    // MLS commit 已在 decrypt_message 内合入本地群组状态
+                    if let Err(e) = persist_room_state(app, &room_id) {
+                        app.add_msg(
+                            MsgDir::System,
+                            "",
+                            &format!(
+                                "房间 {} 的成员变更已合入，但保存状态失败: {e}",
+                                hex::encode(room_id)
+                            ),
+                        );
+                        return;
+                    }
+                    app.add_msg(
+                        MsgDir::System,
+                        "",
+                        &format!("房间 {} 的成员变更已合入（来自 {short}）", hex::encode(room_id)),
+                    );
+                }
                 Ok(plaintext) => {
                     let mut msg = crate::app::types::Message::from_parts(
                         MsgDir::Received,

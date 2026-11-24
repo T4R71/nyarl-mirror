@@ -101,6 +101,16 @@ pub(super) fn encode_user_msg(msg: &UserMsg) -> Vec<u8> {
             out.extend_from_slice(welcome);
             out.extend_from_slice(ratchet_tree);
         }
+        UserMsg::RoomKeyUpdate {
+            room_id,
+            generation,
+            key,
+        } => {
+            out.push(0x07);
+            out.extend_from_slice(room_id);
+            out.extend_from_slice(&generation.to_le_bytes());
+            out.extend_from_slice(key);
+        }
     }
     out
 }
@@ -464,6 +474,37 @@ pub(super) fn dispatch_decrypted(
                 pq_room_key,
             });
         }
+        0x07 => {
+            let data = plain
+                .get(1..)
+                .ok_or_else(|| PqcError::Format("wire parse".into()))?;
+            // 精确长度：room_id(32) + generation(4) + key(32)
+            if data.len() != 68 {
+                return Ok(());
+            }
+            let room_id: [u8; 32] = data
+                .get(..32)
+                .ok_or_else(|| PqcError::Format("room key room parse".into()))?
+                .try_into()
+                .map_err(|_e| PqcError::Format("room key room parse failed".into()))?;
+            let generation = u32::from_le_bytes(
+                data.get(32..36)
+                    .ok_or_else(|| PqcError::Format("room key generation parse".into()))?
+                    .try_into()
+                    .map_err(|_e| PqcError::Format("room key generation parse failed".into()))?,
+            );
+            let key: [u8; 32] = data
+                .get(36..68)
+                .ok_or_else(|| PqcError::Format("room key parse".into()))?
+                .try_into()
+                .map_err(|_e| PqcError::Format("room key parse failed".into()))?;
+            _ = tx.send(NetEvent::RoomKeyUpdateRx {
+                from: from.to_owned(),
+                room_id,
+                generation,
+                key,
+            });
+        }
         _ => {}
     }
     Ok(())
@@ -636,6 +677,58 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn room_key_update_roundtrips_through_dispatch() {
+        let room_id = [0x77; 32];
+        let generation = 0x0102_0304u32;
+        let key = [0x88; 32];
+        let wire = encode_user_msg(&UserMsg::RoomKeyUpdate {
+            room_id,
+            generation,
+            key,
+        });
+        assert_eq!(wire.first().copied(), Some(0x07));
+        assert_eq!(wire.len(), 1 + 32 + 4 + 32);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        dispatch_decrypted(&tx, "creator-peer", &wire).expect("dispatch room key update");
+        match rx.try_recv().expect("room key update event") {
+            NetEvent::RoomKeyUpdateRx {
+                from,
+                room_id: actual_room,
+                generation: actual_generation,
+                key: actual_key,
+            } => {
+                assert_eq!(from, "creator-peer");
+                assert_eq!(actual_room, room_id);
+                assert_eq!(actual_generation, generation);
+                assert_eq!(actual_key, key);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn truncated_room_key_update_is_dropped() {
+        let mut wire = encode_user_msg(&UserMsg::RoomKeyUpdate {
+            room_id: [0x77; 32],
+            generation: 3,
+            key: [0x88; 32],
+        });
+        wire.pop();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        dispatch_decrypted(&tx, "creator-peer", &wire).expect("dispatch truncated update");
+        assert!(rx.try_recv().is_err());
+
+        let mut long = encode_user_msg(&UserMsg::RoomKeyUpdate {
+            room_id: [0x77; 32],
+            generation: 3,
+            key: [0x88; 32],
+        });
+        long.push(0x00);
+        dispatch_decrypted(&tx, "creator-peer", &long).expect("dispatch oversized update");
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

@@ -44,6 +44,8 @@ pub struct MlsGroupState {
     pub encrypt_counter: u32,
     /// 方案A：接收方记录每个 MLS epoch + member leaf 的上次 counter
     pub recv_counters: HashMap<[u8; 32], u32>,
+    /// 房间密钥轮换代次：成员移除/主动退群后递增，接收方只接受严格更大的代号
+    pq_room_key_gen: u32,
     /// 方案B：当前 pq_key 代次
     pub pq_gen: u16,
     /// 方案B：历史 pq_key（用于解密使用旧代次的延迟消息）
@@ -163,6 +165,7 @@ impl MlsGroupState {
             max_file_size: 0,
             encrypt_counter: 0,
             recv_counters: HashMap::new(),
+            pq_room_key_gen: 0,
             pq_gen: 0,
             pq_key_history: VecDeque::with_capacity(ROOM_RATCHET_HISTORY),
             room_auth_signing_seed: generate_room_auth_signing_seed(),
@@ -213,6 +216,7 @@ impl MlsGroupState {
             max_file_size: 0,
             encrypt_counter: 0,
             recv_counters: HashMap::new(),
+            pq_room_key_gen: 0,
             pq_gen: 0,
             pq_key_history: VecDeque::with_capacity(ROOM_RATCHET_HISTORY),
             room_auth_signing_seed: generate_room_auth_signing_seed(),
@@ -346,7 +350,7 @@ impl MlsGroupState {
 
         // 5. 构建二进制
         let flags = has_group | (has_pq << 1);
-        buf.extend_from_slice(&0x05u8.to_le_bytes());
+        buf.extend_from_slice(&0x06u8.to_le_bytes());
         buf.extend_from_slice(&flags.to_le_bytes());
 
         match &group_id {
@@ -430,6 +434,9 @@ impl MlsGroupState {
         );
         buf.extend_from_slice(&genesis);
 
+        // v0x06: 房间密钥轮换代次（接收方按严格单调规则校验）
+        buf.extend_from_slice(&self.pq_room_key_gen.to_le_bytes());
+
         Ok(sealed_box::seal(enc_key, &buf))
     }
 
@@ -452,7 +459,7 @@ impl MlsGroupState {
         let version = *plain
             .first()
             .ok_or_else(|| PqcError::Crypto("data too short".into()))?;
-        if version != 0x05 {
+        if !(0x05..=0x06).contains(&version) {
             return Err(PqcError::Crypto(format!(
                 "legacy or unsupported room state version: {version}"
             )));
@@ -925,9 +932,30 @@ impl MlsGroupState {
             )
         };
         pos = genesis_end;
+        // v0x06: 房间密钥轮换代次；旧 v0x05 记录没有该字段，视为代号 0
+        let pq_room_key_gen = if version >= 0x06 {
+            let generation_end = pos
+                .checked_add(4)
+                .ok_or_else(|| PqcError::Crypto("v0x06 generation overflow".into()))?;
+            if generation_end > plain.len() {
+                return Err(PqcError::Crypto("v0x06 generation is truncated".into()));
+            }
+            let generation = u32::from_le_bytes(
+                <[u8; 4]>::try_from(
+                    plain
+                        .get(pos..generation_end)
+                        .ok_or_else(|| PqcError::Crypto("v0x06 generation is truncated".into()))?,
+                )
+                .map_err(|_| PqcError::Crypto("v0x06 generation parse".into()))?,
+            );
+            pos = generation_end;
+            generation
+        } else {
+            0
+        };
         if pos != plain.len() {
             return Err(PqcError::Crypto(
-                "v0x05 room state contains trailing bytes".into(),
+                "room state contains trailing bytes".into(),
             ));
         }
 
@@ -1003,6 +1031,7 @@ impl MlsGroupState {
             max_file_size,
             encrypt_counter,
             recv_counters,
+            pq_room_key_gen,
             pq_gen,
             pq_key_history,
             room_auth_signing_seed,
@@ -1290,12 +1319,31 @@ impl MlsGroupState {
             .map_err(|e| PqcError::Crypto(format!("KeyPackage 序列化失败: {e:?}")))
     }
 
-    /// 设置 PqRoomKey（加入者收到群主分发的密钥后调用）
-    pub fn set_pq_room_key(&mut self, key: [u8; 32]) {
+    /// 安装初始 PqRoomKey（加入者从 Welcome 收到群主分发的密钥后调用）
+    /// 新密钥开启新的内层棘轮支线，因此代号与历史一并归零。
+    pub fn install_initial_pq_room_key(&mut self, key: [u8; 32]) {
         self.pq_room_key = Some(Zeroizing::new(key));
+        self.pq_room_key_gen = 0;
         self.pq_gen = 0;
         self.pq_key_history.clear();
         self.recv_counters.clear();
+    }
+
+    /// 当前房间密钥轮换代次
+    #[must_use]
+    pub const fn pq_room_key_gen(&self) -> u32 {
+        self.pq_room_key_gen
+    }
+
+    /// 按严格单调规则接受房间密钥更新：只有 `generation` 大于当前代号才写入。
+    /// 返回 true 表示已覆盖旧密钥并推进代号；false 表示代号过旧（重放/降级），已丢弃。
+    pub fn set_pq_room_key(&mut self, key: [u8; 32], generation: u32) -> bool {
+        if generation <= self.pq_room_key_gen {
+            return false;
+        }
+        self.install_initial_pq_room_key(key);
+        self.pq_room_key_gen = generation;
+        true
     }
 
     /// 获取 PqRoomKey（群主分发给新成员）
@@ -1318,13 +1366,88 @@ impl MlsGroupState {
         self.is_creator
     }
 
-    /// 轮转 PqRoomKey：生成新 32 字节随机密钥
-    /// 返回新密钥，调用方需用 `EpochKey` 加密后广播给其他成员
+    /// 轮转 PqRoomKey：生成新 32 字节随机密钥并推进轮换代次
+    /// 返回新密钥，调用方需用 1v1 PQ 会话分发后覆盖其余成员的密钥
     pub fn rotate_pq_room_key(&mut self) -> Option<[u8; 32]> {
         let mut new_key = Zeroizing::new([0u8; 32]);
         rand::rng().fill_bytes(&mut *new_key);
         self.pq_room_key = Some(new_key);
+        self.pq_room_key_gen = self.pq_room_key_gen.saturating_add(1);
+        // 新密钥开启新的内层棘轮支线：旧代次/历史与它无继承关系
+        self.pq_gen = 0;
+        self.pq_key_history.clear();
+        self.recv_counters.clear();
         self.pq_room_key.as_ref().map(|k| **k)
+    }
+
+    /// 群内成员数（包含自身）
+    #[must_use]
+    pub fn member_count(&self) -> u32 {
+        self.group.as_ref().map_or(0, |group| {
+            u32::try_from(group.members().count()).unwrap_or(u32::MAX)
+        })
+    }
+
+    /// 可从 MLS 凭据映射到 peer id 的成员（含自身）
+    ///
+    /// 加入时以自身 peer id（64 位 hex）作为 MLS 凭据写入叶子，因此叶子凭据就是 peer id。
+    /// 旧房间的凭据可能是历史占位串，这类成员不出现在结果里，由调用方单独提示。
+    #[must_use]
+    pub fn member_peer_ids(&self) -> Vec<String> {
+        let Some(group) = self.group.as_ref() else {
+            return Vec::new();
+        };
+        group
+            .members()
+            .filter_map(|member| {
+                let identity = member.credential.serialized_content();
+                let text = std::str::from_utf8(identity).ok()?;
+                if text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    Some(text.to_ascii_lowercase())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// 按 peer id 在 MLS 树中唯一定位叶子
+    ///
+    /// 0 个或多个匹配都返回错误：不按位置序号推测，避免移除错人。
+    pub fn leaf_index_for_peer(&self, peer_id_hex: &str) -> Result<LeafNodeIndex, PqcError> {
+        let group = self
+            .group
+            .as_ref()
+            .ok_or_else(|| PqcError::Crypto("尚未加入群组".into()))?;
+        let mut hits: Vec<LeafNodeIndex> = group
+            .members()
+            .filter(|member| member.credential.serialized_content() == peer_id_hex.as_bytes())
+            .map(|member| member.index)
+            .collect();
+        match hits.len() {
+            1 => hits
+                .pop()
+                .ok_or_else(|| PqcError::Crypto("MLS 成员定位失败".into())),
+            0 => Err(PqcError::Crypto(format!(
+                "MLS 树中没有凭据为 {peer_id_hex} 的成员"
+            ))),
+            _ => Err(PqcError::Crypto(format!(
+                "MLS 树中凭据为 {peer_id_hex} 的成员不唯一"
+            ))),
+        }
+    }
+
+    /// 读取 `KeyPackage` 里声明的凭据内容（加入前用它把 KeyPackage 绑定到已认证 peer id）
+    ///
+    /// 这里只读未验证的声明值；签名有效性仍由 `produce_welcome` 内部的 `validate` 把关。
+    pub fn key_package_credential_identity(data: &[u8]) -> Result<Vec<u8>, PqcError> {
+        let key_package = KeyPackageIn::tls_deserialize(&mut &data[..])
+            .map_err(|e| PqcError::Format(format!("KeyPackage 反序列化失败: {e:?}")))?;
+        Ok(key_package
+            .unverified_credential()
+            .credential
+            .serialized_content()
+            .to_vec())
     }
 
     /// 成员主动离开群组
@@ -1339,6 +1462,11 @@ impl MlsGroupState {
         let commit_bytes = mls_msg
             .tls_serialize_detached()
             .map_err(|e| PqcError::Crypto(format!("commit 序列化失败: {e:?}")))?;
+
+        // 发起方必须自己合并待定提交，否则本地 epoch 停在 PendingCommit，后续无法加解密
+        group
+            .merge_pending_commit(&self.backend)
+            .map_err(|e| PqcError::Crypto(format!("合并 commit 失败: {e:?}")))?;
 
         // 离开后自动轮转 PqRoomKey（防止离开者继续解密）
         let new_key = self.rotate_pq_room_key();
@@ -1361,6 +1489,11 @@ impl MlsGroupState {
         let commit_bytes = commit
             .tls_serialize_detached()
             .map_err(|e| PqcError::Crypto(format!("commit 序列化失败: {e:?}")))?;
+
+        // 发起方必须自己合并待定提交，否则本地 epoch 停在 PendingCommit，后续无法加解密
+        group
+            .merge_pending_commit(&self.backend)
+            .map_err(|e| PqcError::Crypto(format!("合并 commit 失败: {e:?}")))?;
 
         // 踢出后自动轮转 PqRoomKey
         let new_key = self.rotate_pq_room_key();
@@ -1427,7 +1560,7 @@ mod tests {
         let (welcome, tree) = creator.produce_welcome(&joiner_kp).unwrap();
         joiner.join_from_welcome(&welcome, &tree).unwrap();
         let pq_key = creator.pq_room_key_bytes().unwrap();
-        joiner.set_pq_room_key(pq_key);
+        joiner.install_initial_pq_room_key(pq_key);
         (creator, joiner)
     }
 
@@ -1493,7 +1626,7 @@ mod tests {
         second_joiner
             .join_from_welcome(&welcome_bytes, &tree_bytes)
             .expect("second joiner joins");
-        second_joiner.set_pq_room_key(creator.pq_room_key_bytes().expect("room key"));
+        second_joiner.install_initial_pq_room_key(creator.pq_room_key_bytes().expect("room key"));
 
         (creator, first_joiner, second_joiner)
     }
@@ -1672,5 +1805,132 @@ mod tests {
             .unwrap();
         assert!(receiver.decrypt_message(&first_counter_reuse).is_err());
         assert!(receiver.decrypt_message(&second_counter_reuse).is_err());
+    }
+
+    fn peer_id_hex(seed: u8) -> String {
+        hex::encode([seed; 32])
+    }
+
+    /// 凭据即 peer id 的两人房间（模拟 join_room 以自身 peer id 作 MLS 凭据）
+    fn setup_peer_identified_pair() -> (MlsGroupState, MlsGroupState, String, String) {
+        let creator_peer = peer_id_hex(0xAA);
+        let joiner_peer = peer_id_hex(0xBB);
+        let group_id = vec![0x66u8; 32];
+        let mut creator = MlsGroupState::create(group_id, &creator_peer, 0, false).unwrap();
+        let mut joiner = MlsGroupState::prepare_joiner(&joiner_peer).unwrap();
+        let joiner_kp = joiner.export_key_package().unwrap();
+        let (welcome, tree) = creator.produce_welcome(&joiner_kp).unwrap();
+        joiner.join_from_welcome(&welcome, &tree).unwrap();
+        joiner.install_initial_pq_room_key(creator.pq_room_key_bytes().unwrap());
+        (creator, joiner, creator_peer, joiner_peer)
+    }
+
+    #[test]
+    fn room_key_generation_is_strictly_monotonic() {
+        let (mut creator, mut joiner) = setup_group_pair();
+        let old_key = joiner.pq_room_key_bytes().expect("joiner key");
+        assert_eq!(joiner.pq_room_key_gen(), 0);
+
+        let rotated = creator.rotate_pq_room_key().expect("rotated key");
+        assert_eq!(creator.pq_room_key_gen(), 1);
+        assert_ne!(rotated, old_key);
+
+        // 代号 0 不大于当前 0：丢弃，密钥与代号都不变
+        assert!(!joiner.set_pq_room_key(rotated, 0));
+        assert_eq!(joiner.pq_room_key_bytes().expect("joiner key"), old_key);
+        assert_eq!(joiner.pq_room_key_gen(), 0);
+
+        // 代号 1 更大：覆盖旧密钥并推进代号
+        assert!(joiner.set_pq_room_key(rotated, 1));
+        assert_eq!(joiner.pq_room_key_bytes().expect("joiner key"), rotated);
+        assert_eq!(joiner.pq_room_key_gen(), 1);
+
+        // 重放同一代号：丢弃
+        assert!(!joiner.set_pq_room_key([0x42; 32], 1));
+        assert_eq!(joiner.pq_room_key_bytes().expect("joiner key"), rotated);
+
+        // 更高代号：生效
+        assert!(joiner.set_pq_room_key([0x43; 32], 2));
+        assert_eq!(joiner.pq_room_key_gen(), 2);
+        assert_eq!(joiner.pq_room_key_bytes().expect("joiner key"), [0x43; 32]);
+    }
+
+    #[test]
+    fn rotated_room_key_starts_a_fresh_inner_ratchet() {
+        let (mut creator, mut joiner) = setup_group_pair();
+        for _ in 0..3 {
+            let ciphertext = creator.encrypt_message(b"before rotation").unwrap();
+            assert_eq!(joiner.decrypt_message(&ciphertext).unwrap(), b"before rotation");
+        }
+        // 轮换前产生的一条密文：安装新密钥后必须解不开（旧内层密钥链已切断）
+        let pre_rotation = creator.encrypt_message(b"stale").unwrap();
+
+        let new_key = creator.rotate_pq_room_key().expect("rotated key");
+        assert_eq!(creator.pq_gen, 0);
+        assert_eq!(creator.pq_room_key_gen(), 1);
+        assert!(joiner.set_pq_room_key(new_key, creator.pq_room_key_gen()));
+        assert_eq!(joiner.pq_gen, 0);
+        assert!(joiner.decrypt_message(&pre_rotation).is_err());
+
+        let ciphertext = creator.encrypt_message(b"after rotation").unwrap();
+        assert_eq!(joiner.decrypt_message(&ciphertext).unwrap(), b"after rotation");
+    }
+
+    #[test]
+    fn removal_resolves_leaf_by_peer_credential_and_advances_key_generation() {
+        let (mut creator, mut joiner, creator_peer, joiner_peer) = setup_peer_identified_pair();
+        assert_eq!(creator.member_count(), 2);
+        let mut actual = creator.member_peer_ids();
+        actual.sort();
+        let mut expected = vec![creator_peer.clone(), joiner_peer.clone()];
+        expected.sort();
+        assert_eq!(actual, expected);
+        assert!(creator.leaf_index_for_peer(&peer_id_hex(0xCC)).is_err());
+
+        let leaf = creator
+            .leaf_index_for_peer(&joiner_peer)
+            .expect("leaf by peer credential");
+        let old_key = creator.pq_room_key_bytes().expect("creator key");
+        let (new_key, commit_bytes) = creator.remove_member(leaf).expect("remove member");
+        let new_key = new_key.expect("rotated key");
+        assert_ne!(new_key, old_key);
+        assert_eq!(creator.pq_room_key_gen(), 1);
+        assert_eq!(creator.member_count(), 1);
+        assert_eq!(creator.member_peer_ids(), vec![creator_peer]);
+        assert!(!commit_bytes.is_empty());
+
+        // 发起方已合并 commit，仍能加密
+        let ciphertext = creator.encrypt_message(b"after kick").expect("creator active");
+        // 被移除方处理 commit 后丢弃房间层密钥，无法再解密
+        assert_eq!(
+            joiner.decrypt_message(&commit_bytes).expect("commit ack"),
+            b"_COMMIT_ACK_"
+        );
+        assert!(!joiner.has_pq_room_key());
+        assert!(joiner.decrypt_message(&ciphertext).is_err());
+    }
+
+    #[test]
+    fn key_package_credential_identity_is_the_declared_peer_id() {
+        let peer = peer_id_hex(0xBB);
+        let joiner = MlsGroupState::prepare_joiner(&peer).unwrap();
+        let key_package = joiner.export_key_package().unwrap();
+        assert_eq!(
+            MlsGroupState::key_package_credential_identity(&key_package).unwrap(),
+            peer.as_bytes()
+        );
+        assert!(MlsGroupState::key_package_credential_identity(b"not-a-key-package").is_err());
+    }
+
+    #[test]
+    fn room_key_generation_survives_state_serialization() {
+        let (mut creator, _joiner, _creator_peer, _joiner_peer) = setup_peer_identified_pair();
+        creator.rotate_pq_room_key().expect("rotate key");
+        let enc_key = [0x5Au8; 32];
+        let data = creator.serialize_encrypted(&enc_key).expect("serialize state");
+        let restored = MlsGroupState::deserialize_encrypted(&enc_key, &data)
+            .expect("deserialize state");
+        assert_eq!(restored.pq_room_key_gen(), 1);
+        assert_eq!(restored.pq_room_key_bytes(), creator.pq_room_key_bytes());
     }
 }

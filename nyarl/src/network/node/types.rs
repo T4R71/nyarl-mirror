@@ -45,6 +45,12 @@ pub enum UserMsg {
         ratchet_tree: Vec<u8>,
         pq_room_key: [u8; 32],
     },
+    /// 房间密钥轮换：成员移除/退群后由创建者经 1v1 会话分发新密钥
+    RoomKeyUpdate {
+        room_id: [u8; 32],
+        generation: u32,
+        key: [u8; 32],
+    },
 }
 
 #[derive(Default)]
@@ -177,6 +183,13 @@ pub enum NetEvent {
         welcome: Vec<u8>,
         ratchet_tree: Vec<u8>,
         pq_room_key: [u8; 32],
+    },
+    /// 收到房间密钥更新（只在 1v1 PQ 会话里到达，`from` 是已认证对端）
+    RoomKeyUpdateRx {
+        from: String,
+        room_id: [u8; 32],
+        generation: u32,
+        key: [u8; 32],
     },
     Info(String),
     Error(String),

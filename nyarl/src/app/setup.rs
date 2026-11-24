@@ -83,6 +83,7 @@ impl App {
                 room_relay_fingerprints: HashMap::new(),
                 authorized_mls_peers: HashMap::new(),
                 pending_peer_messages: Vec::new(),
+                room_creators: HashMap::new(),
             },
             cfg: AppCfg {
                 cfg_tor_bridge: cfg.tor_bridge.clone(),
@@ -359,6 +360,7 @@ impl App {
                     self.room.room_keys.insert(rid, state);
                 }
                 self.room.peer_key_packages = peer_kps;
+                self.room.room_creators = load_room_creators(storage);
 
                 // 确保默认群组存在
                 let has_default = self.room.rooms.iter().any(|(rid, _)| *rid == default_rid);
@@ -370,12 +372,8 @@ impl App {
                 let mut default_room_error = None;
                 if !has_default {
                     crate::dlog!("[room-load] creating default room...");
-                    match MlsGroupState::create(
-                        default_rid.to_vec(),
-                        l10n::tr("room_local"),
-                        0,
-                        false,
-                    ) {
+                    let self_peer = self.net.peer_id_hex.clone();
+                    match MlsGroupState::create(default_rid.to_vec(), &self_peer, 0, false) {
                         Ok(state) => {
                             let save_result = (|| -> Result<(), crate::error::PqcError> {
                                 let enc_key =
@@ -397,6 +395,11 @@ impl App {
                                 }
                             }
                             self.room.room_keys.insert(default_rid, state);
+                            // 本地默认房间由自己创建
+                            self.room
+                                .room_creators
+                                .insert(default_rid, self.net.peer_id_hex.clone());
+                            _ = persist_room_creator(self, &default_rid);
                             self.room
                                 .rooms
                                 .push((default_rid, l10n::tr("room_local").to_owned()));
