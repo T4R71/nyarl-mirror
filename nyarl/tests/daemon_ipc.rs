@@ -6,7 +6,7 @@
 use nyarl::daemon::client::DaemonClient;
 use nyarl::ipc::proto::{ClientMsg, DaemonMsg, KeyCodeMsg, UiSnapshot};
 use nyarl::ipc::token;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -84,7 +84,7 @@ fn next_snapshot(client: &mut DaemonClient) -> UiSnapshot {
 fn daemon_accepts_token_round_trips_input_and_reports_disconnect() {
     let temp = tempfile::tempdir().expect("temp dir");
     let port = free_port();
-    let data_dir = PathBuf::from(format!("./nyarl-data-{port}"));
+    let data_dir = nyarl::brand::data_dir_for_port(port);
     let child = spawn_daemon(temp.path(), port);
 
     let state = wait_for_state(&temp.path().join(&data_dir));
@@ -160,7 +160,7 @@ fn daemon_accepts_token_round_trips_input_and_reports_disconnect() {
         }
     }
     assert!(
-        disconnect_error.contains("nyarl-daemon 已退出"),
+        disconnect_error.contains(&format!("{} 守护进程已退出", nyarl::brand::DISPLAY_NAME)),
         "daemon 退出时应给出明确提示，实际: {disconnect_error:?}"
     );
 }

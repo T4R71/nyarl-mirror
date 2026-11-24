@@ -21,7 +21,7 @@ pub fn lang_code() -> u8 {
 
 // ── 中文翻译表 ──
 static TRANSLATIONS_ZH: phf::Map<&'static str, &'static str> = phf::phf_map! {
-    "app_title" => "Nyarl",
+    "app_title" => crate::brand::WINDOW_TITLE,
 
     // ── 登录界面 ──
     "first_time_title" => "设置密码",
@@ -37,7 +37,7 @@ static TRANSLATIONS_ZH: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "confirm_button" => "确认",
     "return_wrong" => "密码错误",
     // ── 首次引导 ──
-    "onboarding_title" => "欢迎使用 Nyarl",
+    "onboarding_title" => crate::brand::ONBOARDING_TITLE_ZH,
     "ob_step1_title" => "选择语言",
     "ob_step1_desc" => "选择你偏好的语言",
     "ob_step2_title" => "设置昵称",
@@ -65,7 +65,7 @@ static TRANSLATIONS_ZH: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "ob_self_destruct_warn" => "⚠️ 身份、消息将永久丢失",
     "ob_step5_title" => "准备就绪！",
     "ob_step5_desc" => "确认你的设置",
-    "ob_finish" => "开始使用 Nyarl",
+    "ob_finish" => crate::brand::ONBOARDING_FINISH_ZH,
     "ob_skip" => "跳过全部",
     "ob_next" => "下一步",
     "ob_back" => "上一步",
@@ -118,7 +118,7 @@ static TRANSLATIONS_ZH: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "toolbar_room_files" => "群文件",
     "toolbar_room_settings" => "房间设置",
     "toolbar_rooms" => "群组",
-    "welcome_title" => "Nyarl",
+    "welcome_title" => crate::brand::WINDOW_TITLE,
     "welcome_hint" => "从左侧导航选择一个功能。",
 
     // ── 弹窗标题 ──
@@ -127,7 +127,7 @@ static TRANSLATIONS_ZH: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "create_room_title" => "创建群组",
     "join_room_title" => "加入群组",
     "relay_setup" => "中继设置",
-    "welcome" => "Nyarl",
+    "welcome" => crate::brand::DISPLAY_NAME,
 
     // ── 设置标签 ──
     "direct" => "直连",
@@ -483,7 +483,7 @@ static TRANSLATIONS_ZH: phf::Map<&'static str, &'static str> = phf::phf_map! {
 
 // ── 英文翻译表 ──
 static TRANSLATIONS_EN: phf::Map<&'static str, &'static str> = phf::phf_map! {
-    "app_title" => "Nyarl",
+    "app_title" => crate::brand::WINDOW_TITLE,
 
     // ── 登录界面 ──
     "first_time_title" => "Set Passphrase",
@@ -499,7 +499,7 @@ static TRANSLATIONS_EN: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "confirm_button" => "Confirm",
     "return_wrong" => "Incorrect",
     // ── 首次引导 ──
-    "onboarding_title" => "Welcome to Nyarl",
+    "onboarding_title" => crate::brand::ONBOARDING_TITLE_EN,
     "ob_step1_title" => "Choose Language",
     "ob_step1_desc" => "Select your preferred language",
     "ob_step2_title" => "Set Nickname",
@@ -527,7 +527,7 @@ static TRANSLATIONS_EN: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "ob_self_destruct_warn" => "⚠️ Identity and messages will be permanently lost",
     "ob_step5_title" => "All Set!",
     "ob_step5_desc" => "Review your settings",
-    "ob_finish" => "Start Using Nyarl",
+    "ob_finish" => crate::brand::ONBOARDING_FINISH_EN,
     "ob_skip" => "Skip All",
     "ob_next" => "Next",
     "ob_back" => "Back",
@@ -580,7 +580,7 @@ static TRANSLATIONS_EN: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "toolbar_room_files" => "Files",
     "toolbar_room_settings" => "Room",
     "toolbar_rooms" => "Rooms",
-    "welcome_title" => "Nyarl",
+    "welcome_title" => crate::brand::WINDOW_TITLE,
     "welcome_hint" => "Select a function from the left panel.",
 
     // ── 弹窗标题 ──
@@ -589,7 +589,7 @@ static TRANSLATIONS_EN: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "create_room_title" => "Create Room",
     "join_room_title" => "Join Room",
     "relay_setup" => "Relay Setup",
-    "welcome" => "Nyarl",
+    "welcome" => crate::brand::DISPLAY_NAME,
 
     // ── 设置标签 ──
     "direct" => "Direct",

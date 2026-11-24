@@ -6,8 +6,10 @@
 pub mod client;
 pub mod server;
 
-/// 指定端口的 daemon 数据目录（与旧版 `main.rs` 的约定一致）
+/// 指定端口的 daemon 数据目录（名字见 [`crate::brand`]）
 #[must_use]
 pub fn data_dir_for_port(port: u16) -> String {
-    format!("./nyarl-data-{port}")
+    crate::brand::data_dir_for_port(port)
+        .to_string_lossy()
+        .into_owned()
 }

@@ -164,8 +164,8 @@ use zeroize::Zeroizing;
 pub const SPACE_COUNT: usize = 6;
 /// 设备区的键空间号。登录前可读写的只有它。
 pub const SPACE_AUTH: u8 = 0;
-/// 容器文件名（在数据目录下）。
-pub const CONTAINER_FILE_NAME: &str = "vault.dat";
+/// 容器文件名（在数据目录下，名字见 `crate::brand`）。
+pub const CONTAINER_FILE_NAME: &str = crate::brand::CONTAINER_FILE_NAME;
 
 /// 页大小（含 nonce 与认证标签）。
 pub const PAGE_SIZE: usize = 4096;

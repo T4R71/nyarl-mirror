@@ -8,7 +8,12 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// daemon 进程没了：给用户看的提示（前端据此退出并说明原因）
-const DAEMON_GONE: &str = "nyarl-daemon 已退出（连接断开），重新启动 nyarl 会自动拉起";
+fn daemon_gone() -> String {
+    format!(
+        "{} 守护进程已退出（连接断开），重新启动会自动拉起",
+        crate::brand::DISPLAY_NAME
+    )
+}
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 就绪等待上限：daemon 要打开存储、起 Tor 后台任务
@@ -90,7 +95,7 @@ impl DaemonClient {
         let mut chunk = [0u8; 65536];
         for _ in 0..64 {
             match self.stream.read(&mut chunk) {
-                Ok(0) => return Err(DAEMON_GONE.to_owned()),
+                Ok(0) => return Err(daemon_gone()),
                 Ok(n) => self.buffer.extend_from_slice(&chunk[..n]),
                 Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
                     break;
@@ -106,7 +111,7 @@ impl DaemonClient {
                             | ErrorKind::BrokenPipe
                     ) =>
                 {
-                    return Err(DAEMON_GONE.to_owned());
+                    return Err(daemon_gone());
                 }
                 Err(e) => return Err(format!("读 daemon 帧失败: {e}")),
             }
@@ -159,7 +164,7 @@ impl DaemonClient {
         }
 
         spawn_daemon(port)?;
-        eprintln!("正在等待 nyarl-daemon 就绪…");
+        eprintln!("正在等待 {} 守护进程就绪…", crate::brand::DISPLAY_NAME);
 
         let deadline = Instant::now() + SPAWN_TIMEOUT;
         let mut last_error = String::from("状态文件未出现");
@@ -173,7 +178,10 @@ impl DaemonClient {
                 Err(e) => last_error = e,
             }
         }
-        Err(format!("nyarl-daemon 未在 {SPAWN_TIMEOUT:?} 内就绪: {last_error}"))
+        Err(format!(
+            "{} 守护进程未在 {SPAWN_TIMEOUT:?} 内就绪: {last_error}",
+            crate::brand::DISPLAY_NAME
+        ))
     }
 }
 

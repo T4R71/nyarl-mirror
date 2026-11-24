@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod auth;
+pub mod brand;
 pub mod crypto;
 pub mod daemon;
 pub mod debug;

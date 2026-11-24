@@ -62,9 +62,17 @@ fn event_loop(
             match frame {
                 DaemonMsg::Snapshot(snapshot) => mirror::apply(&snapshot, app, tui),
                 DaemonMsg::Exit { message } => {
-                    return Err(format!("nyarl-daemon 结束了会话：{message}"));
+                    return Err(format!(
+                        "{} 守护进程结束了会话：{message}",
+                        crate::brand::DISPLAY_NAME
+                    ));
                 }
-                DaemonMsg::Error { message } => return Err(format!("nyarl-daemon 报错：{message}")),
+                DaemonMsg::Error { message } => {
+                    return Err(format!(
+                        "{} 守护进程报错：{message}",
+                        crate::brand::DISPLAY_NAME
+                    ))
+                }
                 DaemonMsg::Ready => {}
             }
         }

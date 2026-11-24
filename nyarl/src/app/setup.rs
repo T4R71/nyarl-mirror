@@ -580,7 +580,11 @@ impl App {
             }
 
             if self.ui.messages.is_empty() {
-                self.add_msg(MsgDir::System, "", "Welcome to Nyarl!");
+                self.add_msg(
+                    MsgDir::System,
+                    "",
+                    &format!("Welcome to {}!", crate::brand::DISPLAY_NAME),
+                );
             } else {
                 self.add_msg(
                     MsgDir::System,

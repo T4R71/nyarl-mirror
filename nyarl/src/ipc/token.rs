@@ -6,8 +6,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// 状态文件名（放在 daemon 的数据目录里）
-pub const STATE_FILE: &str = "daemon.json";
+/// 状态文件名（放在 daemon 的数据目录里，名字见 `crate::brand`）
+pub const STATE_FILE: &str = crate::brand::STATE_FILE_NAME;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonState {

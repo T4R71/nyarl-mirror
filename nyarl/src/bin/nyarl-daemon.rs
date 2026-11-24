@@ -49,7 +49,10 @@ fn main() {
             .unwrap_or_default();
         let target = get_arg("--target").unwrap_or_default();
         if ipc_port == 0 || auth_token.is_empty() || target.is_empty() {
-            eprintln!("Usage: nyarl-daemon --chat-window --ipc-port PORT --target HEX");
+            eprintln!(
+                "Usage: {} --chat-window --ipc-port PORT --target HEX",
+                nyarl::brand::DAEMON_BINARY_NAME
+            );
             std::process::exit(1);
         }
         match nyarl::ui::chat_window::run_chat_window(ipc_port, &auth_token, &target) {
@@ -61,12 +64,16 @@ fn main() {
         }
     }
 
-    log!("=== nyarl-daemon started (pid {}) ===", std::process::id());
+    log!(
+        "=== {} started (pid {}) ===",
+        nyarl::brand::DISPLAY_NAME,
+        std::process::id()
+    );
     match nyarl::daemon::server::run() {
-        Ok(()) => log!("=== nyarl-daemon stopped ==="),
+        Ok(()) => log!("=== {} stopped ===", nyarl::brand::DISPLAY_NAME),
         Err(e) => {
-            log!("=== nyarl-daemon failed: {e} ===");
-            eprintln!("nyarl-daemon: {e}");
+            log!("=== {} failed: {e} ===", nyarl::brand::DISPLAY_NAME);
+            eprintln!("{}: {e}", nyarl::brand::DISPLAY_NAME);
             std::process::exit(1);
         }
     }

@@ -42,13 +42,18 @@ pub fn run() -> Result<(), String> {
         config.port = port;
     }
     let port = config.port;
-    let data_dir = crate::daemon::data_dir_for_port(port);
-    let data_path = PathBuf::from(&data_dir);
+    let report = crate::brand::migrate_legacy_layout(std::path::Path::new("."), port)?;
+    if report.migrated > 0 {
+        crate::dlog!("[daemon] 数据布局迁移完成：{} 项", report.migrated);
+    }
+    let data_path = crate::brand::data_dir_for_port(port);
+    let data_dir = data_path.to_string_lossy().into_owned();
 
     if let Some(state) = token::read_state(&data_path) {
         if crate::daemon::client::DaemonClient::probe(&state) {
             return Err(format!(
-                "另一个 nyarl-daemon 已在运行（端口 {}）；先结束它再启动",
+                "另一个 {} 守护进程已在运行（端口 {}）；先结束它再启动",
+                crate::brand::DISPLAY_NAME,
                 state.port
             ));
         }

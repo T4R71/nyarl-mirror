@@ -108,45 +108,79 @@ impl RoomProcessAuthorization {
 
 #[cfg(windows)]
 fn validate_manager_parent(expected_pid: u32) -> Result<(), String> {
-    const INSPECT_PARENT_SCRIPT: &str = "& { param([Parameter(Mandatory=$true)][uint32]$RoomPid) $p=Get-CimInstance Win32_Process -Filter ('ProcessId = ' + $RoomPid); if ($null -eq $p) { exit 2 }; $parent=Get-CimInstance Win32_Process -Filter ('ProcessId = ' + $p.ParentProcessId); if ($null -eq $parent) { exit 3 }; Write-Output $p.ParentProcessId; Write-Output $parent.ExecutablePath }";
-    let output = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            INSPECT_PARENT_SCRIPT,
-            "-RoomPid",
-        ])
-        .arg(std::process::id().to_string())
-        .output()
-        .map_err(|e| format!("inspect room process parent: {e}"))?;
-    if !output.status.success() {
-        return Err("cannot inspect room process parent".into());
-    }
-    let text = String::from_utf8(output.stdout)
-        .map_err(|_invalid_utf8| "invalid parent process inspection output".to_owned())?;
-    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
-    let parent_pid = lines
-        .next()
-        .ok_or("missing room process parent pid")?
-        .parse::<u32>()
-        .map_err(|_invalid_pid| "invalid room process parent pid")?;
-    if parent_pid != expected_pid {
+    // 父进程判定走进程内快照 API：旧实现每次授权都起一个外部 shell 去查 WMI，
+    // 那样会在进程创建与 WMI 查询里留下外部命令的痕迹。
+    let actual_pid = parent_process_id(std::process::id())?;
+    if actual_pid != expected_pid {
         return Err(format!(
-            "room authorization parent mismatch: expected {expected_pid}, got {parent_pid}"
+            "room authorization parent mismatch: expected {expected_pid}, got {actual_pid}"
         ));
     }
-    let parent_image = lines.next().ok_or("missing manager executable path")?;
     let current_exe = std::fs::canonicalize(
         std::env::current_exe().map_err(|e| format!("current executable: {e}"))?,
     )
     .map_err(|e| format!("canonicalize current executable: {e}"))?;
-    let parent_exe = std::fs::canonicalize(parent_image)
+    let parent_exe = std::fs::canonicalize(process_image_path(expected_pid)?)
         .map_err(|e| format!("canonicalize manager executable: {e}"))?;
     if current_exe != parent_exe {
         return Err("room authorization manager executable mismatch".into());
     }
     Ok(())
+}
+
+/// 用 Toolhelp 快照读指定进程的父进程 PID：进程内查询，不创建进程。
+#[cfg(windows)]
+fn parent_process_id(pid: u32) -> Result<u32, String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    let snapshot: HANDLE = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot as isize == -1 {
+        return Err("cannot snapshot the process list".into());
+    }
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = u32::try_from(std::mem::size_of::<PROCESSENTRY32W>())
+        .map_err(|_overflow| "process entry size overflow")?;
+    let mut status = unsafe { Process32FirstW(snapshot, &mut entry) };
+    let mut found = None;
+    while status != 0 {
+        if entry.th32ProcessID == pid {
+            found = Some(entry.th32ParentProcessID);
+            break;
+        }
+        status = unsafe { Process32NextW(snapshot, &mut entry) };
+    }
+    unsafe { CloseHandle(snapshot) };
+    found.ok_or_else(|| "room process is missing from the process list".to_owned())
+}
+
+/// 读指定进程的镜像路径：进程内查询，不创建进程。
+#[cfg(windows)]
+fn process_image_path(pid: u32) -> Result<std::ffi::OsString, String> {
+    use std::os::windows::ffi::OsStringExt as _;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return Err("cannot open the manager process".into());
+    }
+    let mut buffer = vec![0u16; 32 * 1024];
+    let mut len = u32::try_from(buffer.len()).map_err(|_overflow| "path buffer too large")?;
+    let status = unsafe {
+        QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buffer.as_mut_ptr(), &mut len)
+    };
+    unsafe { CloseHandle(handle) };
+    if status == 0 {
+        return Err("cannot read the manager executable path".into());
+    }
+    let len = usize::try_from(len).map_err(|_overflow| "path length overflow")?;
+    buffer.truncate(len);
+    Ok(std::ffi::OsString::from_wide(&buffer))
 }
 
 #[cfg(unix)]
@@ -1452,4 +1486,29 @@ mod tests {
             Some(member_identity)
         );
     }
+    #[cfg(windows)]
+    #[test]
+    fn parent_process_lookup_reads_pid_and_image_without_spawning() {
+        let me = std::process::id();
+        let parent = parent_process_id(me).expect("read own parent pid from the snapshot");
+        assert_ne!(parent, 0, "父进程 pid 不能是 0");
+        assert_ne!(parent, me, "父进程不是自己");
+
+        let own_image = process_image_path(me).expect("read own image path");
+        let own_exe = std::fs::canonicalize(std::env::current_exe().expect("current executable"))
+            .expect("canonicalize own executable");
+        assert_eq!(
+            std::fs::canonicalize(&own_image).expect("canonicalize own image"),
+            own_exe,
+            "快照里查到的镜像路径就是自己的可执行文件"
+        );
+
+        let parent_image = process_image_path(parent).expect("read parent image path");
+        assert!(
+            std::fs::canonicalize(&parent_image).is_ok(),
+            "父进程镜像路径能在磁盘上解析: {}",
+            parent_image.to_string_lossy()
+        );
+    }
+
 }

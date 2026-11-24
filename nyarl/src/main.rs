@@ -32,7 +32,7 @@ fn init_log() {
             ));
         }
     }));
-    log!("=== nyarl started ===");
+    log!("=== {} 启动 ===", nyarl::brand::DISPLAY_NAME);
 }
 
 fn main() {
@@ -57,7 +57,10 @@ fn main() {
             .unwrap_or_default();
         let target = get_arg("--target").unwrap_or_default();
         if ipc_port == 0 || auth_token.is_empty() || target.is_empty() {
-            eprintln!("Usage: nyarl --chat-window --ipc-port PORT --target HEX");
+            eprintln!(
+                "Usage: {} --chat-window --ipc-port PORT --target HEX",
+                nyarl::brand::BINARY_NAME
+            );
             std::process::exit(1);
         }
         match nyarl::ui::chat_window::run_chat_window(ipc_port, &auth_token, &target) {
@@ -83,16 +86,16 @@ fn main() {
         std::process::exit(2);
     }
 
-    log!("连接 nyarl-daemon（端口 {port}）...");
+    log!("连接 {} 守护进程（端口 {port}）...", nyarl::brand::DISPLAY_NAME);
     let (mut client, snapshot) = match DaemonClient::connect_or_spawn(port) {
         Ok(ready) => ready,
         Err(e) => {
-            eprintln!("无法连接 nyarl-daemon：{e}");
-            log!("连接 nyarl-daemon 失败: {e}");
+            eprintln!("无法连接 {} 守护进程：{e}", nyarl::brand::DISPLAY_NAME);
+            log!("连接 {} 守护进程失败: {e}", nyarl::brand::DISPLAY_NAME);
             std::process::exit(1);
         }
     };
-    log!("nyarl-daemon 已连接");
+    log!("{} 守护进程已连接", nyarl::brand::DISPLAY_NAME);
 
     let mut app = App::new_remote(port);
     let mut tui = TuiState::new();

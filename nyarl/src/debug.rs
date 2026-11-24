@@ -13,7 +13,10 @@ static LOG_FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
 pub fn init_debug_log() {
     #[cfg(debug_assertions)]
     {
-        let log_path = std::path::Path::new("nyarl.log");
+        if let Err(error) = crate::brand::migrate_legacy_log(std::path::Path::new(".")) {
+            eprintln!("log migration failed: {error}");
+        }
+        let log_path = std::path::Path::new(crate::brand::LOG_FILE_NAME);
         if let Ok(f) = std::fs::File::create(log_path) {
             *LOG_FILE.lock() = Some(f);
             LOG_ENABLED.store(true, Ordering::Release);
