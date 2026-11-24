@@ -170,6 +170,12 @@ impl SessionRouter {
         tx.send(msg).map_err(|e| e.0)
     }
 
+    /// 该 peer 是否有活跃的 1v1 会话（房间信箱扇出据此判定“不在线”）
+    pub fn has_peer(&self, peer_id_hex: &str) -> bool {
+        let state = self.inner.lock();
+        state.sessions.keys().any(|(peer, _)| peer == peer_id_hex)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.inner.lock().sessions.is_empty()
     }
@@ -410,6 +416,29 @@ pub enum NetCmd {
         relay_addr: String,
         tls_fingerprint: Fingerprint,
         plaintext: Vec<u8>,
+        use_tor: bool,
+    },
+    /// 房间信箱投递：同一份房间密文按每个成员的 PMK 派生标签，一次 0x20 多标签写入。
+    ///
+    /// `recipients` 是 `(peer_id, PMK)`：成员列表由 app 从 MLS 树取，PMK 从持久化存储取，
+    /// 节点不落盘密钥。密文由房间密钥端到端保护，中继只见到标签与不透明字节。
+    MailboxSendRoom {
+        room_id: [u8; 32],
+        relay_addr: String,
+        tls_fingerprint: Fingerprint,
+        /// 收件人 `(peer_id, PMK)`，长度已由 app 限在扇出上限内
+        recipients: Vec<([u8; 32], [u8; 32])>,
+        /// 房间密文（MLS）
+        ciphertext: Vec<u8>,
+        use_tor: bool,
+    },
+    /// 房间信箱拉取：按每个已知成员的标签拉取，取回后立即 ACK。
+    MailboxPollRoom {
+        room_id: [u8; 32],
+        relay_addr: String,
+        tls_fingerprint: Fingerprint,
+        /// 已知成员 `(peer_id, PMK)`：标签按它们逐个派生
+        peers: Vec<([u8; 32], [u8; 32])>,
         use_tor: bool,
     },
     /// 信箱拉取：按标签取回对端发给本机的密文，取回后立即 ACK。

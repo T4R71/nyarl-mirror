@@ -21,6 +21,33 @@ pub(crate) fn persist_room_state(app: &App, room_id: &[u8; 32]) -> Result<(), cr
     })
 }
 
+/// 房间密文去重：同一份密文（relay 广播与信箱副本）只解密展示一次，
+/// 避免重复投递被 MLS 重放保护拒掉后刷出一条解密错误。
+fn room_ciphertext_seen(room_id: &[u8; 32], data: &[u8]) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    const CAP: usize = 512;
+    static SEEN: OnceLock<Mutex<Vec<([u8; 32], [u8; 8])>>> = OnceLock::new();
+    let digest = blake2::Blake2s256::digest(data);
+    let mut hash = [0u8; 8];
+    if let Some(head) = digest.get(..8) {
+        hash.copy_from_slice(head);
+    }
+    let list = SEEN.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = match list.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let key = (*room_id, hash);
+    if guard.contains(&key) {
+        return true;
+    }
+    if guard.len() >= CAP {
+        guard.remove(0);
+    }
+    guard.push(key);
+    false
+}
+
 fn relay_identity_matches(peer_id_hex: &str, identity_pk: &[u8; 32]) -> bool {
     if ed25519_dalek::VerifyingKey::from_bytes(identity_pk).is_err() {
         return false;
@@ -272,6 +299,15 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
                     &format!("按已保存的信箱密钥向 {polled} 个对端补拉离线消息"),
                 );
             }
+            // 房间信箱同样按已持久化的 PMK 补拉：房间消息不等成员先上线
+            let rooms = crate::app::mailbox_flow::poll_all_rooms(app);
+            if rooms > 0 {
+                app.add_msg(
+                    MsgDir::System,
+                    "",
+                    &format!("向 {rooms} 个房间的信箱补拉离线房间消息"),
+                );
+            }
         }
         NetEvent::Connected { addr } => {
             app.add_msg(
@@ -443,8 +479,9 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
         NetEvent::PeerMailboxPmk { peer_id_hex, pmk } => {
             match crate::app::mailbox_flow::store_pmk(app, &peer_id_hex, &pmk) {
                 Ok(()) => {
-                    // 刚拿到信箱密钥：开始收这个对端的离线消息
+                    // 刚拿到信箱密钥：开始收这个对端的离线消息；房间也按新密钥重拉一轮
                     _ = crate::app::mailbox_flow::poll_throttled(app, &peer_id_hex);
+                    _ = crate::app::mailbox_flow::poll_all_rooms(app);
                 }
                 Err(e) => app.add_msg(
                     MsgDir::System,
@@ -1005,6 +1042,10 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
             data,
         } => {
             let short: String = from.chars().take(12).collect();
+            // 同一份密文只处理一次：relay 广播与信箱副本可能同时到达
+            if room_ciphertext_seen(&room_id, &data) {
+                return;
+            }
             // 先解密（可能修改 MLS 状态如合并 commit），再保存
             let decrypt_result = if let Some(state) = app.room.room_keys.get_mut(&room_id) {
                 state.decrypt_message(&data)

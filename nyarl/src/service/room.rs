@@ -448,6 +448,8 @@ pub fn send_room_msg(app: &mut App, content: &str) {
             };
 
             if let Some(state) = app.room.room_keys.get_mut(&rid) {
+                // 本条消息在房间内的序号：MLS 加密计数器，扇出去重键的一半
+                let message_seq = u64::from(state.encrypt_counter);
                 match state.encrypt_message(content.as_bytes()) {
                     Ok(ct) => {
                         // Create message with room_id and display
@@ -471,9 +473,18 @@ pub fn send_room_msg(app: &mut App, content: &str) {
                                 relay,
                                 tls_fingerprint,
                                 room_id: rid,
-                                text: ct,
+                                text: ct.clone(),
                                 use_tor: transport_policy.requires_tor(),
                             });
+                            // 成员不在线：把同一份房间密文按每个成员的 PMK 标签投到信箱。
+                            // 一次 0x20 多标签，密文只上传这一次；超过上限降级并提示。
+                            let outcome = crate::app::mailbox_flow::fanout_room_message(
+                                app,
+                                &rid,
+                                message_seq,
+                                &ct,
+                            );
+                            crate::app::mailbox_flow::room_fanout_notice(app, &rid, &outcome);
                             if let Some(ref storage) = app.storage {
                                 if let Some(state) = app.room.room_keys.get(&rid) {
                                     let _ = (|| -> Result<(), crate::error::PqcError> {

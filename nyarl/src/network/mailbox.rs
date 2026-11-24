@@ -105,6 +105,13 @@ pub enum MailboxError {
         /// 实际成员数
         count: usize,
     },
+    /// 群成员超过单次扇出上限：已按上限投给前 `covered` 人，其余成员本次不覆盖（不静默截断）
+    RoomFanoutDegraded {
+        /// 实际投出去的标签数
+        covered: usize,
+        /// 参与扇出的成员数（不含自身）
+        total: usize,
+    },
     /// 该对端没有 PMK：信箱不可用，只能在线投递
     MissingPmk {
         /// 对端 peer id（hex）
@@ -127,6 +134,10 @@ impl std::fmt::Display for MailboxError {
             Self::FanoutTooLarge { count } => write!(
                 f,
                 "房间成员 {count} 人，超过信箱扇出上限 {MAX_TAGS_PER_PUT}，本条消息未写入成员信箱（中继房间仍收到）"
+            ),
+            Self::RoomFanoutDegraded { covered, total } => write!(
+                f,
+                "群成员过多（{total} 人，单次上限 {MAX_TAGS_PER_PUT}），离线投递只覆盖前 {covered} 人"
             ),
             Self::MissingPmk { peer_id_hex } => write!(
                 f,
@@ -939,6 +950,110 @@ pub async fn drain_direct(
         let _ = ack(endpoint, identity, &acked).await;
     }
     Ok((plaintexts, failed))
+}
+
+/// 投递一份房间密文：同一份密文按每个成员的 PMK 派生标签，**一次** 0x20 多标签写入。
+///
+/// 密文是 MLS 群密文，端到端由房间密钥保证；PMK 只参与标签派生，中继见不到成员身份。
+/// 所有标签共用一个 nonce，因此中继只把它算作一份密文的 n 份拷贝（按 `(tag, nonce)` 计）。
+/// 返回中继确认写入的标签数。
+///
+/// # Errors
+///
+/// 成员数超过扇出上限（[`MailboxError::FanoutTooLarge`]）、标签派生失败、
+/// 连接或协议失败时返回错误。
+pub async fn deliver_room(
+    endpoint: &Endpoint<'_>,
+    identity: &Identity,
+    self_peer_id: &[u8; 32],
+    room_id: &[u8; 32],
+    recipients: &[([u8; 32], [u8; 32])],
+    now_ms: u64,
+    ciphertext: &[u8],
+) -> Result<u16, MailboxError> {
+    let tags = room_deposit_tags(self_peer_id, room_id, now_ms, recipients)?;
+    if tags.is_empty() {
+        return Err(MailboxError::Protocol(
+            "房间信箱投递没有任何成员标签".to_owned(),
+        ));
+    }
+    put(endpoint, identity, &tags, ciphertext)
+        .await
+        .map_err(MailboxError::Protocol)
+}
+
+/// 本机在某房间里要拉的标签：每个已知成员一条「成员 → 本机」的房间标签。
+///
+/// 带今天与前后各一天（覆盖跨日与时钟偏差），按 `(peer, tag)` 保序去重。
+///
+/// # Errors
+///
+/// 标签派生失败时返回错误。
+pub fn room_fetch_tags(
+    self_peer_id: &[u8; 32],
+    room_id: &[u8; 32],
+    now_ms: u64,
+    peers: &[([u8; 32], [u8; 32])],
+) -> Result<Vec<([u8; 32], [u8; TAG_LEN])>, MailboxError> {
+    let mut tags: Vec<([u8; 32], [u8; TAG_LEN])> = Vec::with_capacity(peers.len() * 3);
+    for (peer_id, pmk) in peers {
+        for day in tag_days(now_ms) {
+            let tag = derive_tag(pmk, day, MailboxKind::Room, peer_id, self_peer_id, Some(room_id))?;
+            if !tags.iter().any(|(_, seen)| *seen == tag) {
+                tags.push((*peer_id, tag));
+            }
+        }
+    }
+    Ok(tags)
+}
+
+/// 收房间信箱的一轮：按已知成员的标签分批拉取，取回后立即按 `(tag, nonce)` ACK。
+///
+/// 标签命中就说明写方持有与本机一致的 PMK，因此不必再做信封校验；
+/// 返回 `(成员 peer id, 房间密文)` 列表，密文交给既有的 MLS 解密路径。
+///
+/// # Errors
+///
+/// 标签派生、连接或协议失败时返回错误。
+pub async fn drain_room(
+    endpoint: &Endpoint<'_>,
+    identity: &Identity,
+    self_peer_id: &[u8; 32],
+    room_id: &[u8; 32],
+    peers: &[([u8; 32], [u8; 32])],
+    now_ms: u64,
+) -> Result<(Vec<([u8; 32], Vec<u8>)>, usize), MailboxError> {
+    let tags = room_fetch_tags(self_peer_id, room_id, now_ms, peers)?;
+    if tags.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let mut messages: Vec<([u8; 32], Vec<u8>)> = Vec::new();
+    let mut acked = 0usize;
+    for chunk in tags.chunks(MAX_TAGS_PER_FETCH) {
+        let wanted: Vec<[u8; TAG_LEN]> = chunk.iter().map(|(_, tag)| *tag).collect();
+        let entries = fetch(endpoint, identity, &wanted)
+            .await
+            .map_err(MailboxError::Protocol)?;
+        if entries.is_empty() {
+            continue;
+        }
+        let mut items: Vec<([u8; TAG_LEN], [u8; NONCE_LEN])> = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let sender = chunk
+                .iter()
+                .find(|(_, tag)| *tag == entry.tag)
+                .map(|(peer, _)| *peer);
+            if let Some(sender) = sender {
+                messages.push((sender, entry.ciphertext));
+            }
+            items.push((entry.tag, entry.nonce));
+        }
+        if !items.is_empty() {
+            // ACK 失败不回滚已取回的密文：下次重拉会再拿一次，由上层按密文去重
+            acked = acked.saturating_add(usize::from(ack(endpoint, identity, &items).await.unwrap_or(0)));
+        }
+    }
+    Ok((messages, acked))
 }
 
 #[cfg(test)]

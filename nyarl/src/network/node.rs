@@ -329,6 +329,91 @@ impl P2PNode {
                                 }
                             });
                         }
+                        Some(NetCmd::MailboxSendRoom { room_id, relay_addr, tls_fingerprint, recipients, ciphertext, use_tor }) => {
+                            let Some(relay_signing_public_key) = room_trust.read().get(&room_id).copied() else {
+                                _ = self.event_tx.send(NetEvent::Error("信箱不可用：房间的中继签名公钥未知".into()));
+                                continue;
+                            };
+                            let id = Arc::clone(&self.identity);
+                            let pid = crate::network::relay::peer_id(&self.identity);
+                            let tx = self.event_tx.clone();
+                            tokio::spawn(async move {
+                                let endpoint = crate::network::mailbox::Endpoint {
+                                    relay_addr: &relay_addr,
+                                    tls_fingerprint,
+                                    relay_signing_public_key: &relay_signing_public_key,
+                                    use_tor,
+                                };
+                                let now_ms = match crate::room_protocol::unix_time_ms() {
+                                    Ok(now) => now,
+                                    Err(e) => {
+                                        _ = tx.send(NetEvent::Error(format!("房间离线投递失败：本地时钟不可用（{e}）")));
+                                        return;
+                                    }
+                                };
+                                match crate::network::mailbox::deliver_room(
+                                    &endpoint, &id, &pid, &room_id, &recipients, now_ms, &ciphertext,
+                                )
+                                .await
+                                {
+                                    Ok(count) => {
+                                        _ = tx.send(NetEvent::Info(format!(
+                                            "房间 {} 的离线副本已按标签投递（{count} 个标签，中继上保留 23-24 小时）",
+                                            hex::encode(room_id)
+                                        )));
+                                    }
+                                    Err(e) => {
+                                        _ = tx.send(NetEvent::Error(format!(
+                                            "房间 {} 离线投递失败：{e}",
+                                            hex::encode(room_id)
+                                        )));
+                                    }
+                                }
+                            });
+                        }
+                        Some(NetCmd::MailboxPollRoom { room_id, relay_addr, tls_fingerprint, peers, use_tor }) => {
+                            let Some(relay_signing_public_key) = room_trust.read().get(&room_id).copied() else {
+                                _ = self.event_tx.send(NetEvent::Error("信箱不可用：房间的中继签名公钥未知".into()));
+                                continue;
+                            };
+                            let id = Arc::clone(&self.identity);
+                            let pid = crate::network::relay::peer_id(&self.identity);
+                            let tx = self.event_tx.clone();
+                            tokio::spawn(async move {
+                                let endpoint = crate::network::mailbox::Endpoint {
+                                    relay_addr: &relay_addr,
+                                    tls_fingerprint,
+                                    relay_signing_public_key: &relay_signing_public_key,
+                                    use_tor,
+                                };
+                                let now_ms = match crate::room_protocol::unix_time_ms() {
+                                    Ok(now) => now,
+                                    Err(_e) => return,
+                                };
+                                match crate::network::mailbox::drain_room(
+                                    &endpoint, &id, &pid, &room_id, &peers, now_ms,
+                                )
+                                .await
+                                {
+                                    Ok((messages, _acked)) => {
+                                        // 取回的密文与 relay 广播同格式，走同一条解密/展示路径
+                                        for (sender, data) in messages {
+                                            _ = tx.send(NetEvent::RoomMessage {
+                                                room_id,
+                                                from: hex::encode(sender),
+                                                data,
+                                            });
+                                        }
+                                    }
+                                    Err(e) => {
+                                        _ = tx.send(NetEvent::Info(format!(
+                                            "房间 {} 的信箱拉取失败：{e}",
+                                            hex::encode(room_id)
+                                        )));
+                                    }
+                                }
+                            });
+                        }
                         Some(NetCmd::RoomFileUpload { relay, tls_fingerprint, room_id, path, file_id, name, size, total_chunks, file_key, wrapped_key, root_hash, use_tor }) => {
                             let endpoint = room_endpoints.read().get(&room_id).cloned().unwrap_or(relay);
                             let Some(relay_signing_public_key) = room_trust.read().get(&room_id).copied() else {
