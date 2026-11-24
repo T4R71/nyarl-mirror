@@ -238,6 +238,29 @@ pub struct AppRoom {
     pub room_creators: HashMap<[u8; 32], String>,
     /// 邀请绑定：一次性加入凭据的待用集合与已核销状态
     pub invite_binding: InviteBinding,
+    /// 用户手动固定的房间。只有这些房间的聊天消息写进加密历史；
+    /// 空集 = 全部临时。落盘记录是 `room:pinned:<room_hex>`，记录缺失按未固定读。
+    pub pinned_rooms: HashSet<[u8; 32]>,
+}
+
+/// 每个房间在内存里保留的消息条数上限（未固定房间的历史只活在内存里）。
+pub const MAX_MEMORY_MESSAGES_PER_ROOM: usize = 500;
+
+impl AppRoom {
+    /// 该房间是否已被用户固定（固定后才写加密历史）
+    #[must_use]
+    pub fn is_pinned(&self, room_id: &[u8; 32]) -> bool {
+        self.pinned_rooms.contains(room_id)
+    }
+
+    /// 改内存中的固定标记；落盘由 `app::helpers::persist_room_pinned` 负责
+    pub fn set_pinned(&mut self, room_id: [u8; 32], pinned: bool) {
+        if pinned {
+            self.pinned_rooms.insert(room_id);
+        } else {
+            self.pinned_rooms.remove(&room_id);
+        }
+    }
 }
 
 /// 配置相关字段

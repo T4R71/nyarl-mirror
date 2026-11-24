@@ -219,6 +219,17 @@ static TRANSLATIONS_ZH: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "select_room" => "请先选择一个群组",
     "only_creator" => "仅创建者可邀请",
 
+    // ── 房间固定（默认临时，固定后才写历史） ──
+    "msg_pinned" => "已固定房间 {}：从现在起该房间的消息写入加密历史（此前消息不补写）",
+    "msg_unpinned" => "已取消固定 {}：停止写盘，已写入的历史保留；再次 /pin 继续追加",
+    "msg_pin_already" => "房间 {} 已经固定过了",
+    "msg_unpin_already" => "房间 {} 本来就没有固定，消息一直只在内存里",
+    "msg_pin_no_room" => "没有选中房间：用 /pin <房间号前缀> 指定一个",
+    "msg_pin_unknown_room" => "没有匹配 {} 的房间",
+    "msg_pin_ambiguous" => "前缀匹配到多个房间：{}（请多给几位房间号）",
+    "msg_pin_save_failed" => "房间固定状态保存失败: {}",
+    "msg_memory_trimmed" => "内存消息超过上限，已丢弃最旧的 {} 条；用 /pin 固定房间可保留历史",
+
     // ── 帮助命令 ──
     "help_connect" => "/connect — 连接到对端",
     "help_invite" => "/invite — 生成邀请码",
@@ -227,6 +238,8 @@ static TRANSLATIONS_ZH: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "help_roominfo" => "/roominfo — 群组信息",
     "help_kick" => "/kick — 移出成员（仅创建者）",
     "help_leave" => "/leave — 退出房间",
+    "help_pin" => "/pin [房间号前缀] — 固定房间：从现在起写入加密历史",
+    "help_unpin" => "/unpin [房间号前缀] — 取消固定：停写并保留已写历史",
     "help_sendfile" => "/sendfile — 发送文件",
     "help_settings" => "/settings — 打开设置",
     "help_status" => "/status — 查看状态",
@@ -658,6 +671,17 @@ static TRANSLATIONS_EN: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "select_room" => "Select a room first",
     "only_creator" => "Only the creator can invite",
 
+    // ── Room pinning (temporary by default; history only when pinned) ──
+    "msg_pinned" => "Pinned {}: this room's messages now go to encrypted history (earlier messages are not backfilled)",
+    "msg_unpinned" => "Unpinned {}: writing stopped, already-written history is kept; /pin again appends further",
+    "msg_pin_already" => "Room {} is already pinned",
+    "msg_unpin_already" => "Room {} was not pinned; its messages stay in memory only",
+    "msg_pin_no_room" => "No room selected: use /pin <room-id-prefix>",
+    "msg_pin_unknown_room" => "No room matches {}",
+    "msg_pin_ambiguous" => "Prefix matches several rooms: {} (give more hex digits)",
+    "msg_pin_save_failed" => "Failed to save room pin state: {}",
+    "msg_memory_trimmed" => "In-memory messages hit the cap: dropped the oldest {}. Use /pin to keep history",
+
     // ── 帮助命令 ──
     "help_connect" => "/connect — Connect to a peer",
     "help_invite" => "/invite — Generate invite code",
@@ -666,6 +690,8 @@ static TRANSLATIONS_EN: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "help_roominfo" => "/roominfo — Room info",
     "help_kick" => "/kick — Remove a member (owner only)",
     "help_leave" => "/leave — Leave the room",
+    "help_pin" => "/pin [room-id-prefix] — Pin a room: write its messages to encrypted history",
+    "help_unpin" => "/unpin [room-id-prefix] — Unpin: stop writing, keep written history",
     "help_sendfile" => "/sendfile — Send a file",
     "help_settings" => "/settings — Open settings",
     "help_status" => "/status — View status",

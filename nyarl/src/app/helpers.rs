@@ -7,7 +7,7 @@ use crate::crypto::prekey::PreKeyPool;
 use crate::network::node::{NetCmd, P2PNode};
 use crate::store::storage::AppStorage;
 use fjall::Readable;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -188,6 +188,87 @@ pub(crate) fn persist_room_creator(app: &App, room_id: &[u8; 32]) -> Result<(), 
         Ok(())
     })
     .map_err(|e| e.to_string())
+}
+
+const ROOM_PINNED_KEY_PREFIX: &str = "room:pinned:";
+/// 固定标记的明文：单字节 `b'1'`；记录缺失（旧库）即未固定
+const ROOM_PINNED_SET: u8 = b'1';
+
+fn room_pinned_db_key(room_id: &[u8; 32]) -> String {
+    format!("{ROOM_PINNED_KEY_PREFIX}{}", hex::encode(room_id))
+}
+
+/// 从加密存储载入被用户固定的房间。
+///
+/// 记录缺失、密钥派生失败或解不开的房间一律按未固定处理（宁可不认也不误认）。
+pub(crate) fn load_pinned_rooms(storage: &AppStorage) -> HashSet<[u8; 32]> {
+    let mut pinned = HashSet::new();
+    let items: Vec<(Vec<u8>, Vec<u8>)> =
+        match AppStorage::ks_read(&storage.db, &storage.rooms_ks, |s, ks| {
+            Ok(s.iter(ks)
+                .filter_map(|item| {
+                    if let Ok((k, v)) = item.into_inner() {
+                        if k.starts_with(ROOM_PINNED_KEY_PREFIX.as_bytes()) {
+                            return Some((k.to_vec(), v.to_vec()));
+                        }
+                    }
+                    None
+                })
+                .collect())
+        }) {
+            Ok(v) => v,
+            Err(_) => return pinned,
+        };
+    for (key, val) in items {
+        let Some(hex_id) = key.get(ROOM_PINNED_KEY_PREFIX.len()..) else {
+            continue;
+        };
+        let Ok(hex_id) = std::str::from_utf8(hex_id) else {
+            continue;
+        };
+        let Ok(id_bytes) = hex::decode(hex_id) else {
+            continue;
+        };
+        if id_bytes.len() != 32 {
+            continue;
+        }
+        let mut room_id = [0u8; 32];
+        room_id.copy_from_slice(&id_bytes);
+        let Ok(enc_key) = crate::crypto::mls_group::derive_room_key(&room_id) else {
+            continue;
+        };
+        let Ok(plain) = crate::crypto::sealed_box::open(&enc_key, &val) else {
+            continue;
+        };
+        if plain.first() == Some(&ROOM_PINNED_SET) {
+            pinned.insert(room_id);
+        }
+    }
+    pinned
+}
+
+/// 落盘一个房间的固定标记（用房间密钥加密，与房间状态同一 keyspace）：
+/// 固定时写入记录，取消固定时删掉记录。
+pub(crate) fn persist_room_pinned(app: &App, room_id: &[u8; 32]) -> Result<(), String> {
+    let Some(storage) = app.storage.as_ref() else {
+        return Err("应用存储不可用，无法保存房间固定状态".into());
+    };
+    let db_key = room_pinned_db_key(room_id);
+    if !app.room.is_pinned(room_id) {
+        return AppStorage::ks_write(&storage.db, &storage.rooms_ks, |tx, ks| {
+            tx.remove(ks, db_key.as_bytes());
+            Ok(())
+        })
+        .map_err(|e| format!("清除房间固定状态失败: {e}"));
+    }
+    let enc_key = crate::crypto::mls_group::derive_room_key(room_id)
+        .map_err(|e| format!("固定标记加密密钥派生失败: {e}"))?;
+    let blob = crate::crypto::sealed_box::seal(&enc_key, &[ROOM_PINNED_SET]);
+    AppStorage::ks_write(&storage.db, &storage.rooms_ks, |tx, ks| {
+        tx.insert(ks, db_key.as_bytes(), &blob);
+        Ok(())
+    })
+    .map_err(|e| format!("保存房间固定状态失败: {e}"))
 }
 
 /// 从磁盘加载所有已持久化的对端 KeyPackage（公开数据，无需解密）

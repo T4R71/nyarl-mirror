@@ -255,6 +255,103 @@ pub fn join_room(
     }
 }
 
+/// 房间消息的统一落点：先进内存（每房间有上限）；只有用户固定过的房间才写加密历史。
+///
+/// `remember` 为 false 表示调用方已把这条消息递给了子窗口，daemon 不再自己留一份。
+pub fn record_room_message(app: &mut App, room_id: &[u8; 32], msg: &Message, remember: bool) {
+    if remember {
+        app.push_room_message(room_id, msg.clone());
+    }
+    if !app.room.is_pinned(room_id) {
+        return;
+    }
+    let Some(storage) = app.storage.as_ref() else {
+        return;
+    };
+    if let Err(e) = crate::store::history::append_message(storage, msg, room_id) {
+        crate::dlog!("[history] room append failed: {:?}", e);
+    }
+}
+
+/// 房间的显示用简称：名称 + 房间号前 8 位
+fn room_label(app: &App, room_id: &[u8; 32]) -> String {
+    let hex_id = hex::encode(room_id);
+    let short: String = hex_id.chars().take(8).collect();
+    match app.room.rooms.iter().find(|(rid, _)| rid == room_id) {
+        Some((_, name)) if !name.is_empty() => format!("{name} ({short})"),
+        _ => short,
+    }
+}
+
+/// 把命令行里的房间号前缀解成房间；空参数用当前选中房间
+fn resolve_room_arg(app: &App, arg: &str) -> Result<[u8; 32], String> {
+    let arg = arg.trim();
+    if arg.is_empty() {
+        return app
+            .room
+            .selected_room
+            .and_then(|idx| app.room.rooms.get(idx))
+            .map(|(rid, _)| *rid)
+            .ok_or_else(|| l10n::tr("msg_pin_no_room").to_owned());
+    }
+    let prefix = arg.to_ascii_lowercase();
+    let matched: Vec<[u8; 32]> = app
+        .room
+        .rooms
+        .iter()
+        .filter(|(rid, _)| hex::encode(rid).starts_with(&prefix))
+        .map(|(rid, _)| *rid)
+        .collect();
+    match matched.as_slice() {
+        [] => Err(l10n::tr_fmt1("msg_pin_unknown_room", &arg)),
+        [only] => Ok(*only),
+        many => {
+            let list: Vec<String> = many.iter().map(|rid| room_label(app, rid)).collect();
+            Err(l10n::tr_fmt1("msg_pin_ambiguous", &list.join("、")))
+        }
+    }
+}
+
+/// `/pin` / `/unpin`：固定或取消固定房间，立即把固定状态落盘。
+///
+/// 固定只对之后的消息生效（不补写此前的内存消息）；取消固定只停写、不删已写历史。
+pub fn set_room_pinned(app: &mut App, arg: &str, pinned: bool) {
+    let room_id = match resolve_room_arg(app, arg) {
+        Ok(rid) => rid,
+        Err(msg) => {
+            app.add_msg(MsgDir::System, "", &msg);
+            return;
+        }
+    };
+    let label = room_label(app, &room_id);
+    if app.room.is_pinned(&room_id) == pinned {
+        let key = if pinned {
+            "msg_pin_already"
+        } else {
+            "msg_unpin_already"
+        };
+        app.add_msg(MsgDir::System, "", &l10n::tr_fmt1(key, &label));
+        return;
+    }
+    app.room.set_pinned(room_id, pinned);
+    if let Err(error) = crate::app::helpers::persist_room_pinned(app, &room_id) {
+        // 落盘失败就回滚内存标记：不能“看着已固定、重启却没固定”
+        app.room.set_pinned(room_id, !pinned);
+        app.add_msg(
+            MsgDir::System,
+            "",
+            &l10n::tr_fmt1("msg_pin_save_failed", &error),
+        );
+        return;
+    }
+    let key = if pinned {
+        "msg_pinned"
+    } else {
+        "msg_unpinned"
+    };
+    app.add_msg(MsgDir::System, "", &l10n::tr_fmt1(key, &label));
+}
+
 /// 发送房间消息
 pub fn send_room_msg(app: &mut App, content: &str) {
     if app.room.selected_room.is_none() {
@@ -296,18 +393,8 @@ pub fn send_room_msg(app: &mut App, content: &str) {
                             crate::app::helpers::now_time(),
                         );
                         msg.room_id = Some(hex::encode(rid));
-                        app.ui.messages.push(msg.clone());
-
-                        // All room messages are persisted
-                        if let Some(ref storage) = app.storage {
-                            let rid_copy = rid;
-                            let msg_copy = msg.clone();
-                            if let Err(e) =
-                                crate::store::history::append_message(storage, &msg_copy, &rid_copy)
-                            {
-                                crate::dlog!("[history] room append failed: {:?}", e);
-                            }
-                        }
+                        // 只进内存（每房间有上限）；固定过的房间才写加密历史
+                        record_room_message(app, &rid, &msg, true);
 
                         if is_local {
                             // Local room: no network send needed
@@ -446,3 +533,299 @@ pub fn generate_room_invite(app: &mut App) {
     }
     app.add_msg(MsgDir::System, "", l10n::tr("msg_no_room_selected"));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::events::handle_net_event;
+    use crate::app::types::{Message, MsgDir, MAX_MEMORY_MESSAGES_PER_ROOM};
+    use crate::auth::passphrase;
+    use crate::crypto::mls_group::MlsGroupState;
+    use crate::network::node::{NetCmd, NetEvent};
+    use crate::store::storage::AppStorage;
+    use fjall::Readable;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    struct RoomFixture {
+        app: App,
+        _cmd_rx: tokio::sync::mpsc::UnboundedReceiver<NetCmd>,
+        _runtime: tokio::runtime::Runtime,
+        _dir: tempfile::TempDir,
+    }
+
+    fn fixture() -> RoomFixture {
+        passphrase::set_cached_key_for_test([0x5Bu8; 32]);
+        let dir = tempfile::tempdir().expect("temp dir");
+        let storage = Arc::new(
+            AppStorage::open(dir.path().to_string_lossy().as_ref()).expect("open storage"),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = App::new_minimal(
+            45999,
+            storage,
+            PathBuf::from(dir.path()),
+            cmd_tx,
+            runtime.handle().clone(),
+        );
+        RoomFixture {
+            app,
+            _cmd_rx: cmd_rx,
+            _runtime: runtime,
+            _dir: dir,
+        }
+    }
+
+    fn storage_of(app: &App) -> Arc<AppStorage> {
+        app.storage.as_ref().expect("storage").clone()
+    }
+
+    fn history(app: &App, room_id: &[u8; 32]) -> Vec<Message> {
+        crate::store::history::load_room_messages(&storage_of(app), room_id).expect("load history")
+    }
+
+    fn msg(text: &str) -> Message {
+        Message::from_parts(MsgDir::Received, "peer", text, "00:00:00".into())
+    }
+
+    fn select_room(app: &mut App, room_id: [u8; 32], name: &str) {
+        app.room.rooms.push((room_id, name.to_owned()));
+        app.room.selected_room = Some(app.room.rooms.len() - 1);
+    }
+
+    /// 造一对真实 MLS 成员：sender 加密，receiver 放进 App 做解密端
+    fn mls_pair(room_id: [u8; 32]) -> (MlsGroupState, MlsGroupState) {
+        let mut sender = MlsGroupState::create(room_id.to_vec(), "peer", 0, false).expect("create");
+        let mut receiver = MlsGroupState::prepare_joiner("me").expect("joiner");
+        let kp = receiver.export_key_package().expect("key package");
+        let (welcome, tree) = sender.produce_welcome(&kp).expect("welcome");
+        receiver.join_from_welcome(&welcome, &tree).expect("join");
+        let pq_key = sender.pq_room_key_bytes().expect("pq key");
+        receiver.install_initial_pq_room_key(pq_key);
+        (sender, receiver)
+    }
+
+    #[test]
+    fn unpinned_room_message_is_not_persisted_to_history() {
+        let _guard = passphrase::cached_key_test_lock();
+        let mut fixture = fixture();
+        let room_id = [0x21u8; 32];
+        select_room(&mut fixture.app, room_id, "temp-room");
+
+        // 走真实事件入口：收到一条能解开的房间消息
+        let (mut sender, receiver) = mls_pair(room_id);
+        fixture.app.room.room_keys.insert(room_id, receiver);
+        let data = sender.encrypt_message(b"hello temp").expect("encrypt");
+        handle_net_event(
+            &mut fixture.app,
+            NetEvent::RoomMessage {
+                room_id,
+                from: "peer".into(),
+                data,
+            },
+        );
+
+        assert!(
+            history(&fixture.app, &room_id).is_empty(),
+            "未固定房间不得写历史"
+        );
+        assert!(
+            fixture
+                .app
+                .ui
+                .messages
+                .iter()
+                .any(|m| m.text.contains("hello temp")),
+            "消息仍在内存里"
+        );
+    }
+
+    #[test]
+    fn pin_writes_history_from_the_pin_moment_on() {
+        let _guard = passphrase::cached_key_test_lock();
+        let mut fixture = fixture();
+        let room_id = [0x22u8; 32];
+        select_room(&mut fixture.app, room_id, "pinned-room");
+
+        record_room_message(&mut fixture.app, &room_id, &msg("before-pin"), true);
+        assert!(history(&fixture.app, &room_id).is_empty());
+
+        set_room_pinned(&mut fixture.app, "", true);
+        assert!(fixture.app.room.is_pinned(&room_id));
+        assert!(
+            history(&fixture.app, &room_id).is_empty(),
+            "固定前的消息不补写"
+        );
+        assert!(
+            crate::app::helpers::load_pinned_rooms(&storage_of(&fixture.app)).contains(&room_id),
+            "固定状态立即落盘"
+        );
+        assert!(
+            fixture
+                .app
+                .ui
+                .messages
+                .iter()
+                .any(|m| m.dir == "System" && m.text.contains("pinned-room")),
+            "固定后给系统提示"
+        );
+
+        record_room_message(&mut fixture.app, &room_id, &msg("after-pin"), true);
+        let stored = history(&fixture.app, &room_id);
+        assert_eq!(stored.len(), 1);
+        assert!(
+            stored[0].text.contains("after-pin"),
+            "固定后只写固定之后的消息"
+        );
+    }
+
+    #[test]
+    fn unpin_stops_writing_but_keeps_written_history() {
+        let _guard = passphrase::cached_key_test_lock();
+        let mut fixture = fixture();
+        let room_id = [0x23u8; 32];
+        select_room(&mut fixture.app, room_id, "unpin-room");
+
+        set_room_pinned(&mut fixture.app, "", true);
+        record_room_message(&mut fixture.app, &room_id, &msg("m1"), true);
+        assert_eq!(history(&fixture.app, &room_id).len(), 1);
+
+        set_room_pinned(&mut fixture.app, "", false);
+        assert!(!fixture.app.room.is_pinned(&room_id));
+        assert!(
+            !crate::app::helpers::load_pinned_rooms(&storage_of(&fixture.app)).contains(&room_id),
+            "取消固定立即落盘"
+        );
+        record_room_message(&mut fixture.app, &room_id, &msg("m2"), true);
+        assert_eq!(history(&fixture.app, &room_id).len(), 1, "解固定后停写");
+
+        // 再 /pin：继续追加，旧记录不重复
+        set_room_pinned(&mut fixture.app, "", true);
+        record_room_message(&mut fixture.app, &room_id, &msg("m3"), true);
+        let stored = history(&fixture.app, &room_id);
+        assert_eq!(stored.len(), 2);
+        assert!(stored[1].text.contains("m3"));
+    }
+
+    #[test]
+    fn pinned_state_roundtrips_and_missing_record_means_unpinned() {
+        let _guard = passphrase::cached_key_test_lock();
+        let mut fixture = fixture();
+        let room_id = [0x24u8; 32];
+        let storage = storage_of(&fixture.app);
+
+        // 旧库无记录 → 未固定
+        assert!(crate::app::helpers::load_pinned_rooms(&storage).is_empty());
+
+        fixture.app.room.set_pinned(room_id, true);
+        crate::app::helpers::persist_room_pinned(&fixture.app, &room_id).expect("persist pin");
+        let loaded = crate::app::helpers::load_pinned_rooms(&storage);
+        assert!(loaded.contains(&room_id));
+        assert_eq!(loaded.len(), 1);
+
+        // 解固定后记录被删，读回未固定
+        fixture.app.room.set_pinned(room_id, false);
+        crate::app::helpers::persist_room_pinned(&fixture.app, &room_id).expect("persist unpin");
+        assert!(crate::app::helpers::load_pinned_rooms(&storage).is_empty());
+
+        let raw = AppStorage::ks_read(&storage.db, &storage.rooms_ks, |snap, ks| {
+            Ok(snap
+                .iter(ks)
+                .filter_map(|item| item.into_inner().ok())
+                .filter(|(k, _)| k.starts_with(b"room:pinned:"))
+                .map(|(k, _)| k.to_vec())
+                .collect::<Vec<Vec<u8>>>())
+        })
+        .expect("read keyspace");
+        assert!(raw.is_empty(), "解固定后不留记录");
+    }
+
+    #[test]
+    fn pin_accepts_room_id_prefix_and_rejects_bad_ones() {
+        let _guard = passphrase::cached_key_test_lock();
+        let mut fixture = fixture();
+        let first = [0xA1u8; 32];
+        let second = [0xB2u8; 32];
+        select_room(&mut fixture.app, first, "first-room");
+        fixture.app.room.rooms.push((second, "second-room".into()));
+
+        // 当前房间不是目标：按前缀指定第二个房间
+        set_room_pinned(&mut fixture.app, "b2", true);
+        assert!(fixture.app.room.is_pinned(&second));
+        assert!(!fixture.app.room.is_pinned(&first), "当前房间不应被连带固定");
+        assert!(
+            crate::app::helpers::load_pinned_rooms(&storage_of(&fixture.app)).contains(&second)
+        );
+
+        // 空参数回到当前房间
+        set_room_pinned(&mut fixture.app, "", true);
+        assert!(fixture.app.room.is_pinned(&first));
+
+        // 无匹配与重复固定都有提示，且不改状态
+        let before = fixture.app.ui.messages.len();
+        set_room_pinned(&mut fixture.app, "ffff", true);
+        set_room_pinned(&mut fixture.app, "", true);
+        assert!(fixture.app.ui.messages.len() >= before + 2);
+        assert!(fixture.app.room.is_pinned(&first));
+    }
+
+    #[test]
+    fn slash_pin_and_unpin_reach_the_pin_gate() {
+        let _guard = passphrase::cached_key_test_lock();
+        let mut fixture = fixture();
+        let room_id = [0x26u8; 32];
+        select_room(&mut fixture.app, room_id, "cmd-room");
+        let mut tui = crate::ui::term::TuiState::new();
+
+        let prefix = hex::encode(room_id);
+        fixture.app.ui.input_text = format!("/pin {}", &prefix[..4]);
+        crate::app::commands::exec_input(&mut fixture.app, &mut tui);
+        assert!(fixture.app.room.is_pinned(&room_id), "/pin 前缀应固定该房间");
+        record_room_message(&mut fixture.app, &room_id, &msg("via-command"), true);
+        assert_eq!(history(&fixture.app, &room_id).len(), 1);
+
+        fixture.app.ui.input_text = "/unpin".to_owned();
+        crate::app::commands::exec_input(&mut fixture.app, &mut tui);
+        assert!(!fixture.app.room.is_pinned(&room_id), "/unpin 应取消固定");
+        record_room_message(&mut fixture.app, &room_id, &msg("after-unpin"), true);
+        assert_eq!(history(&fixture.app, &room_id).len(), 1);
+    }
+
+    #[test]
+    fn in_memory_messages_drop_the_oldest_beyond_the_cap() {
+        let _guard = passphrase::cached_key_test_lock();
+        let mut fixture = fixture();
+        let room_id = [0x25u8; 32];
+        // 房间未选中 → 进 message_cache
+        fixture.app.room.rooms.push((room_id, "memory-room".into()));
+        for index in 0..(MAX_MEMORY_MESSAGES_PER_ROOM + 10) {
+            record_room_message(&mut fixture.app, &room_id, &msg(&format!("m-{index}")), true);
+        }
+
+        let cache = fixture
+            .app
+            .room
+            .message_cache
+            .get(&room_id)
+            .expect("cache");
+        assert_eq!(cache.len(), MAX_MEMORY_MESSAGES_PER_ROOM);
+        assert!(!cache.iter().any(|m| m.text == "m-0"), "最旧的被丢弃");
+        assert!(
+            cache.iter().any(|m| m.text == "m-509"),
+            "最新一条仍在内存里"
+        );
+        assert!(
+            cache.iter().any(|m| m.dir == "System"),
+            "溢出时给一次系统提示"
+        );
+        assert!(
+            history(&fixture.app, &room_id).is_empty(),
+            "未固定房间不落盘"
+        );
+    }
+}
+

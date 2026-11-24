@@ -7,7 +7,7 @@ use crate::store::storage::AppStorage;
 use crate::ui::l10n;
 use fjall::Readable;
 use parking_lot::Mutex as ParkingMutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -85,6 +85,7 @@ impl App {
                 pending_peer_messages: Vec::new(),
                 room_creators: HashMap::new(),
                 invite_binding: InviteBinding::default(),
+                pinned_rooms: HashSet::new(),
             },
             cfg: AppCfg {
                 cfg_tor_bridge: cfg.tor_bridge.clone(),
@@ -164,6 +165,7 @@ impl App {
                 pending_peer_messages: Vec::new(),
                 room_creators: HashMap::new(),
                 invite_binding: InviteBinding::default(),
+                pinned_rooms: HashSet::new(),
             },
             cfg: AppCfg {
                 cfg_tor_bridge: cfg.tor_bridge.clone(),
@@ -445,6 +447,8 @@ impl App {
                 }
                 self.room.peer_key_packages = peer_kps;
                 self.room.room_creators = load_room_creators(storage);
+                // 固定标记：记录缺失的房间按未固定处理（聊天消息默认只进内存）
+                self.room.pinned_rooms = load_pinned_rooms(storage);
 
                 // 确保默认群组存在
                 let has_default = self.room.rooms.iter().any(|(rid, _)| *rid == default_rid);
@@ -498,7 +502,9 @@ impl App {
                 // Load room messages into cache for all rooms
                 let mut loaded_msgs: Vec<([u8; 32], Vec<Message>)> = Vec::new();
                 for &(rid, _) in &self.room.rooms {
-                    if let Ok(msgs) = crate::store::history::load_room_messages(storage, &rid) {
+                    if let Ok(mut msgs) = crate::store::history::load_room_messages(storage, &rid) {
+                        // 已写历史可能远超内存上限：只留最新的那一段
+                        crate::app::runtime::trim_memory_messages(&mut msgs);
                         if !msgs.is_empty() {
                             crate::dlog!(
                                 "[room-load] loaded {} messages for room {}",

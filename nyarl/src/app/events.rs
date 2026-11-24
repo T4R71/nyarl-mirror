@@ -992,34 +992,8 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
                             },
                         )
                     });
-                    if !routed {
-                        // Only display if this room is currently selected
-                        let is_current_room = app
-                            .room
-                            .selected_room
-                            .and_then(|idx| app.room.rooms.get(idx))
-                            .map(|(rid, _)| *rid == room_id)
-                            .unwrap_or(false);
-                        if is_current_room {
-                            app.ui.messages.push(msg.clone());
-                        } else {
-                            // Store in cache
-                            app.room
-                                .message_cache
-                                .entry(room_id)
-                                .or_default()
-                                .push(msg.clone());
-                        }
-                    }
-
-                    // Persist all room messages
-                    if let Some(ref storage) = app.storage {
-                        let rid = room_id;
-                        let m = msg.clone();
-                        if let Err(e) = crate::store::history::append_message(storage, &m, &rid) {
-                            crate::dlog!("[history] room append failed: {:?}", e);
-                        }
-                    }
+                    // 只进内存（未固定房间重启即消失）；固定过的房间才写加密历史
+                    crate::service::room::record_room_message(app, &room_id, &msg, !routed);
                     if let Some(ref storage) = app.storage {
                         if let Some(state) = app.room.room_keys.get(&room_id) {
                             let rid = room_id;

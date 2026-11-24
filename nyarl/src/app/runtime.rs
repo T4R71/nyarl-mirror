@@ -128,15 +128,30 @@ impl App {
         self.ui.messages.push(msg);
     }
 
+    /// 房间消息进内存视图：当前房间进 `ui.messages`，其余进 `message_cache`。
+    /// 两边都守每房间上限（`MAX_MEMORY_MESSAGES_PER_ROOM`）。
+    pub fn push_room_message(&mut self, room_id: &[u8; 32], msg: Message) {
+        let is_current = self
+            .room
+            .selected_room
+            .and_then(|idx| self.room.rooms.get(idx))
+            .is_some_and(|(rid, _)| rid == room_id);
+        if is_current {
+            push_memory_message(&mut self.ui.messages, msg);
+        } else {
+            push_memory_message(self.room.message_cache.entry(*room_id).or_default(), msg);
+        }
+    }
+
     /// Switch to a specific room: save current messages to cache, load target room messages
     pub fn switch_to_room(&mut self, room_idx: usize) {
         // 1. Save current room messages to cache
         if let Some(old_idx) = self.room.selected_room {
             if let Some((old_rid, _)) = self.room.rooms.get(old_idx) {
                 let old_rid = *old_rid;
-                self.room
-                    .message_cache
-                    .insert(old_rid, std::mem::take(&mut self.ui.messages));
+                let mut moved = std::mem::take(&mut self.ui.messages);
+                trim_memory_messages(&mut moved);
+                self.room.message_cache.insert(old_rid, moved);
             }
         }
         // 2. Set new room
@@ -147,7 +162,8 @@ impl App {
             if let Some(cached) = self.room.message_cache.remove(&rid) {
                 self.ui.messages = cached;
             } else if let Some(ref storage) = self.storage {
-                if let Ok(msgs) = crate::store::history::load_room_messages(storage, &rid) {
+                if let Ok(mut msgs) = crate::store::history::load_room_messages(storage, &rid) {
+                    trim_memory_messages(&mut msgs);
                     self.ui.messages = msgs;
                 }
             }
@@ -160,14 +176,41 @@ impl App {
         if let Some(old_idx) = self.room.selected_room {
             if let Some((old_rid, _)) = self.room.rooms.get(old_idx) {
                 let old_rid = *old_rid;
-                self.room
-                    .message_cache
-                    .insert(old_rid, std::mem::take(&mut self.ui.messages));
+                let mut moved = std::mem::take(&mut self.ui.messages);
+                trim_memory_messages(&mut moved);
+                self.room.message_cache.insert(old_rid, moved);
             }
         }
         self.room.selected_room = None;
         self.ui.auto_scroll = true;
     }
+}
+
+/// 把一组内存消息裁到每房间上限内（丢最旧），返回丢弃的条数。
+pub(crate) fn trim_memory_messages(buf: &mut Vec<Message>) -> usize {
+    let excess = buf.len().saturating_sub(MAX_MEMORY_MESSAGES_PER_ROOM);
+    if excess > 0 {
+        buf.drain(..excess);
+    }
+    excess
+}
+
+/// 追加一条内存消息并守住每房间上限：溢出时丢最旧，并留一条系统提示。
+pub(crate) fn push_memory_message(buf: &mut Vec<Message>, msg: Message) {
+    buf.push(msg);
+    if buf.len() <= MAX_MEMORY_MESSAGES_PER_ROOM {
+        return;
+    }
+    // 提示本身也占一格：多丢一条给它腾位置
+    let dropped = buf.len() - MAX_MEMORY_MESSAGES_PER_ROOM + 1;
+    buf.drain(..dropped);
+    let notice = Message::from_parts(
+        MsgDir::System,
+        "",
+        &crate::ui::l10n::tr_fmt1("msg_memory_trimmed", &dropped),
+        now_time(),
+    );
+    buf.push(notice);
 }
 
 #[cfg(test)]

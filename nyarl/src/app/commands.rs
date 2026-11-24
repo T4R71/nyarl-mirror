@@ -79,6 +79,16 @@ pub fn exec_input(app: &mut App, tui: &mut TuiState) {
                 crate::service::room::room_info(app);
             }
 
+            "pin" => {
+                let arg = parts.get(1..).unwrap_or(&[]).join(" ");
+                crate::service::room::set_room_pinned(app, &arg, true);
+            }
+
+            "unpin" => {
+                let arg = parts.get(1..).unwrap_or(&[]).join(" ");
+                crate::service::room::set_room_pinned(app, &arg, false);
+            }
+
             "kick" => {
                 let arg = parts.get(1..).unwrap_or(&[]).join(" ");
                 crate::service::membership::kick_member(app, &arg);
@@ -98,6 +108,8 @@ pub fn exec_input(app: &mut App, tui: &mut TuiState) {
                     l10n::tr("help_roominfo"),
                     l10n::tr("help_kick"),
                     l10n::tr("help_leave"),
+                    l10n::tr("help_pin"),
+                    l10n::tr("help_unpin"),
                     l10n::tr("help_sendfile"),
                     l10n::tr("help_settings"),
                     l10n::tr("help_status"),
