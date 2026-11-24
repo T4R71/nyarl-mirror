@@ -9,33 +9,61 @@
 //!   [49, 97)      槽 B（假库）  同上
 //!   [97, 99)      device_len    设备因子密封块长度
 //!   [99, 512)     device_area   密封块（TPM 输出，不透明）+ 随机填充
-//! [512, ...)     定长页日志，每页 4096 字节
+//! [1024, ...)    定长页日志，每页 4096 字节
 //! ```
 //!
 //! 两个密钥槽等长、建库时都预分配：未使用的槽是 48 字节 CSPRNG 随机，已使用
 //! 的槽是随机 salt 加 HKDF 输出的 verifier，二者在字节层面同分布，也没有任何
 //! 一位表示「这个槽被用了」。所以文件本身看不出存在几个库、更看不出哪个是真
 //! 库；`/duress set` 只把槽 B 的 48 字节从随机换成一枚新的随机 salt 加新
-//! verifier，文件长度与其余字节完全不变。头部没有魔数、没有零区。
+//! verifier，文件长度与其余字节完全不变。头部没有魔数、没有零区、没有版本串。
 //!
-//! 旧版头部（v1，320 字节单槽）在打开时按文件长度识别并升级到本版：页内容
-//! 原样平移到新偏移（页号不变，所以不需要任何区密钥），临时文件 + 原子替换。
+//! ### 头部尾部：链锚与头部 MAC
+//!
+//! ```text
+//! [0, 99)         flags + 两个密钥槽 + device_len（同 v2）
+//! [99, 872)       设备因子区（密封块 + 随机填充）
+//! [872, 992)      三个区的链锚，每区 40 字节：掩码后的页号(8) || 链尾(32)
+//! [992, 1024)     头部 MAC（认证区密钥的 keyed HMAC-SHA256）
+//! ```
+//!
+//! 链锚的 40 字节写入时把「该区最后一页的物理页号」与链尾前 8 字节异或，所以
+//! 无论这个区用没用过，读出来都是均匀随机值：看不出某一区是否存在。锚旁边另有
+//! 每区 32 字节的「锚已建立」标签，取值是 `HKDF(区密钥, "…anchor-tag…")`；
+//! 未建立时是一段 CSPRNG 随机，二者同分布，同样不泄露任何一区的状态。头部 MAC
+//! 用认证区（设备因子）派生密钥，覆盖除自身之外的全部头部字节——改 salt、改
+//! 页数、改锚都会在打开时报错。
+//!
+//! 旧版头部（v1，320 字节单槽；v2，512 字节双槽但无链锚与 MAC）在打开时按文件
+//! 长度识别并升级到本版：页内容原样平移到新偏移（页号不变，所以不需要任何区
+//! 密钥），临时文件 + 原子替换。升级后的锚是随机的（「未建立」），首次扫描把
+//! 实际链尾写进锚，从此该区受回滚检测保护。
 //!
 //! ## 页
 //!
-//! 每页恰好 4096 字节 = `XChaCha20-Poly1305(page_key, 4056 字节明文)`，密文
-//! 前 24 字节是随机 nonce。区标识 0 = 设备区、1 = 真库区、2 = 假库区；同一条
-//! 页日志上两个库的页交错存放，页的区标识在 AEAD 明文里，不看密钥无法把页归
-//! 到某个库。页密钥由**区密钥 + 区标识 + 页号**经 HKDF-SHA256 派生：
+//! 每页恰好 4096 字节：
 //!
 //! ```text
-//! page_key = HKDF(region_key, "nyarl-container-page-v1" || region || page_no)
+//! [0, 24)     nonce
+//! [24, 56)    prev_page_hash = 同区前一页的链值（明文，供「这一页属不属于本链」判定）
+//! [56, 4080)  XChaCha20-Poly1305 密文（明文 4024 字节）
+//! [4080, 4096) 认证标签
 //! ```
 //!
-//! 页号与区标识被绑进密钥（与把二者当 AEAD AAD 等价：改动任何一项该页都认
-//! 证失败），页内明文头里另抄一份供重建索引时交叉校验。
+//! 区标识 0 = 设备区、1 = 真库区、2 = 假库区；同一条页日志上两个库的页交错
+//! 存放，页的区标识在 AEAD 明文里，不看密钥无法把页归到某个库。页密钥由
+//! **区密钥 + 区标识 + 页号**经 HKDF-SHA256 派生：
 //!
-//! 页明文（4056 字节）：
+//! ```text
+//! page_key  = HKDF(region_key, "nyarl-container-page-v1" || region || page_no)
+//! chain_key = HKDF(region_key, "nyarl-container-page-chain-v1")
+//! chain     = HMAC-SHA256(chain_key, region || page_no || prev || 整页 4096 字节)
+//! ```
+//!
+//! 页号与区标识被绑进密钥（等价于把二者当 AEAD AAD：改动任何一项该页都认证
+//! 失败），页内明文头里另抄一份供重建索引时交叉校验。
+//!
+//! 页明文（4024 字节）：
 //!
 //! ```text
 //! [0]      region
@@ -45,8 +73,31 @@
 //! [6, 8)   reserved
 //! [8, 16)  page_no
 //! [16, 20) record_id
-//! [20, ..) 记录片段（4036 字节），尾部补零
+//! [20, 52) prev_page_hash（与明文前缀里的副本交叉校验，防改写前缀）
+//! [52, ..) 记录片段（3972 字节），尾部补零
 //! ```
+//!
+//! ### 链式认证
+//!
+//! 同一页日志上两个库交错写页，所以**每个区各自一条链**（设备区、真库区、
+//! 假库区各一条），互不牵连：某区的链只由该区的页按文件顺序串起来，另一库的
+//! 页不进本区链。打开时按页号顺序重建，每遇到一个属于本区的页就要求
+//! `prev == 本区当前链尾`，然后 `链尾 = chain(该页)`；最后要求本区链尾等于
+//! 头部锚里记的值（崩溃前把锚写成祖先值也算通过）。
+//!
+//! 一页能不能算「属于本区链」用明文前缀里的 prev 判定：prev 等于本区当前链尾
+//! 的页必然是本区链的下一页（32 字节碰撞概率可忽略）；它若同时认证失败，就是
+//! 本区的页被改过或被贴回旧页——报错并拒绝打开。prev 不等于本区链尾的页，先
+//! 用本区密钥试解，解得开说明链断了（丢页、换序、贴回）——也报错；解不开才按
+//! **未分配空间**处理（那是另一库的页、或真正的空洞）。绝不无条件跳过。
+//!
+//! ### 回滚与截断
+//!
+//! 头部每个区记一枚链锚（该区最后一页的页号 + 链值），每次落盘页之后写头部。
+//! 于是「把页日志整体或局部贴回早期状态」「截掉尾部若干页」「删一页再补一段
+//! 垃圾」都会让本区链尾对不上头部锚而被拒。**已知残留**：把整份文件（含头部）
+//! 一起回滚到早期快照，在纯离线状态下不可检测——那需要文件之外的单调计数器；
+//! 这里只在报告里记为残留风险，不做假的承诺。
 //!
 //! 一条记录（一次事务在一个区内要落的全部条目）超过一页时切成同 `record_id`
 //! 的多个片段顺序写入；重建索引时片段收齐才生效，所以崩溃最多丢掉最后一条
@@ -87,11 +138,14 @@
 //!
 //! ## 崩溃恢复
 //!
-//! 打开时顺序扫描页：页号连续、每页独立认证。解不开的页（另一个库的页、缺区密钥、
-//! 或真的损坏）一律跳过并计入 `opaque_pages`：不截断、不猜测——它完全可能正是
-//! 另一个库的最后一条记录，截了就丢数据。解锁后重扫，本区的记录全部补齐。
-//! 代价是两个库共处一个页日志时，无法区分「这一页是另一个库的」与「这一页是我
-//! 自己的、但位翻转了」，所以本区内的静默损坏也会被当作无关页跳过。
+//! 打开时顺序扫描页：页号连续、每页先过链判定再独立认证。解不开且不属于本区
+//! 链的页（另一个库的页、缺区密钥、或真正的空洞）按**未分配空间**处理，计入
+//! `opaque_pages`：不截断、不猜测——它完全可能正是另一个库的最后一条记录，
+//! 截了就丢数据。解不开但 prev 声明属于本区链的页直接报错。解锁后重扫，本区的
+//! 记录全部补齐。
+//!
+//! 页先落盘、头部后落盘：崩溃后头部里的锚最多只是链上的某个祖先，扫描到该祖先
+//! 即算通过，所以崩溃不会把库锁死；而贴着祖先之后的页仍要靠链验证，不能凭空造。
 
 use crate::crypto::kdf;
 use crate::crypto::sealed_box;
@@ -116,9 +170,11 @@ pub const CONTAINER_FILE_NAME: &str = "vault.dat";
 /// 页大小（含 nonce 与认证标签）。
 pub const PAGE_SIZE: usize = 4096;
 /// 头部长度。
-pub const HEADER_LEN: usize = 512;
+pub const HEADER_LEN: usize = 1024;
 
-/// 旧版（单密钥槽）头部长度：仅在打开旧文件时用于识别布局。
+/// 上一版头部长度（双密钥槽、无链锚与头部 MAC）：仅用于识别旧文件的布局。
+const HEADER_LEN_V2: usize = 512;
+/// 更早版本头部长度（单密钥槽）：同上。
 const HEADER_LEN_V1: usize = 320;
 
 /// 密钥槽数量：0 = 真库、1 = 假库。两槽等长、建库时全部预分配。
@@ -130,9 +186,15 @@ pub const SLOT_DURESS: usize = 1;
 
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
-const PAGE_PLAIN: usize = PAGE_SIZE - NONCE_LEN - TAG_LEN;
-const PAGE_HDR: usize = 20;
+/// 链值长度：同区前一页的 MAC。
+const CHAIN_LEN: usize = 32;
+/// 页的非密文前缀：nonce + 前一页链值。
+const PAGE_PREFIX: usize = NONCE_LEN + CHAIN_LEN;
+const PAGE_PLAIN: usize = PAGE_SIZE - PAGE_PREFIX - TAG_LEN;
+const PAGE_HDR: usize = 20 + CHAIN_LEN;
 const PAGE_DATA: usize = PAGE_PLAIN - PAGE_HDR;
+/// 本版之前写入的页：非密文部分只有 nonce，没有链字段（只读兼容）。
+const LEGACY_PAGE_PLAIN: usize = PAGE_SIZE - NONCE_LEN - TAG_LEN;
 
 /// 密钥槽里 salt 的长度。
 pub const SALT_LEN: usize = 16;
@@ -142,8 +204,24 @@ const SLOT_LEN: usize = SALT_LEN + VERIFIER_LEN;
 const SEALED_DEVICE_LEN: usize = 256;
 /// 头部里设备因子长度字段的位置（两个密钥槽之后）。
 const DEVICE_LEN_OFFSET: usize = 1 + SLOT_COUNT * SLOT_LEN;
-/// 头部里设备因子占用区（长度字段之后到文件头末尾）：密封块占前一段，其余随机。
-const DEVICE_AREA_LEN: usize = HEADER_LEN - (DEVICE_LEN_OFFSET + 2);
+/// 区数量：设备区 + 真库区 + 假库区，每区一条独立页链。
+const REGION_COUNT: usize = 3;
+/// 一个区的链锚长度：掩码页号(8) + 链尾(32)。
+const ANCHOR_LEN: usize = 8 + CHAIN_LEN;
+/// 一个区「锚已建立」标签的长度。
+const ANCHOR_TAG_LEN: usize = 32;
+/// 头部 MAC 长度。
+const HEADER_MAC_LEN: usize = 32;
+/// 头部 MAC 在头部内的偏移（头部最末尾）。
+const HEADER_MAC_OFFSET: usize = HEADER_LEN - HEADER_MAC_LEN;
+/// 头部完整性校验值长度（无密钥，只挡损坏与不会重算的篡改）。
+const INTEGRITY_LEN: usize = 16;
+/// 头部完整性校验值在头部内的偏移。
+const INTEGRITY_OFFSET: usize = HEADER_MAC_OFFSET - INTEGRITY_LEN;
+/// 区锚（含标签）在头部内的偏移：三个区各自定长，两种库写入形态一致。
+const ANCHOR_OFFSET: usize = INTEGRITY_OFFSET - (ANCHOR_LEN + ANCHOR_TAG_LEN) * REGION_COUNT;
+/// 头部里设备因子占用区（长度字段之后到区锚之前）：密封块占前一段，其余随机。
+const DEVICE_AREA_LEN: usize = ANCHOR_OFFSET - (DEVICE_LEN_OFFSET + 2);
 const FLAG_PROFILE: u8 = 1 << 0;
 const FLAG_DEVICE: u8 = 1 << 1;
 
@@ -155,6 +233,11 @@ const REGION_REAL: u8 = 1;
 const REGION_DURESS: u8 = 2;
 
 const LOG_PAGE_INFO: &[u8] = b"nyarl-container-page-v1";
+const PAGE_CHAIN_INFO: &[u8] = b"nyarl-container-page-chain-v1";
+/// 区链起点的派生信息：链首的 prev 不能是全零，见 [initial_chain_tail]。
+const CHAIN_SEED_INFO: &[u8] = b"nyarl-container-chain-seed-v1";
+const ANCHOR_TAG_INFO: &[u8] = b"nyarl-container-anchor-tag-v1";
+const HEADER_MAC_INFO: &[u8] = b"nyarl-container-header-mac-v1";
 const KEY_INDEX_INFO: &[u8] = b"nyarl-container-key-index-v1";
 const KEY_TAG_INFO: &[u8] = b"nyarl-container-key-tag-v1";
 const AUTH_REGION_INFO: &[u8] = b"nyarl-container-auth-region-v1";
@@ -252,6 +335,56 @@ impl KeySlot {
     }
 }
 
+/// 一个区的链锚：该区最后一页的物理页号与该页的链值。
+///
+/// 写入时把页号与链尾前 8 字节异或，读出来是均匀随机值：从没用过的区与建过锚
+/// 的区在字节上同分布，看不出某一区是否存在。
+#[derive(Debug, Clone, Copy)]
+struct RegionAnchor {
+    last_slot: u64,
+    tail: [u8; CHAIN_LEN],
+}
+
+impl RegionAnchor {
+    fn random() -> Self {
+        let mut raw = [0u8; ANCHOR_LEN];
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut raw);
+        Self::decode(&raw)
+    }
+
+    fn encode_into(&self, out: &mut [u8]) {
+        let Some(target) = out.get_mut(..ANCHOR_LEN) else {
+            return;
+        };
+        let (head, tail_part) = target.split_at_mut(8);
+        tail_part.copy_from_slice(&self.tail);
+        let mut mask = [0u8; 8];
+        mask.copy_from_slice(&self.tail[..8]);
+        let mut masked = self.last_slot.to_le_bytes();
+        for (byte, key) in masked.iter_mut().zip(mask.iter()) {
+            *byte ^= *key;
+        }
+        head.copy_from_slice(&masked);
+    }
+
+    fn decode(raw: &[u8]) -> Self {
+        let mut tail = [0u8; CHAIN_LEN];
+        for (byte, source) in tail.iter_mut().zip(raw.get(8..ANCHOR_LEN).unwrap_or(&[])) {
+            *byte = *source;
+        }
+        let mut masked = [0u8; 8];
+        for (byte, source) in masked.iter_mut().zip(raw.get(..8).unwrap_or(&[])) {
+            *byte = *source;
+        }
+        let mut mask = [0u8; 8];
+        mask.copy_from_slice(&tail[..8]);
+        Self {
+            last_slot: u64::from_le_bytes(masked) ^ u64::from_le_bytes(mask),
+            tail,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Header {
     /// 两个等长密钥槽：0 = 真库、1 = 假库。
@@ -260,6 +393,15 @@ struct Header {
     device_sealed: Vec<u8>,
     /// 设备因子占用区里没被密封块盖住的随机填充：让头部不出现可辨认的零区。
     device_pad: [u8; DEVICE_AREA_LEN],
+    /// 三个区各自的链锚：该区最后一页的页号与链值。
+    anchors: [RegionAnchor; REGION_COUNT],
+    /// 三个区各自的「锚已建立」标签：等于 `HKDF(区密钥, ANCHOR_TAG_INFO)` 表示
+    /// 锚可信；否则是一段随机字节，表示该区还没建立过锚（升级来的旧文件）。
+    anchor_tags: [[u8; ANCHOR_TAG_LEN]; REGION_COUNT],
+    /// 头部 MAC：认证区密钥的 keyed HMAC-SHA256。设备因子尚未装填时是随机字节。
+    mac: [u8; HEADER_MAC_LEN],
+    /// 头部完整性校验值（从盘上读到的那个；写盘时由 [Header::encode] 重算）。
+    integrity: [u8; INTEGRITY_LEN],
     has_profile: bool,
     has_device: bool,
 }
@@ -270,16 +412,23 @@ impl Header {
         let mut device_sealed = vec![0u8; SEALED_DEVICE_LEN];
         rand::RngCore::fill_bytes(&mut rand::rng(), &mut device_pad);
         rand::RngCore::fill_bytes(&mut rand::rng(), &mut device_sealed);
-        Self {
+        let mut header = Self {
             slots: [KeySlot::random(), KeySlot::random()],
             device_sealed,
             device_pad,
+            anchors: [RegionAnchor::random(), RegionAnchor::random(), RegionAnchor::random()],
+            anchor_tags: random_anchor_tags(),
+            mac: random_mac(),
+            integrity: [0u8; INTEGRITY_LEN],
             has_profile: false,
             has_device: false,
-        }
+        };
+        header.integrity = header.integrity_of();
+        header
     }
 
-    fn encode(&self) -> [u8; HEADER_LEN] {
+    /// 头部字节：完整性字段先按结构体现状写入，再由 [Header::encode] 覆盖成重算值。
+    fn encode_raw(&self) -> [u8; HEADER_LEN] {
         let mut out = [0u8; HEADER_LEN];
         let mut flags = 0u8;
         if self.has_profile {
@@ -302,7 +451,7 @@ impl Header {
             slot.copy_from_slice(&u16::try_from(stored).unwrap_or(0).to_le_bytes());
         }
         let bytes_start = DEVICE_LEN_OFFSET + 2;
-        if let Some(slot) = out.get_mut(bytes_start..HEADER_LEN) {
+        if let Some(slot) = out.get_mut(bytes_start..ANCHOR_OFFSET) {
             slot.copy_from_slice(&self.device_pad);
             if let (Some(target), Some(source)) =
                 (slot.get_mut(..stored), self.device_sealed.get(..stored))
@@ -310,7 +459,66 @@ impl Header {
                 target.copy_from_slice(source);
             }
         }
+        for (index, (anchor, tag)) in self
+            .anchors
+            .iter()
+            .zip(self.anchor_tags.iter())
+            .enumerate()
+        {
+            let start = ANCHOR_OFFSET + index * (ANCHOR_LEN + ANCHOR_TAG_LEN);
+            if let Some(target) = out.get_mut(start..start + ANCHOR_LEN) {
+                anchor.encode_into(target);
+            }
+            let tag_start = start + ANCHOR_LEN;
+            if let Some(target) = out.get_mut(tag_start..tag_start + ANCHOR_TAG_LEN) {
+                target.copy_from_slice(tag);
+            }
+        }
+        if let Some(target) = out.get_mut(INTEGRITY_OFFSET..HEADER_MAC_OFFSET) {
+            target.copy_from_slice(&self.integrity);
+        }
+        if let Some(target) = out.get_mut(INTEGRITY_OFFSET..HEADER_MAC_OFFSET) {
+            target.copy_from_slice(&self.integrity);
+        }
+        if let Some(target) = out.get_mut(HEADER_MAC_OFFSET..HEADER_LEN) {
+            target.copy_from_slice(&self.mac);
+        }
         out
+    }
+
+    /// 头部完整性校验值：不含密钥的 SHA-256 前缀，覆盖该字段与 MAC 以外的头部字节。
+    ///
+    /// 有设备因子时真正的认证是 MAC；没有设备因子时头部没有任何可用密钥，这枚
+    /// 校验值只能挡住损坏与不会重算的篡改（见 [Container::verify_header]）。
+    fn integrity_of(&self) -> [u8; INTEGRITY_LEN] {
+        use sha2::{Digest as _, Sha256};
+        let mut bytes = self.encode_raw();
+        if let Some(field) = bytes.get_mut(INTEGRITY_OFFSET..HEADER_LEN) {
+            field.fill(0);
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        let digest = hasher.finalize();
+        let mut out = [0u8; INTEGRITY_LEN];
+        if let (Some(target), Some(source)) = (out.get_mut(..), digest.get(..INTEGRITY_LEN)) {
+            target.copy_from_slice(source);
+        }
+        out
+    }
+
+    /// 写盘用的头部字节：完整性字段总是重算，结构体里的旧值不影响结果。
+    fn encode(&self) -> [u8; HEADER_LEN] {
+        let mut bytes = self.encode_raw();
+        let integrity = self.integrity_of();
+        if let Some(field) = bytes.get_mut(INTEGRITY_OFFSET..HEADER_MAC_OFFSET) {
+            field.copy_from_slice(&integrity);
+        }
+        bytes
+    }
+
+    /// 完整性校验：盘上读到的值必须等于按当前内容重算的值。
+    fn verify_integrity(&self) -> bool {
+        self.integrity_of().ct_eq(&self.integrity).unwrap_u8() == 1
     }
 
     fn decode(raw: &[u8]) -> Result<Self, KvError> {
@@ -334,7 +542,7 @@ impl Header {
         let stored = usize::from(device_len).min(SEALED_DEVICE_LEN);
         let bytes_start = DEVICE_LEN_OFFSET + 2;
         let area = raw
-            .get(bytes_start..HEADER_LEN)
+            .get(bytes_start..ANCHOR_OFFSET)
             .ok_or_else(|| KvError::new("container header device factor is truncated"))?;
         let mut device_pad = [0u8; DEVICE_AREA_LEN];
         device_pad.copy_from_slice(area);
@@ -342,42 +550,87 @@ impl Header {
             .get(..stored)
             .ok_or_else(|| KvError::new("container header device factor is truncated"))?
             .to_vec();
+        let mut anchors = [RegionAnchor::random(); REGION_COUNT];
+        let mut anchor_tags = random_anchor_tags();
+        for index in 0..REGION_COUNT {
+            let start = ANCHOR_OFFSET + index * (ANCHOR_LEN + ANCHOR_TAG_LEN);
+            anchors[index] = RegionAnchor::decode(
+                raw.get(start..start + ANCHOR_LEN)
+                    .ok_or_else(|| KvError::new("container chain anchor is truncated"))?,
+            );
+            anchor_tags[index].copy_from_slice(
+                raw.get(start + ANCHOR_LEN..start + ANCHOR_LEN + ANCHOR_TAG_LEN)
+                    .ok_or_else(|| KvError::new("container chain anchor tag is truncated"))?,
+            );
+        }
+        let mut integrity = [0u8; INTEGRITY_LEN];
+        integrity.copy_from_slice(
+            raw.get(INTEGRITY_OFFSET..HEADER_MAC_OFFSET)
+                .ok_or_else(|| KvError::new("container header integrity is truncated"))?,
+        );
+        let mut mac = [0u8; HEADER_MAC_LEN];
+        mac.copy_from_slice(
+            raw.get(HEADER_MAC_OFFSET..HEADER_LEN)
+                .ok_or_else(|| KvError::new("container header mac is truncated"))?,
+        );
         Ok(Self {
             slots,
             device_sealed,
             device_pad,
+            anchors,
+            anchor_tags,
+            mac,
+            integrity,
             has_profile: flags & FLAG_PROFILE != 0,
             has_device: flags & FLAG_DEVICE != 0,
         })
     }
+
+    /// 用认证区密钥重算并写入头部 MAC。
+    fn seal_mac(&mut self, key: &[u8; 32]) {
+        let bytes = self.encode();
+        self.mac = header_mac(&bytes, key);
+    }
+
+    /// 恒定时间校验头部 MAC。
+    fn verify_mac(&self, key: &[u8; 32]) -> bool {
+        let bytes = self.encode();
+        header_mac(&bytes, key).ct_eq(&self.mac).unwrap_u8() == 1
+    }
 }
 
-/// 旧版（v1）头部：只有一个密钥槽，偏移与新版不同。只在打开旧文件时解析一次，
-/// 随即升级到新版布局。
+/// 旧布局头部（v1 单槽 320 字节 / v2 双槽 512 字节）：只有 flags + 密钥槽 +
+/// 设备因子，没有链锚与头部 MAC。只在打开旧文件时解析一次，随即升级到本版。
 struct LegacyHeader {
     flags: u8,
-    slot: KeySlot,
+    slots: [KeySlot; SLOT_COUNT],
     device_sealed: Vec<u8>,
 }
 
 impl LegacyHeader {
-    fn decode(raw: &[u8]) -> Result<Self, KvError> {
-        if raw.len() != HEADER_LEN_V1 {
+    /// `slot_count` 是旧布局里的密钥槽数量（v1 = 1、v2 = 2）。
+    fn decode(raw: &[u8], slot_count: usize) -> Result<Self, KvError> {
+        if raw.len() < 1 + slot_count * SLOT_LEN + 2 {
             return Err(KvError::new("legacy container header has an invalid length"));
         }
         let flags = raw.first().copied().unwrap_or(0);
-        let slot = KeySlot::decode(
-            raw.get(1..1 + SLOT_LEN)
-                .ok_or_else(|| KvError::new("legacy container key slot is truncated"))?,
-        )?;
+        let mut slots = [KeySlot::random(), KeySlot::random()];
+        for (index, slot) in slots.iter_mut().take(slot_count).enumerate() {
+            let start = 1 + index * SLOT_LEN;
+            *slot = KeySlot::decode(
+                raw.get(start..start + SLOT_LEN)
+                    .ok_or_else(|| KvError::new("legacy container key slot is truncated"))?,
+            )?;
+        }
+        let len_offset = 1 + slot_count * SLOT_LEN;
         let device_len = raw
-            .get(1 + SLOT_LEN..1 + SLOT_LEN + 2)
+            .get(len_offset..len_offset + 2)
             .and_then(|bytes| bytes.try_into().ok())
             .map(u16::from_le_bytes)
             .ok_or_else(|| KvError::new("legacy container device length is truncated"))?;
         let stored = usize::from(device_len).min(SEALED_DEVICE_LEN);
         let area = raw
-            .get(1 + SLOT_LEN + 2..HEADER_LEN_V1)
+            .get(len_offset + 2..)
             .ok_or_else(|| KvError::new("legacy container device factor is truncated"))?;
         let device_sealed = area
             .get(..stored)
@@ -385,28 +638,36 @@ impl LegacyHeader {
             .to_vec();
         Ok(Self {
             flags,
-            slot,
+            slots,
             device_sealed,
         })
     }
 
-    /// 升级成新版头部：真库槽沿用旧值，假库槽与设备区填充保持 CSPRNG 随机。
+    /// 升级成新版头部：密钥槽沿用旧值，链锚与头部 MAC 留成随机（「未建立」）。
     fn upgrade(self) -> Header {
         let mut header = Header::blank();
-        header.slots[SLOT_REAL] = self.slot;
+        for (index, slot) in self.slots.iter().enumerate() {
+            header.slots[index] = *slot;
+        }
         header.device_sealed = self.device_sealed;
         header.has_profile = self.flags & FLAG_PROFILE != 0;
         header.has_device = self.flags & FLAG_DEVICE != 0;
+        header.integrity = header.integrity_of();
         header
     }
 }
 
-/// 把旧版（320 字节单槽头部）容器升级到本版布局：页字节原样平移到新偏移。
+/// 把旧布局容器升级到本版布局：页字节原样平移到新偏移。
 ///
 /// 页号不变，所以这一步不需要任何区密钥，也不会改变任何页的密文。先写临时
 /// 文件再原子替换：中途失败时原文件原封不动。
-fn migrate_legacy_layout(path: &Path, len: u64, header: &Header) -> Result<(), KvError> {
-    let shift = (HEADER_LEN - HEADER_LEN_V1) as u64;
+fn migrate_legacy_layout(
+    path: &Path,
+    len: u64,
+    old_header_len: usize,
+    header_bytes: &[u8],
+) -> Result<(), KvError> {
+    let shift = HEADER_LEN as u64 - old_header_len as u64;
     let temp_path = path.with_extension("dat.upgrade");
     let result = (|| -> Result<(), KvError> {
         let mut source = File::open(path)
@@ -419,10 +680,10 @@ fn migrate_legacy_layout(path: &Path, len: u64, header: &Header) -> Result<(), K
             .open(&temp_path)
             .map_err(|error| KvError::new(format!("create upgrade file: {error}")))?;
         target
-            .write_all(&header.encode())
+            .write_all(header_bytes)
             .map_err(|error| KvError::new(format!("write upgrade header: {error}")))?;
         let mut buffer = vec![0u8; 1 << 20];
-        let mut offset = HEADER_LEN_V1 as u64;
+        let mut offset = old_header_len as u64;
         while offset < len {
             let want = usize::try_from((len - offset).min(buffer.len() as u64))
                 .unwrap_or(buffer.len());
@@ -441,7 +702,7 @@ fn migrate_legacy_layout(path: &Path, len: u64, header: &Header) -> Result<(), K
             offset += want as u64;
         }
         target
-            .set_len(HEADER_LEN as u64 + (len - HEADER_LEN_V1 as u64))
+            .set_len(HEADER_LEN as u64 + (len - old_header_len as u64))
             .map_err(|error| KvError::new(format!("size upgrade file: {error}")))?;
         target
             .sync_all()
@@ -478,6 +739,131 @@ fn page_key(region_key: &[u8; 32], region: u8, page_no: u64) -> Result<[u8; 32],
     hkdf32(region_key, &info)
 }
 
+/// 一区的页链密钥：与页密钥分开，链值（该页的 MAC）由它算出。
+fn chain_key(region_key: &[u8; 32]) -> Result<[u8; 32], KvError> {
+    hkdf32(region_key, PAGE_CHAIN_INFO)
+}
+
+/// 一区链的起点：由该区链密钥派生的伪随机值，取代「全零」当链首的 prev。
+///
+/// 用全零当链首会在每页固定偏移留下 32 字节零区，等于把「这一页是某条链的第一
+/// 页」写在文件里——不看密钥也能数出有几个区在用，两个库的存在就漏了。改成与链
+/// 值同分布的派生值后，链首页与中间页在字节上看不出差别。
+fn initial_chain_tail(chain_key: &[u8; 32], region: u8) -> Result<[u8; CHAIN_LEN], KvError> {
+    let mut info = Vec::with_capacity(CHAIN_SEED_INFO.len() + 1);
+    info.extend_from_slice(CHAIN_SEED_INFO);
+    info.push(region);
+    hkdf32(chain_key, &info)
+}
+
+/// 一个区的「链锚已建立」标签：写在头部锚旁边，用来区分「锚可信」与「还没建过
+/// 锚（升级来的旧文件）」。没有区密钥算不出它，因此不可伪造。
+fn anchor_tag(region_key: &[u8; 32]) -> Result<[u8; ANCHOR_TAG_LEN], KvError> {
+    hkdf32(region_key, ANCHOR_TAG_INFO)
+}
+
+/// 头部 MAC 的密钥：由认证区密钥派生。拿不到设备因子就没有这把钥匙，也就没有
+/// 能验证头部的手段——那种情形一律拒绝打开（fail closed）。
+fn header_mac_key(auth_region_key: &[u8; 32]) -> Result<[u8; 32], KvError> {
+    hkdf32(auth_region_key, HEADER_MAC_INFO)
+}
+
+fn random_mac() -> [u8; HEADER_MAC_LEN] {
+    let mut mac = [0u8; HEADER_MAC_LEN];
+    rand::RngCore::fill_bytes(&mut rand::rng(), &mut mac);
+    mac
+}
+
+fn random_anchor_tags() -> [[u8; ANCHOR_TAG_LEN]; REGION_COUNT] {
+    let mut tags = [[0u8; ANCHOR_TAG_LEN]; REGION_COUNT];
+    for tag in &mut tags {
+        rand::RngCore::fill_bytes(&mut rand::rng(), tag);
+    }
+    tags
+}
+
+/// HMAC-SHA256。头部 MAC 与页链值都用它。
+fn hmac_sha256(key: &[u8; 32], data: &[u8]) -> [u8; 32] {
+    use sha2::{Digest as _, Sha256};
+    const BLOCK_LEN: usize = 64;
+    let mut inner_pad = [0x36u8; BLOCK_LEN];
+    let mut outer_pad = [0x5Cu8; BLOCK_LEN];
+    for (index, byte) in key.iter().enumerate() {
+        if let (Some(inner), Some(outer)) = (inner_pad.get_mut(index), outer_pad.get_mut(index)) {
+            *inner ^= *byte;
+            *outer ^= *byte;
+        }
+    }
+    let mut inner = Sha256::new();
+    inner.update(inner_pad);
+    inner.update(data);
+    let inner_digest = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(outer_pad);
+    outer.update(inner_digest);
+    let digest = outer.finalize();
+    let mut mac = [0u8; 32];
+    mac.copy_from_slice(&digest);
+    mac
+}
+
+/// 头部 MAC：覆盖除 MAC 字段自身以外的全部头部字节。
+fn header_mac(bytes: &[u8; HEADER_LEN], key: &[u8; 32]) -> [u8; HEADER_MAC_LEN] {
+    let mut covered = *bytes;
+    if let Some(field) = covered.get_mut(HEADER_MAC_OFFSET..HEADER_LEN) {
+        field.fill(0);
+    }
+    hmac_sha256(key, &covered)
+}
+
+/// 一页的链值：本区链密钥下的 MAC，覆盖区标识、物理页号、上一页链值与整页字节。
+///
+/// 覆盖 prev 是为了让「改明文前缀、贴回别处的页」都被发现；覆盖整页字节则把
+/// nonce、密文与认证标签一起锁进链里。
+fn page_chain_value(
+    chain_key: &[u8; 32],
+    region: u8,
+    page_no: u64,
+    prev: &[u8; CHAIN_LEN],
+    raw: &[u8],
+) -> [u8; CHAIN_LEN] {
+    let mut input = Vec::with_capacity(1 + 8 + CHAIN_LEN + raw.len());
+    input.push(region);
+    input.extend_from_slice(&page_no.to_le_bytes());
+    input.extend_from_slice(prev);
+    input.extend_from_slice(raw);
+    hmac_sha256(chain_key, &input)
+}
+
+/// 取一页明文前缀里的 prev（链判定用）。
+fn page_prev_prefix(raw: &[u8]) -> [u8; CHAIN_LEN] {
+    let mut prev = [0u8; CHAIN_LEN];
+    if let Some(source) = raw.get(NONCE_LEN..PAGE_PREFIX) {
+        prev.copy_from_slice(source);
+    }
+    prev
+}
+
+/// 页头交叉校验：页里自称的区、页号与片段编号必须自洽。
+fn check_page_header(header: &PageHeader, region: u8, page_no: u64) -> Result<(), KvError> {
+    if header.region != region {
+        return Err(KvError::new(format!(
+            "container page {page_no} region does not match its key"
+        )));
+    }
+    if header.page_no != page_no {
+        return Err(KvError::new(format!(
+            "container page {page_no} header does not match its position"
+        )));
+    }
+    if header.frag_total == 0 || header.frag_index >= header.frag_total {
+        return Err(KvError::new(format!(
+            "container page {page_no} has an invalid fragment index"
+        )));
+    }
+    Ok(())
+}
+
 fn key_index_key(region_key: &[u8; 32], space: u8) -> Result<[u8; 32], KvError> {
     let mut info = Vec::with_capacity(KEY_INDEX_INFO.len() + 1);
     info.extend_from_slice(KEY_INDEX_INFO);
@@ -499,9 +885,12 @@ struct PageHeader {
     frag_total: u16,
     page_no: u64,
     record_id: u32,
+    /// 同区前一页的链值：与密文外的明文前缀互为副本，改任一副本都会被发现。
+    prev: [u8; CHAIN_LEN],
 }
 
 impl PageHeader {
+    /// 把页头写进明文的开头（前 `PAGE_HDR` 字节）。
     fn encode_into(&self, out: &mut [u8]) {
         if let Some(slot) = out.get_mut(0) {
             *slot = self.region;
@@ -518,15 +907,21 @@ impl PageHeader {
         if let Some(slot) = out.get_mut(16..20) {
             slot.copy_from_slice(&self.record_id.to_le_bytes());
         }
+        if let Some(slot) = out.get_mut(20..PAGE_HDR) {
+            slot.copy_from_slice(&self.prev);
+        }
     }
 
     fn decode(raw: &[u8]) -> Option<Self> {
+        let mut prev = [0u8; CHAIN_LEN];
+        prev.copy_from_slice(raw.get(20..PAGE_HDR)?);
         Some(Self {
             region: raw.first().copied()?,
             frag_index: u16::from_le_bytes(raw.get(2..4)?.try_into().ok()?),
             frag_total: u16::from_le_bytes(raw.get(4..6)?.try_into().ok()?),
             page_no: u64::from_le_bytes(raw.get(8..16)?.try_into().ok()?),
             record_id: u32::from_le_bytes(raw.get(16..20)?.try_into().ok()?),
+            prev,
         })
     }
 }
@@ -546,6 +941,39 @@ struct PendingRecord {
     buffer: Vec<u8>,
 }
 
+/// 扫描/写入时可用的一套区密钥材料：区密钥与它派生的链密钥。
+struct RegionKeys {
+    region: u8,
+    key: Zeroizing<[u8; 32]>,
+    chain: [u8; CHAIN_LEN],
+}
+
+/// 一页的打开结果。
+enum PageOpen {
+    /// 属于本区链的页（或本版之前写入的旧格式页）。
+    Chained {
+        region: u8,
+        header: PageHeader,
+        fragment: Vec<u8>,
+        value: [u8; CHAIN_LEN],
+    },
+    /// 不属于任何本区链：按未分配空间处理。
+    Unallocated,
+}
+
+/// 扫一遍页日志的结果。
+struct ScanOutcome {
+    page_count: u64,
+    opaque_pages: u64,
+    tails: [[u8; CHAIN_LEN]; REGION_COUNT],
+    last_slot: [Option<u64>; REGION_COUNT],
+    /// 需要写回头部的新链锚（连同该区的「锚已建立」标签）。
+    anchors: [Option<(RegionAnchor, [u8; ANCHOR_TAG_LEN])>; REGION_COUNT],
+    next_record_id: u32,
+    /// 需要把文件截到这么多页（末尾只有不完整记录，或扫描期间被改短）。
+    truncate_to: Option<u64>,
+}
+
 /// 容器状态。所有方法都在外层 `Mutex` 之内调用。
 struct Container {
     path: PathBuf,
@@ -559,9 +987,16 @@ struct Container {
     spaces: Vec<BTreeMap<Vec<u8>, Vec<u8>>>,
     alive: Vec<bool>,
     page_count: u64,
-    /// 扫描时解不开的页数（属于另一个库，或缺少区密钥）。>0 表示索引可能不完整。
+    /// 扫描时按未分配空间处理掉的页数（另一个库的页、缺区密钥、或真空洞）。
+    /// >0 表示索引可能不完整，且此时绝不压实。
     opaque_pages: u64,
     next_record_id: u32,
+    /// 每个区当前的链尾（扫描重建，追加写入时推进）。仅内存。
+    chain_tails: [[u8; CHAIN_LEN]; REGION_COUNT],
+    /// 每个区最后写入的物理页号。仅内存。
+    region_last_slot: [Option<u64>; REGION_COUNT],
+    /// 头部有未落盘的改动（链锚推进）。只在页数据落稳之后才写。
+    header_dirty: bool,
 }
 
 impl Container {
@@ -584,15 +1019,20 @@ impl Container {
             .map_err(|error| KvError::new(format!("container metadata: {error}")))?
             .len();
 
-        // 布局识别：页日志长度减头部长度必须是页大小的整数倍，两个原版本的
-        // 头部长度相差 192，不可能同时成立。
-        let legacy_layout =
-            len >= HEADER_LEN_V1 as u64 && (len - HEADER_LEN_V1 as u64) % PAGE_SIZE as u64 == 0;
+        // 布局识别：页区长度必须是页大小的整数倍。三个版本的头部长度
+        // （320 / 512 / 1024）两两之差不可能是页大小的整数倍，所以判据互斥。
         let current_layout =
             len >= HEADER_LEN as u64 && (len - HEADER_LEN as u64) % PAGE_SIZE as u64 == 0;
+        let v2_layout = !current_layout
+            && len >= HEADER_LEN_V2 as u64
+            && (len - HEADER_LEN_V2 as u64) % PAGE_SIZE as u64 == 0;
+        let v1_layout = !current_layout
+            && !v2_layout
+            && len >= HEADER_LEN_V1 as u64
+            && (len - HEADER_LEN_V1 as u64) % PAGE_SIZE as u64 == 0;
 
-        let header = if len < HEADER_LEN_V1 as u64 {
-            // 新文件，或旧版头部没写完整： 按全新容器建头。
+        let (header, migrated) = if len < HEADER_LEN_V1 as u64 {
+            // 新文件，或旧版头部没写完整：按全新容器建头。
             let blank = Header::blank();
             let bytes = blank.encode();
             file.seek(SeekFrom::Start(0))
@@ -603,29 +1043,34 @@ impl Container {
                 .map_err(|error| KvError::new(format!("size container header: {error}")))?;
             file.sync_all()
                 .map_err(|error| KvError::new(format!("sync container header: {error}")))?;
-            blank
-        } else if legacy_layout {
-            let mut raw = [0u8; HEADER_LEN_V1];
-            file.seek(SeekFrom::Start(0))
-                .map_err(|error| KvError::new(format!("seek legacy header: {error}")))?;
-            file.read_exact(&mut raw)
-                .map_err(|error| KvError::new(format!("read legacy header: {error}")))?;
-            let upgraded = LegacyHeader::decode(&raw)?.upgrade();
-            drop(file);
-            migrate_legacy_layout(path, len, &upgraded)?;
-            file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(path)
-                .map_err(|error| KvError::new(format!("reopen upgraded container: {error}")))?;
-            upgraded
+            (blank, false)
         } else if current_layout {
             let mut raw = [0u8; HEADER_LEN];
             file.seek(SeekFrom::Start(0))
                 .map_err(|error| KvError::new(format!("seek container header: {error}")))?;
             file.read_exact(&mut raw)
                 .map_err(|error| KvError::new(format!("read container header: {error}")))?;
-            Header::decode(&raw)?
+            (Header::decode(&raw)?, false)
+        } else if v2_layout || v1_layout {
+            let (old_header_len, slot_count) = if v2_layout {
+                (HEADER_LEN_V2, SLOT_COUNT)
+            } else {
+                (HEADER_LEN_V1, 1)
+            };
+            let mut raw = vec![0u8; old_header_len];
+            file.seek(SeekFrom::Start(0))
+                .map_err(|error| KvError::new(format!("seek legacy header: {error}")))?;
+            file.read_exact(&mut raw)
+                .map_err(|error| KvError::new(format!("read legacy header: {error}")))?;
+            let upgraded = LegacyHeader::decode(&raw, slot_count)?.upgrade();
+            drop(file);
+            migrate_legacy_layout(path, len, old_header_len, &upgraded.encode())?;
+            file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .map_err(|error| KvError::new(format!("reopen upgraded container: {error}")))?;
+            (upgraded, true)
         } else {
             return Err(KvError::new(format!(
                 "container file has an invalid length: {len} bytes is neither a whole number of pages"
@@ -644,8 +1089,17 @@ impl Container {
             page_count: 0,
             opaque_pages: 0,
             next_record_id: 1,
+            chain_tails: [[0u8; CHAIN_LEN]; REGION_COUNT],
+            region_last_slot: [None; REGION_COUNT],
+            header_dirty: false,
         };
         container.attach_stored_device_factor();
+        if migrated {
+            // 旧布局升级后头部里还没有 MAC：设备因子解得开就补一枚并立刻落盘。
+            container.refresh_header_mac()?;
+        }
+        // 先验头部、再碰页：头部不可信时绝不拿它的锚去解释页。
+        container.verify_header()?;
         container.rescan()?;
         Ok(container)
     }
@@ -664,6 +1118,48 @@ impl Container {
                 self.auth_region_key = Some(Zeroizing::new(key));
             }
         }
+    }
+
+    /// 头部 MAC 的密钥（认证区密钥派生）。拿不到设备因子就没有这把钥匙。
+    fn header_mac_key(&self) -> Option<Zeroizing<[u8; 32]>> {
+        let auth_key = self.auth_region_key.as_ref()?;
+        header_mac_key(auth_key).ok().map(Zeroizing::new)
+    }
+
+    /// 用当前认证区密钥重算头部 MAC 并落盘（旧布局升级后补认证用）。
+    fn refresh_header_mac(&mut self) -> Result<(), KvError> {
+        let Some(key) = self.header_mac_key() else {
+            return Ok(());
+        };
+        self.header.seal_mac(&key);
+        self.write_header()
+    }
+
+    /// 头部认证。打开时第一件事就是它：验不过就不碰页。
+    ///
+    /// - 头部声明了设备因子：必须用认证区密钥验过 MAC。设备因子解不开（换机、
+    ///   TPM 丢失）时拒绝打开——没有钥匙就没有认证，绝不放宽成"看起来是空库"。
+    /// - 头部没有设备因子（旧库导入、或本机从不建 TPM 绑定）：文件里没有任何
+    ///   可用于认证的密钥，此时至少要求完整性校验值通过——它挡得住损坏与不会
+    ///   重算的篡改，挡不住能重算的手工伪造（见交付说明里的残留风险）。
+    fn verify_header(&self) -> Result<(), KvError> {
+        if self.header.has_device {
+            let key = self.header_mac_key().ok_or_else(|| {
+                KvError::new(
+                    "container header cannot be authenticated: the device factor is unavailable",
+                )
+            })?;
+            if !self.header.verify_mac(&key) {
+                return Err(KvError::new("container header failed authentication"));
+            }
+            return Ok(());
+        }
+        if !self.header.verify_integrity() {
+            return Err(KvError::new(
+                "container header failed its integrity check (no device factor is bound to this vault)",
+            ));
+        }
+        Ok(())
     }
 
     fn device_factor_lost(&self) -> bool {
@@ -731,6 +1227,25 @@ impl Container {
         })
     }
 
+    /// 当前能用的区密钥：认证区，加上当前解锁的那一个库。
+    fn available_region_keys(&self) -> Result<Vec<RegionKeys>, KvError> {
+        let mut keys: Vec<RegionKeys> = Vec::with_capacity(2);
+        for region in [REGION_AUTH, self.active_region()] {
+            let Some(region_key) = self.effective_region_key(region) else {
+                continue;
+            };
+            if keys.iter().any(|present| present.region == region) {
+                continue;
+            }
+            keys.push(RegionKeys {
+                region,
+                chain: chain_key(&region_key)?,
+                key: region_key,
+            });
+        }
+        Ok(keys)
+    }
+
     fn read_page(&mut self, page_no: u64) -> Result<Option<Vec<u8>>, KvError> {
         let Some(file) = self.file.as_mut() else {
             return Ok(None);
@@ -746,26 +1261,89 @@ impl Container {
         }
     }
 
-    /// 顺序扫描页日志重建内存索引。
+    /// 顺序扫描页日志重建内存索引，并按区校验页链与头部链锚。
+    ///
+    /// 需要截断时（末尾只剩不完整记录，或扫描期间文件被改短）先截断再重扫一遍，
+    /// 以便链尾与文件一致；两遍仍不一致说明文件正在被并发改动。
     fn rescan(&mut self) -> Result<(), KvError> {
+        for _ in 0..2 {
+            let outcome = self.scan_pages()?;
+            if let Some(target) = outcome.truncate_to {
+                self.truncate_pages(target)?;
+                continue;
+            }
+            self.adopt_scan(&outcome);
+            return Ok(());
+        }
+        Err(KvError::new("container page log changed while scanning"))
+    }
+
+    fn truncate_pages(&mut self, page_count: u64) -> Result<(), KvError> {
+        let wanted = HEADER_LEN as u64 + page_count * PAGE_SIZE as u64;
+        let Some(file) = self.file.as_mut() else {
+            return Ok(());
+        };
+        file.set_len(wanted)
+            .map_err(|error| KvError::new(format!("truncate torn page: {error}")))?;
+        file.sync_all()
+            .map_err(|error| KvError::new(format!("sync after truncating torn page: {error}")))
+    }
+
+    /// 把扫描结果装进内存状态（含需要写回头部的链锚）。
+    fn adopt_scan(&mut self, outcome: &ScanOutcome) {
+        self.page_count = outcome.page_count;
+        self.opaque_pages = outcome.opaque_pages;
+        self.next_record_id = outcome.next_record_id;
+        self.chain_tails = outcome.tails;
+        self.region_last_slot = outcome.last_slot;
+        for (index, entry) in outcome.anchors.iter().enumerate() {
+            if let Some((anchor, tag)) = entry {
+                self.header.anchors[index] = *anchor;
+                self.header.anchor_tags[index] = *tag;
+                self.header_dirty = true;
+            }
+        }
+    }
+
+    fn scan_pages(&mut self) -> Result<ScanOutcome, KvError> {
         for map in &mut self.spaces {
             map.clear();
         }
-        self.page_count = 0;
-        self.opaque_pages = 0;
-
         let len = match self.file.as_ref() {
             Some(file) => file
                 .metadata()
                 .map_err(|error| KvError::new(format!("container metadata: {error}")))?
                 .len(),
-            None => return Ok(()),
+            None => {
+                return Ok(ScanOutcome {
+                    page_count: 0,
+                    opaque_pages: 0,
+                    tails: [[0u8; CHAIN_LEN]; REGION_COUNT],
+                    last_slot: [None; REGION_COUNT],
+                    anchors: [None; REGION_COUNT],
+                    next_record_id: 1,
+                    truncate_to: None,
+                })
+            }
         };
         let available = len.saturating_sub(HEADER_LEN as u64) / PAGE_SIZE as u64;
+        let keys = self.available_region_keys()?;
 
-        let mut page_no = 0u64;
-        let mut pending: Option<PendingRecord> = None;
+        // 拿得到区密钥的区，链从该区派生的起点开始；拿不到钥匙的区留着零，反正
+        // 它的页解不开、也不会被写。
+        let mut tails = [[0u8; CHAIN_LEN]; REGION_COUNT];
+        for key in &keys {
+            tails[usize::from(key.region)] = initial_chain_tail(&key.chain, key.region)?;
+        }
+        let mut last_slot: [Option<u64>; REGION_COUNT] = [None; REGION_COUNT];
+        let mut anchor_targets: [Option<(RegionAnchor, [u8; ANCHOR_TAG_LEN])>; REGION_COUNT] =
+            [None; REGION_COUNT];
+        let mut anchor_hits = [false; REGION_COUNT];
+        let mut pending: [Option<PendingRecord>; REGION_COUNT] = [None, None, None];
+        let mut opaque_pages = 0u64;
         let mut applied_pages = 0u64;
+        let mut next_record_id = 1u32;
+        let mut page_no = 0u64;
         let mut torn = false;
 
         while page_no < available {
@@ -773,31 +1351,39 @@ impl Container {
                 torn = true;
                 break;
             };
-            let opened = self.open_page(&raw, page_no)?;
-            let Some((header, fragment)) = opened else {
-                // 解不开的页：属于另一个库（本进程没拿那枚口令），或本来就缺区
-                // 密钥。两种情形在字节上不可区分，所以一律当不透明页跳过：不报
-                // 错、不截断、不猜测内容；它所属的记录保持不完整、不会生效。
-                self.opaque_pages += 1;
-                pending = None;
+            let opened = self.open_page(&raw, page_no, &tails, &keys)?;
+            let PageOpen::Chained {
+                region,
+                header,
+                fragment,
+                value,
+            } = opened
+            else {
+                // 未分配空间（另一库的页、缺区密钥、或真空洞）：不报错、不截断、
+                // 不猜测内容；跨页记录因此收不全，不会生效。
+                opaque_pages += 1;
+                for slot in &mut pending {
+                    *slot = None;
+                }
                 page_no += 1;
                 continue;
             };
-            if header.page_no != page_no {
-                return Err(KvError::new(format!(
-                    "container page {page_no} header does not match its position"
-                )));
+            let index = usize::from(region);
+            tails[index] = value;
+            last_slot[index] = Some(page_no);
+            next_record_id = next_record_id.max(header.record_id.saturating_add(1));
+            let anchor = self.header.anchors[index];
+            if anchor.last_slot == page_no && anchor.tail == value {
+                anchor_hits[index] = true;
             }
-            self.next_record_id = self.next_record_id.max(header.record_id.saturating_add(1));
 
-            let mut record_to_apply: Option<Vec<u8>> = None;
-            let mut complete = false;
-            match pending.as_mut() {
+            // 片段装配按区分开：两个库的页在同一条日志上交错，互不清空对方。
+            let mut complete_record: Option<Vec<u8>> = None;
+            match pending[index].as_mut() {
                 Some(current) if current.record_id == header.record_id => {
                     current.buffer.extend_from_slice(&fragment);
                     if header.frag_index + 1 >= current.frag_total {
-                        complete = true;
-                        record_to_apply = Some(std::mem::take(&mut current.buffer));
+                        complete_record = Some(std::mem::take(&mut current.buffer));
                     }
                 }
                 _ => {
@@ -807,10 +1393,9 @@ impl Container {
                         )));
                     }
                     if header.frag_total <= 1 {
-                        complete = true;
-                        record_to_apply = Some(fragment);
+                        complete_record = Some(fragment);
                     } else {
-                        pending = Some(PendingRecord {
+                        pending[index] = Some(PendingRecord {
                             record_id: header.record_id,
                             frag_total: header.frag_total,
                             buffer: fragment,
@@ -818,51 +1403,150 @@ impl Container {
                     }
                 }
             }
-            if complete {
-                pending = None;
-                if let Some(record) = record_to_apply.as_ref() {
-                    self.apply_record(record)?;
-                }
+            if let Some(record) = complete_record {
+                pending[index] = None;
+                self.apply_record(&record)?;
                 applied_pages = page_no + 1;
             }
             page_no += 1;
         }
 
-        if self.opaque_pages > 0 {
-            // 有解不开的页：物理末尾就是可续写位置，且绝不截断——那些字节可能
-            // 正是另一个库的最后一条记录。
-            self.page_count = page_no;
-        } else {
-            self.page_count = applied_pages;
-        }
-
-        if torn {
-            // 只读到了半页（open 已保证当前布局的文件长度是整页的整数倍，所以
-            // 这只能是扫描期间文件被截短）：收回到最后一个完整页。
-            let wanted = HEADER_LEN as u64 + self.page_count * PAGE_SIZE as u64;
-            if len > wanted {
-                if let Some(file) = self.file.as_mut() {
-                    file.set_len(wanted)
-                        .map_err(|error| KvError::new(format!("truncate torn page: {error}")))?;
-                    file.sync_all().map_err(|error| {
-                        KvError::new(format!("sync after truncating torn page: {error}"))
-                    })?;
+        // 链锚校验：只对拿得到区密钥的区做。另一库的链本进程无从验证，也不该看。
+        for key in &keys {
+            let index = usize::from(key.region);
+            let tag = anchor_tag(&key.key)?;
+            let trusted = self.header.anchor_tags[index].ct_eq(&tag).unwrap_u8() == 1;
+            let Some(last) = last_slot[index] else {
+                // 该区一个可认的页都没有，但头部锚说它有页：整段页日志被删掉了。
+                if trusted {
+                    return Err(KvError::new(format!(
+                        "container region {} page log is missing but the header chain anchor expects pages",
+                        key.region
+                    )));
                 }
+                continue;
+            };
+            if !trusted {
+                // 这个区还没建立过锚（旧布局升级来的文件）：采纳当前链尾。
+                anchor_targets[index] = Some((
+                    RegionAnchor {
+                        last_slot: last,
+                        tail: tails[index],
+                    },
+                    tag,
+                ));
+                continue;
+            }
+            if !anchor_hits[index] {
+                return Err(KvError::new(format!(
+                    "container region {} page chain does not match the header chain anchor: the page log was rolled back or truncated",
+                    key.region
+                )));
+            }
+            // 崩溃窗口：页已落盘而头部还没更新，锚是链上的祖先——按最新页推进。
+            let anchor = self.header.anchors[index];
+            if last > anchor.last_slot {
+                anchor_targets[index] = Some((
+                    RegionAnchor {
+                        last_slot: last,
+                        tail: tails[index],
+                    },
+                    tag,
+                ));
             }
         }
-        Ok(())
+
+        let page_count = if opaque_pages > 0 { page_no } else { applied_pages };
+        let mut truncate_to = None;
+        if torn {
+            // 只读到半页：open 已保证当前布局的文件长度是整页的整数倍，所以这
+            // 只能是扫描期间文件被截短——收回到最后一个完整页。
+            if len > HEADER_LEN as u64 + page_count * PAGE_SIZE as u64 {
+                truncate_to = Some(page_count);
+            }
+        } else if opaque_pages == 0 && page_count < available {
+            // 末尾只剩不完整的记录：收回可续写位置。有未分配页时绝不这么做
+            // ——那些字节可能正是另一个库的最后一条记录。
+            truncate_to = Some(page_count);
+        }
+
+        Ok(ScanOutcome {
+            page_count,
+            opaque_pages,
+            tails,
+            last_slot,
+            anchors: anchor_targets,
+            next_record_id,
+            truncate_to,
+        })
     }
 
-    /// 用任一条可用区密钥解一页；成功返回页头与片段数据。
-    fn open_page(&self, raw: &[u8], page_no: u64) -> Result<Option<(PageHeader, Vec<u8>)>, KvError> {
-        for region in [REGION_AUTH, self.active_region()] {
-            let Some(region_key) = self.effective_region_key(region) else {
-                continue;
-            };
-            let key = page_key(&region_key, region, page_no)?;
-            let Ok(plain) = sealed_box::open(&key, raw) else {
-                continue;
-            };
+    /// 用当前可用的区密钥解一页，并判定它属不属于本区链。
+    ///
+    /// 判定（关键：不许无条件跳过）：
+    /// 1. 拿各区密钥试解。解得开、但明文前缀里的 prev 不等于该区当前链尾 → 这一
+    ///    页是本区的页却接着别人的链（丢页、换序、贴回旧页）→ 报错。
+    /// 2. 全都解不开，而 prev 又恰好吃住某区链尾（链接有区分力时）→ 本区页被改
+    ///    成解不开的字节 → 报错。
+    /// 3. 其余情况按未分配空间处理（另一库的页、缺区密钥、或真空洞）。
+    ///
+    /// 链尾为零只可能是「这个区没有密钥可用」——不能当「声称属于本区」，否则另
+    /// 一个库的第一页会被误判成本区页。有密钥的区其链尾是派生值，链首也有区分力。
+    fn open_page(
+        &self,
+        raw: &[u8],
+        page_no: u64,
+        tails: &[[u8; CHAIN_LEN]; REGION_COUNT],
+        keys: &[RegionKeys],
+    ) -> Result<PageOpen, KvError> {
+        let prev = page_prev_prefix(raw);
+        let mut claimed = None;
+        for key in keys {
+            let tail = tails[usize::from(key.region)];
+            if tail != [0u8; CHAIN_LEN] && prev.ct_eq(&tail).unwrap_u8() == 1 {
+                claimed = Some(key.region);
+            }
+            if let Some((header, fragment, value)) =
+                self.open_chained_page(raw, page_no, key, tails)?
+            {
+                return Ok(PageOpen::Chained {
+                    region: key.region,
+                    header,
+                    fragment,
+                    value,
+                });
+            }
+        }
+        if let Some(region) = claimed {
+            return Err(KvError::new(format!(
+                "container page {page_no} claims the region {region} page chain but fails authentication"
+            )));
+        }
+        Ok(PageOpen::Unallocated)
+    }
+
+    /// 用一区的密钥解一页；解得开就返回页头、片段与该页链值。
+    ///
+    /// 两种页布局：本版（nonce 与密文之间夹着 prev 前缀）与本版之前的旧页
+    /// （没有链字段，prev 取本区当前链尾，只读兼容）。
+    fn open_chained_page(
+        &self,
+        raw: &[u8],
+        page_no: u64,
+        key: &RegionKeys,
+        tails: &[[u8; CHAIN_LEN]; REGION_COUNT],
+    ) -> Result<Option<(PageHeader, Vec<u8>, [u8; CHAIN_LEN])>, KvError> {
+        let index = usize::from(key.region);
+        let tail = tails[index];
+        let prev = page_prev_prefix(raw);
+        let page_key = page_key(&key.key, key.region, page_no)?;
+
+        let mut sealed = Vec::with_capacity(PAGE_SIZE - CHAIN_LEN);
+        if let (Some(nonce), Some(body)) = (raw.get(..NONCE_LEN), raw.get(PAGE_PREFIX..)) {
+            sealed.extend_from_slice(nonce);
+            sealed.extend_from_slice(body);
+        }
+        if let Ok(plain) = sealed_box::open(&page_key, &sealed) {
             if plain.len() != PAGE_PLAIN {
                 return Err(KvError::new(format!(
                     "container page {page_no} decrypted to an invalid length"
@@ -873,24 +1557,50 @@ impl Container {
                     "container page {page_no} has a malformed header"
                 )));
             };
-            if header.region != region {
+            check_page_header(&header, key.region, page_no)?;
+            if header.prev.ct_eq(&prev).unwrap_u8() != 1 {
+                // 密文里的 prev 副本与明文前缀不一致：前缀被改过。
                 return Err(KvError::new(format!(
-                    "container page {page_no} region does not match its key"
+                    "container page {page_no} has a tampered chain prefix"
                 )));
             }
-            if header.frag_total == 0 || header.frag_index >= header.frag_total {
+            if prev.ct_eq(&tail).unwrap_u8() != 1 {
                 return Err(KvError::new(format!(
-                    "container page {page_no} has an invalid fragment index"
+                    "container page {page_no} authenticates for region {} but breaks its page chain",
+                    key.region
                 )));
             }
             let fragment = plain
                 .get(PAGE_HDR..)
                 .ok_or_else(|| KvError::new("container page payload is truncated"))?
                 .to_vec();
-            return Ok(Some((header, fragment)));
+            let value = page_chain_value(&key.chain, key.region, page_no, &tail, raw);
+            return Ok(Some((header, fragment, value)));
+        }
+
+        // 旧格式页：没有链字段，只能靠 AEAD 认页，prev 取本区当前链尾。
+        if let Ok(plain) = sealed_box::open(&page_key, raw) {
+            if plain.len() != LEGACY_PAGE_PLAIN {
+                return Err(KvError::new(format!(
+                    "container page {page_no} decrypted to an invalid length"
+                )));
+            }
+            let Some(header) = PageHeader::decode(&plain) else {
+                return Err(KvError::new(format!(
+                    "container page {page_no} has a malformed header"
+                )));
+            };
+            check_page_header(&header, key.region, page_no)?;
+            let fragment = plain
+                .get(20..)
+                .ok_or_else(|| KvError::new("container page payload is truncated"))?
+                .to_vec();
+            let value = page_chain_value(&key.chain, key.region, page_no, &tail, raw);
+            return Ok(Some((header, fragment, value)));
         }
         Ok(None)
     }
+
 
     fn apply_record(&mut self, record: &[u8]) -> Result<(), KvError> {
         let count = record
@@ -944,16 +1654,31 @@ impl Container {
     }
 
     /// 把一区内的记录写成页（必要时切页）。
+    ///
+    /// 每页把本区当前链尾当 prev 写进明文前缀与明文头两份；写盘后按本页字节算
+    /// 出新链尾，并把链锚推进到本页——头部随后由 [Container::sync] 落盘。
     fn append_record(&mut self, region: u8, record: &[u8]) -> Result<(), KvError> {
         let region_key = self.require_region_key(region)?;
+        let chain = chain_key(&region_key)?;
+        let tag = anchor_tag(&region_key)?;
         let record_id = self.next_record_id;
         self.next_record_id = self.next_record_id.wrapping_add(1);
         let total = u16::try_from(record.len().div_ceil(PAGE_DATA).max(1))
             .map_err(|_| KvError::new("container record needs too many pages"))?;
+        let index = usize::from(region);
+        // 这个区在盘上还没有页：链从该区密钥派生的起点开始。不能拿内存里的链尾
+        // 兜底——密钥刚换过（比如刚装填设备因子）而还没重扫时，那份链尾是旧密钥
+        // 算的，写进去就成了断链。
+        let mut tail = if self.region_last_slot[index].is_none() {
+            initial_chain_tail(&chain, region)?
+        } else {
+            self.chain_tails[index]
+        };
 
         for frag_index in 0..total {
             let start = usize::from(frag_index) * PAGE_DATA;
             let end = (start + PAGE_DATA).min(record.len());
+            let prev = tail;
             let mut plain = vec![0u8; PAGE_PLAIN];
             PageHeader {
                 region,
@@ -961,6 +1686,7 @@ impl Container {
                 frag_total: total,
                 page_no: self.page_count,
                 record_id,
+                prev,
             }
             .encode_into(&mut plain);
             if let (Some(slot), Some(chunk)) = (plain.get_mut(PAGE_HDR..), record.get(start..end)) {
@@ -970,9 +1696,26 @@ impl Container {
             }
             let key = page_key(&region_key, region, self.page_count)?;
             let sealed = sealed_box::seal(&key, &plain);
-            if sealed.len() != PAGE_SIZE {
+            if sealed.len() != PAGE_SIZE - CHAIN_LEN {
                 return Err(KvError::new("container page sealed to an invalid length"));
             }
+            // 落盘形态：nonce || prev || 密文与标签
+            let mut page = Vec::with_capacity(PAGE_SIZE);
+            page.extend_from_slice(
+                sealed
+                    .get(..NONCE_LEN)
+                    .ok_or_else(|| KvError::new("container page nonce is truncated"))?,
+            );
+            page.extend_from_slice(&prev);
+            page.extend_from_slice(
+                sealed
+                    .get(NONCE_LEN..)
+                    .ok_or_else(|| KvError::new("container page body is truncated"))?,
+            );
+            if page.len() != PAGE_SIZE {
+                return Err(KvError::new("container page has an invalid length"));
+            }
+            let value = page_chain_value(&chain, region, self.page_count, &prev, &page);
             let offset = HEADER_LEN as u64 + self.page_count * PAGE_SIZE as u64;
             let file = self
                 .file
@@ -980,8 +1723,17 @@ impl Container {
                 .ok_or_else(|| KvError::new("container is closed"))?;
             file.seek(SeekFrom::Start(offset))
                 .map_err(|error| KvError::new(format!("seek container page: {error}")))?;
-            file.write_all(&sealed)
+            file.write_all(&page)
                 .map_err(|error| KvError::new(format!("write container page: {error}")))?;
+            tail = value;
+            self.chain_tails[index] = value;
+            self.region_last_slot[index] = Some(self.page_count);
+            self.header.anchors[index] = RegionAnchor {
+                last_slot: self.page_count,
+                tail: value,
+            };
+            self.header.anchor_tags[index] = tag;
+            self.header_dirty = true;
             self.page_count += 1;
         }
         Ok(())
@@ -1049,21 +1801,33 @@ impl Container {
         Ok(())
     }
 
+    /// 落盘。
+    ///
+    /// 顺序固定为「页先、头部后」：头部里的链锚不能指向还没落盘的页，否则崩溃
+    /// 后重开会把正常的库误判成被回滚。`Buffer` 级别不写头部——那种级别本就不
+    /// 保证落盘，写头部只会制造「锚先于页」的窗口。
     fn sync(&mut self, mode: PersistMode) -> Result<(), KvError> {
-        let Some(file) = self.file.as_mut() else {
-            return Ok(());
-        };
-        file.flush()
-            .map_err(|error| KvError::new(format!("flush container: {error}")))?;
-        match mode {
-            PersistMode::Buffer => Ok(()),
-            PersistMode::SyncData => file
-                .sync_data()
-                .map_err(|error| KvError::new(format!("sync container data: {error}"))),
-            PersistMode::SyncAll => file
-                .sync_all()
-                .map_err(|error| KvError::new(format!("sync container: {error}"))),
+        if let Some(file) = self.file.as_mut() {
+            file.flush()
+                .map_err(|error| KvError::new(format!("flush container: {error}")))?;
+            if mode != PersistMode::Buffer {
+                file.sync_data()
+                    .map_err(|error| KvError::new(format!("sync container data: {error}")))?;
+            }
         }
+        if mode == PersistMode::Buffer {
+            return Ok(());
+        }
+        if self.header_dirty {
+            self.write_header()?;
+        }
+        if mode == PersistMode::SyncAll {
+            if let Some(file) = self.file.as_mut() {
+                file.sync_all()
+                    .map_err(|error| KvError::new(format!("sync container: {error}")))?;
+            }
+        }
+        Ok(())
     }
 
     fn close(&mut self) {
@@ -1106,19 +1870,45 @@ impl Container {
         }
 
         let temp_path = self.path.with_extension("dat.compact");
-        let header_bytes = self.header.encode();
         let data_region = self.active_region();
-        let rebuilt = Self::write_compacted(
+        let chains = match Self::write_compacted(
             &temp_path,
-            &header_bytes,
             &self.spaces,
             &auth_key,
             &data_key,
             data_region,
-        );
-        if rebuilt.is_err() {
-            let _ = std::fs::remove_file(&temp_path);
-            return Ok(());
+        ) {
+            Ok(chains) => chains,
+            Err(_) => {
+                let _ = std::fs::remove_file(&temp_path);
+                return Ok(());
+            }
+        };
+        // 新文件的页链从各区第一条页重新起步：锚换成新链尾，并标记该区锚已
+        // 建立。这个文件里只剩本区与设备区的页（有未分配页时根本不会走到这里），
+        // 所以换锚不会碰到另一个库的链。
+        for (index, entry) in chains.iter().enumerate() {
+            if let Some((anchor, tag)) = entry {
+                self.header.anchors[index] = *anchor;
+                self.header.anchor_tags[index] = *tag;
+            }
+        }
+        if let Some(key) = header_mac_key(&auth_key).ok() {
+            self.header.seal_mac(&key);
+        }
+        let header_bytes = self.header.encode();
+        {
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&temp_path)
+                .map_err(|error| KvError::new(format!("open compaction file: {error}")))?;
+            file.seek(SeekFrom::Start(0))
+                .map_err(|error| KvError::new(format!("seek compaction header: {error}")))?;
+            file.write_all(&header_bytes)
+                .map_err(|error| KvError::new(format!("write compaction header: {error}")))?;
+            file.sync_all()
+                .map_err(|error| KvError::new(format!("sync compaction header: {error}")))?;
         }
         self.file = None;
         let renamed = std::fs::rename(&temp_path, &self.path);
@@ -1130,18 +1920,24 @@ impl Container {
             .write(true)
             .open(&self.path)
             .ok();
+        self.header_dirty = false;
         self.rescan()?;
         Ok(())
     }
 
+    /// 把活条目重写成新文件，返回每个区的新链锚。
+    ///
+    /// 头部由调用方在页写完之后覆盖（占位区先留零），因为锚必须与这里写出的页
+    /// 链一致。
     fn write_compacted(
         temp_path: &Path,
-        header_bytes: &[u8],
         spaces: &[BTreeMap<Vec<u8>, Vec<u8>>],
         auth_key: &[u8; 32],
         data_key: &[u8; 32],
         data_region: u8,
-    ) -> Result<(), KvError> {
+    ) -> Result<[Option<(RegionAnchor, [u8; ANCHOR_TAG_LEN])>; REGION_COUNT], KvError> {
+        let mut chains: [Option<(RegionAnchor, [u8; ANCHOR_TAG_LEN])>; REGION_COUNT] =
+            [None; REGION_COUNT];
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -1149,8 +1945,8 @@ impl Container {
             .truncate(true)
             .open(temp_path)
             .map_err(|error| KvError::new(format!("create compaction file: {error}")))?;
-        file.write_all(header_bytes)
-            .map_err(|error| KvError::new(format!("write compaction header: {error}")))?;
+        file.write_all(&[0u8; HEADER_LEN])
+            .map_err(|error| KvError::new(format!("reserve compaction header: {error}")))?;
         let mut page_no = 0u64;
         let mut record_id = 1u32;
         for region in [REGION_AUTH, data_region] {
@@ -1159,6 +1955,9 @@ impl Container {
             } else {
                 data_key
             };
+            let chain = chain_key(region_key)?;
+            let tag = anchor_tag(region_key)?;
+            let mut tail = initial_chain_tail(&chain, region)?;
             let mut encoded = Vec::new();
             let mut count = 0u16;
             for (space, map) in spaces.iter().enumerate() {
@@ -1202,6 +2001,7 @@ impl Container {
             for frag_index in 0..total {
                 let start = usize::from(frag_index) * PAGE_DATA;
                 let end = (start + PAGE_DATA).min(full.len());
+                let prev = tail;
                 let mut plain = vec![0u8; PAGE_PLAIN];
                 PageHeader {
                     region,
@@ -1209,6 +2009,7 @@ impl Container {
                     frag_total: total,
                     page_no,
                     record_id,
+                    prev,
                 }
                 .encode_into(&mut plain);
                 if let (Some(slot), Some(chunk)) = (plain.get_mut(PAGE_HDR..), full.get(start..end))
@@ -1219,11 +2020,37 @@ impl Container {
                 }
                 let key = page_key(region_key, region, page_no)?;
                 let sealed = sealed_box::seal(&key, &plain);
+                if sealed.len() != PAGE_SIZE - CHAIN_LEN {
+                    return Err(KvError::new("compaction page sealed to an invalid length"));
+                }
+                let mut page = Vec::with_capacity(PAGE_SIZE);
+                page.extend_from_slice(
+                    sealed
+                        .get(..NONCE_LEN)
+                        .ok_or_else(|| KvError::new("compaction page nonce is truncated"))?,
+                );
+                page.extend_from_slice(&prev);
+                page.extend_from_slice(
+                    sealed
+                        .get(NONCE_LEN..)
+                        .ok_or_else(|| KvError::new("compaction page body is truncated"))?,
+                );
+                if page.len() != PAGE_SIZE {
+                    return Err(KvError::new("compaction page has an invalid length"));
+                }
+                tail = page_chain_value(&chain, region, page_no, &prev, &page);
                 let offset = HEADER_LEN as u64 + page_no * PAGE_SIZE as u64;
                 file.seek(SeekFrom::Start(offset))
                     .map_err(|error| KvError::new(format!("seek compaction page: {error}")))?;
-                file.write_all(&sealed)
+                file.write_all(&page)
                     .map_err(|error| KvError::new(format!("write compaction page: {error}")))?;
+                chains[usize::from(region)] = Some((
+                    RegionAnchor {
+                        last_slot: page_no,
+                        tail,
+                    },
+                    tag,
+                ));
                 page_no += 1;
             }
             record_id = record_id.wrapping_add(1);
@@ -1232,10 +2059,16 @@ impl Container {
             .map_err(|error| KvError::new(format!("size compaction file: {error}")))?;
         file.sync_all()
             .map_err(|error| KvError::new(format!("sync compaction file: {error}")))?;
-        Ok(())
+        Ok(chains)
     }
 
+    /// 写头部：先用认证区密钥给它打 MAC（没有设备因子时保持随机字节），再落盘。
     fn write_header(&mut self) -> Result<(), KvError> {
+        if let Some(key) = self.header_mac_key() {
+            self.header.seal_mac(&key);
+        }
+        // encode 会重算完整性字段：把它同步回结构体，内存里的头部才和盘上一致。
+        self.header.integrity = self.header.integrity_of();
         let bytes = self.header.encode();
         let file = self
             .file
@@ -1246,7 +2079,9 @@ impl Container {
         file.write_all(&bytes)
             .map_err(|error| KvError::new(format!("write container header: {error}")))?;
         file.sync_all()
-            .map_err(|error| KvError::new(format!("sync container header: {error}")))
+            .map_err(|error| KvError::new(format!("sync container header: {error}")))?;
+        self.header_dirty = false;
+        Ok(())
     }
 
     fn check_alive(&self, ks: &OptimisticTxKeyspace) -> Result<(), KvError> {
@@ -1826,6 +2661,9 @@ impl OptimisticTxDatabase {
         state.page_count = 0;
         state.opaque_pages = 0;
         state.next_record_id = 1;
+        state.chain_tails = [[0u8; CHAIN_LEN]; REGION_COUNT];
+        state.region_last_slot = [None; REGION_COUNT];
+        state.header_dirty = false;
         Ok(())
     }
 
@@ -2462,10 +3300,17 @@ mod tests {
             0,
             "页区长度始终是整页的整数倍"
         );
+        // 头部里的本区链锚与头部 MAC 会随真库写入推进（这正是链锚的用途）；密钥槽
+        // 与设备因子区不动，页区里假库那一页及其之前的字节一个不动。
         assert_eq!(
-            &after_real[..after_decoy.len()],
-            &after_decoy[..],
-            "真库写入不得动假库那一页及其之前的任何字节"
+            &after_real[..ANCHOR_OFFSET],
+            &after_decoy[..ANCHOR_OFFSET],
+            "真库写入不得动密钥槽与设备因子区"
+        );
+        assert_eq!(
+            &after_real[HEADER_LEN..after_decoy.len()],
+            &after_decoy[HEADER_LEN..],
+            "真库写入不得动假库那一页及其之前的任何页字节"
         );
         // 一页一条记录：80 条记录就恰好长 80 页——没有为另一个库预留、也没有为谁多占。
         assert_eq!(
@@ -2530,10 +3375,18 @@ mod tests {
             after[..SLOT_B_START],
             "槽 B 之前的头部字节不得变动"
         );
+        // 头部 MAC 与完整性校验值覆盖整个头部：槽 B 一变，它们必然跟着变——这正是
+        // 头部认证要达到的效果，不是泄露。除这两处之外，头部其余字节与全部页字节
+        // 一个不动，两种库的写入形态仍然对称。
         assert_eq!(
-            before[SLOT_B_END..],
-            after[SLOT_B_END..],
-            "槽 B 之后的头部与全部页字节不得变动"
+            before[SLOT_B_END..INTEGRITY_OFFSET],
+            after[SLOT_B_END..INTEGRITY_OFFSET],
+            "槽 B 之后到完整性字段之前的头部字节不得变动"
+        );
+        assert_eq!(
+            before[HEADER_LEN..],
+            after[HEADER_LEN..],
+            "全部页字节不得变动"
         );
         assert_ne!(
             before[SLOT_B_START..SLOT_B_END],
@@ -2582,7 +3435,13 @@ mod tests {
         let after = std::fs::read(&path).unwrap();
         assert_eq!(before.len(), after.len(), "清除假口令不改变文件长度");
         assert_eq!(before[..SLOT_B_START], after[..SLOT_B_START]);
-        assert_eq!(before[SLOT_B_END..], after[SLOT_B_END..], "旧假库的页字节保留不动");
+        // 同设定假口令：头部 MAC 与完整性字段必然变，其余头部字节与页字节不动。
+        assert_eq!(
+            before[SLOT_B_END..INTEGRITY_OFFSET],
+            after[SLOT_B_END..INTEGRITY_OFFSET],
+            "槽 B 之后到完整性字段之前的头部字节不得变动"
+        );
+        assert_eq!(before[HEADER_LEN..], after[HEADER_LEN..], "旧假库的页字节保留不动");
         assert_ne!(
             before[SLOT_B_START..SLOT_B_END],
             after[SLOT_B_START..SLOT_B_END],
@@ -2675,5 +3534,299 @@ mod tests {
             .verify_slot(SLOT_DURESS, &sample_base_key())
             .unwrap());
         db.close();
+    }
+
+    /// 真·旧版容器（512 字节双槽头部 + 没有链前缀的旧页）打开即升级：旧页里的
+    /// 记录一条不少，升级后接着写的页接在旧链尾之后，重新打开仍过链校验。
+    #[test]
+    fn legacy_page_format_is_upgraded_and_still_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy-v2.dat");
+        let real_key = sample_base_key();
+        let device_secret = [0x61u8; 32];
+        let sealed = sealed_device(&device_secret);
+        let data_key = hkdf32(&real_key, DATA_REGION_INFO).unwrap();
+        let salt = [0x62u8; SALT_LEN];
+        let verifier = sample_verifier(&real_key);
+
+        // 头部：flags + 两个等长槽 + 设备密封块长度 + 设备区。
+        let mut bytes = vec![0u8; HEADER_LEN_V2];
+        bytes[0] = FLAG_PROFILE | FLAG_DEVICE;
+        bytes[1..1 + SALT_LEN].copy_from_slice(&salt);
+        bytes[1 + SALT_LEN..SLOT_B_START].copy_from_slice(&verifier);
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut bytes[SLOT_B_START..DEVICE_LEN_OFFSET]);
+        assert!(sealed.len() <= SEALED_DEVICE_LEN);
+        bytes[DEVICE_LEN_OFFSET..DEVICE_LEN_OFFSET + 2]
+            .copy_from_slice(&u16::try_from(sealed.len()).unwrap().to_le_bytes());
+        bytes[DEVICE_LEN_OFFSET + 2..DEVICE_LEN_OFFSET + 2 + sealed.len()]
+            .copy_from_slice(&sealed);
+
+        // 三页旧格式页（nonce || 密文，没有链前缀），一页一条记录。
+        for page_no in 0..3u64 {
+            let key = format!("history:msg:{page_no}").into_bytes();
+            let value = [0x63u8; 900];
+            let mut record = Vec::new();
+            record.extend_from_slice(&1u16.to_le_bytes());
+            record.push(OP_PUT);
+            record.push(3);
+            record.extend_from_slice(&[0u8; 32]);
+            record.extend_from_slice(&u16::try_from(key.len()).unwrap().to_le_bytes());
+            record.extend_from_slice(&key);
+            record.extend_from_slice(&u32::try_from(value.len()).unwrap().to_le_bytes());
+            record.extend_from_slice(&value);
+
+            let mut plain = vec![0u8; LEGACY_PAGE_PLAIN];
+            plain[0] = REGION_REAL;
+            plain[2..4].copy_from_slice(&0u16.to_le_bytes());
+            plain[4..6].copy_from_slice(&1u16.to_le_bytes());
+            plain[8..16].copy_from_slice(&page_no.to_le_bytes());
+            plain[16..20].copy_from_slice(&u32::try_from(page_no + 1).unwrap().to_le_bytes());
+            plain[20..20 + record.len()].copy_from_slice(&record);
+
+            let page_key = page_key(&data_key, REGION_REAL, page_no).unwrap();
+            let page = sealed_box::seal(&page_key, &plain);
+            assert_eq!(page.len(), PAGE_SIZE);
+            bytes.extend_from_slice(&page);
+        }
+        assert_eq!((bytes.len() - HEADER_LEN_V2) % PAGE_SIZE, 0);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let db = OptimisticTxDatabase::open(&path).unwrap();
+        assert_eq!(
+            usize::try_from(std::fs::metadata(&path).unwrap().len()).unwrap(),
+            HEADER_LEN + 3 * PAGE_SIZE,
+            "升级只加头部相差的字节，页一页不多一页不少"
+        );
+        assert!(db.unlock(SLOT_REAL, &real_key).unwrap(), "旧口令仍然有效");
+        assert_eq!(collect_space(&db, 3).len(), 3, "旧页里的记录一条不少");
+
+        write_sample(&db, 3, b"history:msg:after-upgrade", b"tail-on-legacy-chain");
+        db.persist(PersistMode::SyncAll).unwrap();
+        db.close();
+
+        let db = OptimisticTxDatabase::open(&path).unwrap();
+        assert!(db.unlock(SLOT_REAL, &real_key).unwrap());
+        assert_eq!(
+            collect_space(&db, 3).len(),
+            4,
+            "升级后新写的页接在旧链尾之后，重新打开还能读回"
+        );
+        db.close();
+    }
+
+    /// 建一个带设备因子与口令槽的容器，并写入若干条记录。
+    fn vault_with_records(path: &std::path::Path, count: u8, fill: u8) {
+        let db = OptimisticTxDatabase::open(path).unwrap();
+        let device_secret = [0x2Cu8; 32];
+        db.attach_device_factor(&device_secret, &sealed_device(&device_secret))
+            .unwrap();
+        let base_key = sample_base_key();
+        db.attach_passphrase(&[0x2Du8; SALT_LEN], &sample_verifier(&base_key), &base_key)
+            .unwrap();
+        for index in 0..count {
+            write_sample(
+                &db,
+                3,
+                format!("history:msg:{index}").as_bytes(),
+                &[fill; 900],
+            );
+        }
+        db.persist(PersistMode::SyncAll).unwrap();
+        db.close();
+    }
+
+    /// 打开（必要时解锁）一份被改过的容器：要么打开时就失败，要么解锁时的链校验
+    /// 失败。区密钥要到解锁后才装填，所以两者都算「拒绝」。
+    fn rejection(path: &std::path::Path) -> String {
+        let base_key = sample_base_key();
+        let db = match OptimisticTxDatabase::open(path) {
+            Ok(db) => db,
+            Err(error) => return format!("{error}"),
+        };
+        match db.unlock(SLOT_REAL, &base_key) {
+            Ok(true) => panic!("这份被改过的容器本该被拒绝打开"),
+            Ok(false) => panic!("口令校验应当通过，拒绝应来自链或头部校验"),
+            Err(error) => format!("{error}"),
+        }
+    }
+
+    /// 贴回旧页：同一把区密钥写的旧页本身认证有效，但它接不上当前链。
+    #[test]
+    fn pasting_back_an_older_page_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONTAINER_FILE_NAME);
+        vault_with_records(&path, 6, 0x44);
+
+        let before = std::fs::read(&path).unwrap();
+        let pages = (before.len() - HEADER_LEN) / PAGE_SIZE;
+        assert!(pages >= 6, "应写满若干页，实际 {pages} 页");
+
+        // 把第 0 页整页贴到第 3 页上。
+        let mut tampered = before.clone();
+        let first = HEADER_LEN;
+        let third = HEADER_LEN + 3 * PAGE_SIZE;
+        let page = before[first..first + PAGE_SIZE].to_vec();
+        tampered[third..third + PAGE_SIZE].copy_from_slice(&page);
+        std::fs::write(&path, tampered).unwrap();
+
+        let error = rejection(&path);
+        assert!(
+            error.contains("chain") || error.contains("page number"),
+            "贴回旧页应报断链或页号不符，实际：{error}"
+        );
+    }
+
+    /// 页日志整体回滚到早期状态、头部仍是当前的：链锚对不上。
+    #[test]
+    fn rolled_back_page_log_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONTAINER_FILE_NAME);
+        vault_with_records(&path, 2, 0x55);
+        let early = std::fs::read(&path).unwrap();
+        {
+            let db = OptimisticTxDatabase::open(&path).unwrap();
+            let base_key = sample_base_key();
+            assert!(db.unlock(SLOT_REAL, &base_key).unwrap());
+            for index in 2..8u8 {
+                write_sample(
+                    &db,
+                    3,
+                    format!("history:msg:{index}").as_bytes(),
+                    &[0x56; 900],
+                );
+            }
+            db.persist(PersistMode::SyncAll).unwrap();
+            db.close();
+        }
+        let later = std::fs::read(&path).unwrap();
+        assert!(later.len() > early.len(), "后写的记录应真的长出页");
+
+        // 头部（含链锚与头部 MAC）留新的，页日志换回早期那一段。
+        let mut rolled = later.clone();
+        rolled.truncate(early.len());
+        rolled[HEADER_LEN..].copy_from_slice(&early[HEADER_LEN..]);
+        std::fs::write(&path, rolled).unwrap();
+
+        let error = rejection(&path);
+        assert!(
+            error.contains("anchor") || error.contains("chain"),
+            "页日志回滚应报链锚不符，实际：{error}"
+        );
+    }
+
+    /// 头部被改一位：头部 MAC 不过，拒绝打开。
+    #[test]
+    fn tampered_header_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONTAINER_FILE_NAME);
+        vault_with_records(&path, 2, 0x66);
+        let before = std::fs::read(&path).unwrap();
+
+        // 密钥槽 A 的 salt 改一位：拿不到设备因子就推不出头部 MAC 的密钥。
+        let mut tampered = before.clone();
+        tampered[4] ^= 0x01;
+        std::fs::write(&path, tampered).unwrap();
+        let error = rejection(&path);
+        assert!(
+            error.contains("authentic"),
+            "改头部密钥槽应报头部认证失败，实际：{error}"
+        );
+
+        // 链锚所在的那一段同样过不了头部 MAC。
+        let mut tampered = before.clone();
+        tampered[ANCHOR_OFFSET] ^= 0x01;
+        std::fs::write(&path, tampered).unwrap();
+        assert!(
+            rejection(&path).contains("authentic"),
+            "改链锚必须拒绝打开"
+        );
+    }
+
+    /// 另一库的页不会被误判成本库的页：既不解出内容，也不被当成坏页拒绝。
+    #[test]
+    fn another_vaults_pages_are_not_mistaken_for_ours() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONTAINER_FILE_NAME);
+        let base_key = sample_base_key();
+        let duress_key = [0x77u8; 32];
+        {
+            let db = OptimisticTxDatabase::open(&path).unwrap();
+            let device_secret = [0x2Eu8; 32];
+            db.attach_device_factor(&device_secret, &sealed_device(&device_secret))
+                .unwrap();
+            db.attach_passphrase(&[0x2Fu8; SALT_LEN], &sample_verifier(&base_key), &base_key)
+                .unwrap();
+            db.attach_duress_passphrase(&[0x30u8; SALT_LEN], &sample_verifier(&duress_key))
+                .unwrap();
+            db.close();
+        }
+        {
+            let db = OptimisticTxDatabase::open(&path).unwrap();
+            assert!(db.unlock(SLOT_DURESS, &duress_key).unwrap());
+            for index in 0..3u8 {
+                write_sample(
+                    &db,
+                    3,
+                    format!("history:msg:decoy:{index}").as_bytes(),
+                    &[0x99; 900],
+                );
+            }
+            db.persist(PersistMode::SyncAll).unwrap();
+            db.close();
+        }
+        let with_decoy = std::fs::read(&path).unwrap();
+        {
+            let db = OptimisticTxDatabase::open(&path).unwrap();
+            assert!(db.unlock(SLOT_REAL, &base_key).unwrap());
+            write_sample(&db, 3, b"history:msg:real:1", b"real-only");
+            db.persist(PersistMode::SyncAll).unwrap();
+            db.close();
+        }
+        let with_real = std::fs::read(&path).unwrap();
+        assert!(with_real.len() > with_decoy.len(), "真库写入应长出页");
+
+        // 只拿真库口令打开：假库的页当未分配空间，不报错、不解出内容。
+        let db = OptimisticTxDatabase::open(&path).unwrap();
+        assert!(db.unlock(SLOT_REAL, &base_key).unwrap());
+        assert_eq!(
+            collect_space(&db, 3),
+            vec![(
+                b"history:msg:real:1".to_vec(),
+                b"real-only".to_vec()
+            )],
+            "真库只该看到自己的记录"
+        );
+        db.persist(PersistMode::SyncAll).unwrap();
+        db.close();
+
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(after.len(), with_real.len(), "打开真库不得改变文件长度");
+        assert_eq!(
+            after[HEADER_LEN..with_decoy.len()],
+            with_real[HEADER_LEN..with_decoy.len()],
+            "假库的页字节必须原样保留"
+        );
+    }
+
+    /// 本区某页被改成解不开的字节、链前缀却还吃着本区链尾：报错，不得静默跳过。
+    #[test]
+    fn tampered_page_that_still_claims_the_chain_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONTAINER_FILE_NAME);
+        vault_with_records(&path, 3, 0x88);
+        let before = std::fs::read(&path).unwrap();
+        let pages = (before.len() - HEADER_LEN) / PAGE_SIZE;
+        let last = pages - 1;
+
+        let mut tampered = before.clone();
+        let offset = HEADER_LEN + last * PAGE_SIZE + PAGE_SIZE - 8;
+        tampered[offset] ^= 0x01;
+        std::fs::write(&path, tampered).unwrap();
+
+        let error = rejection(&path);
+        assert!(
+            error.contains("chain"),
+            "改坏本区页应报链/认证问题，实际：{error}"
+        );
     }
 }

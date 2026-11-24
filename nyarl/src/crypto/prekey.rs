@@ -1,3 +1,13 @@
+//! 一次性预密钥（PQ 混合 KEM 的长期可公开半边）。
+//!
+//! 私钥只活在内存里：池里的 [PreKey] 持有 `Zeroizing` 的 ML-KEM 与 X25519 私钥，
+//! 用完即从池中移除，进程退出时随 `Zeroizing` 清零。落盘只写「这条预密钥已被用过」
+//! 的花名册（键 `prekey:used:<id>`，写在加密容器里），私钥本身任何时候都不进文件。
+//!
+//! 取舍：没有做「私钥加密后落盘」。预密钥是一次性的——发布出去的那半条用过就该换，
+//! 重启后重新生成比把私钥长期留在盘上更安全：落盘的私钥多一份静态泄露风险，却换
+//! 不来可用性（重启后客户端本来就要重新公布 bundle）。
+
 use crate::crypto::identity::Identity;
 use crate::error::PqcError;
 use crate::store::storage::AppStorage;
@@ -130,13 +140,17 @@ impl PreKeyPool {
             return Err(PqcError::Handshake("预密钥池耗尽，无法创建 Bundle".into()));
         }
         let prekey = self.prekeys.remove(0);
-        // 持久化标记预密钥已使用，防止重启后重放
+        // 持久化标记预密钥已使用，防止重启后重放。写不进去就直接失败：静默放过
+        // 等于这条一次性预密钥重启后还能再用一次。
         if let Some(ref storage) = self.db {
             let key = format!("prekey:used:{}", prekey.id);
-            _ = AppStorage::ks_write(&storage.db, &storage.auth_ks, |tx, ks| {
+            AppStorage::ks_write(&storage.db, &storage.auth_ks, |tx, ks| {
                 tx.insert(ks, key.as_bytes(), 1u64.to_le_bytes());
                 Ok(())
-            });
+            })
+            .map_err(|error| {
+                PqcError::Storage(format!("record prekey {} as used: {error}", prekey.id))
+            })?;
         }
         let bundle = prekey.to_bundle(identity)?;
         Ok((bundle, prekey))
@@ -154,5 +168,56 @@ impl PreKeyPool {
                 .map(|opt| opt.is_some())
                 .unwrap_or(false))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::container::PersistMode;
+
+    /// 私钥不得以任何形态出现在容器文件里：整段、以及任意 16 字节窗口。
+    #[test]
+    fn prekey_private_keys_never_reach_the_container_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(AppStorage::open(&dir.path().to_string_lossy()).unwrap());
+        let identity = Identity::generate();
+        let mut pool = PreKeyPool::with_db(2, Some(Arc::clone(&storage))).unwrap();
+
+        let (bundle, used) = pool.take_bundle(&identity).unwrap();
+        assert_eq!(bundle.prekey_id, used.id);
+        let id = used.id;
+        let x25519_secret = *used.x25519_secret;
+        let mlkem_secret = used.mlkem_secret.to_vec();
+        assert!(!mlkem_secret.is_empty(), "ML-KEM 私钥不该是空的");
+        drop(used);
+
+        storage.db.persist(PersistMode::SyncAll).unwrap();
+        let path = dir
+            .path()
+            .join(crate::store::container::CONTAINER_FILE_NAME);
+        let raw = std::fs::read(&path).unwrap();
+        assert!(raw.len() > crate::store::container::HEADER_LEN, "容器应已有页");
+
+        for window in x25519_secret.windows(16) {
+            assert!(
+                !raw.windows(16).any(|candidate| candidate == window),
+                "X25519 私钥的 16 字节片段出现在容器文件里"
+            );
+        }
+        for window in mlkem_secret.windows(16) {
+            assert!(
+                !raw.windows(16).any(|candidate| candidate == window),
+                "ML-KEM 私钥的 16 字节片段出现在容器文件里"
+            );
+        }
+        assert!(
+            !raw.windows(6).any(|candidate| candidate == b"prekey"),
+            "文件里连花名册的键名都不该是明文"
+        );
+        // 花名册本身写下来了：重启后这条预密钥仍被认作已用。
+        assert!(PreKeyPool::is_used(&storage, id).unwrap());
+        let fresh = PreKeyPool::with_db(0, None).unwrap();
+        assert!(!PreKeyPool::is_used(&storage, fresh.next_id + 9_999).unwrap());
     }
 }
