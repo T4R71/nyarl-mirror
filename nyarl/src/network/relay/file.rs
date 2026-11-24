@@ -13,7 +13,7 @@ const MAX_CHUNK_OVERHEAD: usize = 256;
 
 async fn read_command_payload(
     stream: &mut dyn crate::network::node::AsyncStream,
-    tk: &[u8; 32],
+    tk: &transport::Channel,
     initial_payload: &[u8],
 ) -> Result<Vec<u8>, String> {
     if initial_payload.is_empty() {
@@ -196,7 +196,7 @@ fn validate_uploaded_file(
 
 pub(super) async fn handle_file_upload_init(
     stream: &mut dyn crate::network::node::AsyncStream,
-    tk: [u8; 32],
+    tk: transport::Channel,
     initial_payload: &[u8],
     rooms: &RoomRegistry,
     db: &RelayDb,
@@ -388,7 +388,7 @@ pub(super) async fn handle_file_upload_init(
 
 pub(super) async fn handle_file_upload_data(
     stream: &mut dyn crate::network::node::AsyncStream,
-    tk: [u8; 32],
+    tk: transport::Channel,
     initial_payload: &[u8],
     rooms: &RoomRegistry,
     db: &RelayDb,
@@ -466,7 +466,7 @@ pub(super) async fn handle_file_upload_data(
 
 pub(super) async fn handle_file_upload_done(
     stream: &mut dyn crate::network::node::AsyncStream,
-    tk: [u8; 32],
+    tk: transport::Channel,
     initial_payload: &[u8],
     rooms: &RoomRegistry,
     db: &RelayDb,
@@ -540,7 +540,7 @@ pub(super) async fn handle_file_upload_done(
 
 pub(super) async fn handle_file_list(
     stream: &mut dyn crate::network::node::AsyncStream,
-    tk: [u8; 32],
+    tk: transport::Channel,
     initial_payload: &[u8],
     rooms: &RoomRegistry,
     db: &RelayDb,
@@ -588,7 +588,7 @@ pub(super) async fn handle_file_list(
 
 pub(super) async fn handle_file_download(
     stream: &mut dyn crate::network::node::AsyncStream,
-    tk: [u8; 32],
+    tk: transport::Channel,
     initial_payload: &[u8],
     rooms: &RoomRegistry,
     db: &RelayDb,
@@ -660,7 +660,7 @@ pub(super) async fn handle_file_download(
 
 pub(super) async fn handle_file_resume(
     stream: &mut dyn crate::network::node::AsyncStream,
-    tk: [u8; 32],
+    tk: transport::Channel,
     initial_payload: &[u8],
     rooms: &RoomRegistry,
     db: &RelayDb,
@@ -747,7 +747,7 @@ pub(super) async fn handle_file_resume(
 
 pub(super) async fn handle_file_delete(
     stream: &mut dyn crate::network::node::AsyncStream,
-    tk: [u8; 32],
+    tk: transport::Channel,
     initial_payload: &[u8],
     rooms: &RoomRegistry,
     db: &RelayDb,

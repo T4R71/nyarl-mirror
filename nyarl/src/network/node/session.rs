@@ -6,7 +6,6 @@ use crate::crypto::message::{
 use crate::crypto::ratchet::RatchetState;
 use crate::error::PqcError;
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::mpsc;
 
 /// Spawn bidirectional read/write tasks for an established session.
@@ -16,7 +15,7 @@ pub(super) async fn spawn_bidirectional_from_boxed(
     peer_id_hex: String,
     peer_pk: [u8; 32],
     event_tx: mpsc::UnboundedSender<NetEvent>,
-    transport_key: Option<[u8; 32]>,
+    transport_key: crate::network::transport::Channel,
 ) -> Result<(), PqcError> {
     let (mut read_half, mut write_half) = tokio::io::split(stream);
     let (user_tx, mut user_rx) = mpsc::unbounded_channel::<UserMsg>();
@@ -29,34 +28,21 @@ pub(super) async fn spawn_bidirectional_from_boxed(
         user_tx,
     });
 
-    let t_key = transport_key;
+    let t_key = Arc::new(transport_key);
 
     // Read task
     let pid = peer_id_hex.clone();
     let tx = event_tx.clone();
     let r_ratchet = ratchet.clone();
-    let r_key = t_key;
+    let r_key = t_key.clone();
     tokio::spawn(async move {
         loop {
-            let data = if let Some(ref k) = r_key {
-                match crate::network::transport::recv(&mut read_half, k).await {
-                    Ok(d) => d,
-                    Err(_) => break,
-                }
-            } else {
-                let mut lb = [0u8; 4];
-                if read_half.read_exact(&mut lb).await.is_err() {
+            let data = match crate::network::transport::recv(&mut read_half, &r_key).await {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("[Net] 传输层收帧失败，关闭会话: {e}");
                     break;
                 }
-                let len = usize::try_from(u32::from_le_bytes(lb)).unwrap_or(0);
-                if len > 10_000_000 {
-                    break;
-                }
-                let mut data = vec![0u8; len];
-                if read_half.read_exact(&mut data).await.is_err() {
-                    break;
-                }
-                data
             };
             if let Ok((_, MessageBody::RatchetMessage { ciphertext })) = deserialize_message(&data)
             {
@@ -92,18 +78,7 @@ pub(super) async fn spawn_bidirectional_from_boxed(
             };
             let body = MessageBody::RatchetMessage { ciphertext: enc };
             let wire = serialize_message(&hdr, &body);
-            let res = if let Some(ref k) = w_key {
-                crate::network::transport::send(&mut write_half, k, &wire).await
-            } else {
-                let len = u32::try_from(wire.len()).unwrap_or(u32::MAX);
-                if write_half.write_all(&len.to_le_bytes()).await.is_err() {
-                    break;
-                }
-                if write_half.write_all(&wire).await.is_err() {
-                    break;
-                }
-                Ok(())
-            };
+            let res = crate::network::transport::send(&mut write_half, &w_key, &wire).await;
             if res.is_err() {
                 break;
             }

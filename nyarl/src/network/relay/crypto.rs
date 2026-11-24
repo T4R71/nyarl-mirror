@@ -750,23 +750,24 @@ pub(crate) async fn relay_ecd_h<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
     Ok(kdf::derive_transport_key(&shared))
 }
 
-/// Encrypt and send data: [nonce:24][len:4][ct] (delegates to `transport::send`)
+/// Encrypt and send data: [magic:2][ver:1][dir:1][seq:8][chan:16][nonce:24][len:4][ct][mac:32]
+/// (delegates to `transport::send`)
 pub(crate) async fn relay_encrypt_send<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
     stream: &mut S,
-    key: &[u8; 32],
+    chan: &transport::Channel,
     data: &[u8],
 ) -> Result<(), String> {
-    transport::send(stream, key, data)
+    transport::send(stream, chan, data)
         .await
         .map_err(|e| e.to_string())
 }
 
-/// Receive and decrypt data: [nonce:24][len:4][ct] (delegates to `transport::recv`)
+/// Receive and decrypt data (delegates to `transport::recv`)
 pub(crate) async fn relay_decrypt_recv<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
     stream: &mut S,
-    key: &[u8; 32],
+    chan: &transport::Channel,
 ) -> Result<Vec<u8>, String> {
-    transport::recv(stream, key)
+    transport::recv(stream, chan)
         .await
         .map_err(|e| e.to_string())
 }

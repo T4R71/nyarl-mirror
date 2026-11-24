@@ -36,7 +36,8 @@ pub(super) async fn handle_inbound(
             "X25519 低阶点：对端临时公钥会得到全零共享密钥".into(),
         ));
     }
-    let transport_key = derive_transport_key(&shared);
+    let transport_key =
+        crate::network::transport::Channel::server(&derive_transport_key(&shared));
 
     crate::network::transport::send(
         &mut stream,
@@ -82,7 +83,7 @@ pub(super) async fn handle_inbound(
         peer_id_hex,
         pk_bytes,
         event_tx,
-        Some(transport_key),
+        transport_key,
     )
     .await
 }

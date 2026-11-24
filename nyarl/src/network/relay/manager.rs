@@ -243,9 +243,11 @@ async fn dispatch_manager(
     manager_port: u16,
     tls_fingerprint: [u8; 32],
 ) -> Result<(), String> {
-    let tk = tokio::time::timeout(CONNECTION_HANDSHAKE_TIMEOUT, relay_ecd_h(&mut stream))
-        .await
-        .map_err(|_| "manager ECDH timeout".to_owned())??;
+    let tk = transport::Channel::server(
+        &tokio::time::timeout(CONNECTION_HANDSHAKE_TIMEOUT, relay_ecd_h(&mut stream))
+            .await
+            .map_err(|_| "manager ECDH timeout".to_owned())??,
+    );
 
     let full_frame =
         match tokio::time::timeout(FIRST_FRAME_TIMEOUT, transport::recv(&mut stream, &tk)).await {
@@ -288,7 +290,7 @@ async fn dispatch_manager(
 /// 格式由 `parse_room_create_wire` 严格解析；旧格式不再接受。
 async fn handle_create_room(
     stream: &mut dyn crate::network::node::AsyncStream,
-    tk: &[u8; 32],
+    tk: &transport::Channel,
     payload: &[u8],
     state: &ManagerState,
     db: &RelayDb,
@@ -483,7 +485,7 @@ async fn handle_create_room(
 /// 格式由 `parse_room_join_wire` 严格解析；旧格式不再接受。
 async fn handle_query_room(
     stream: &mut dyn crate::network::node::AsyncStream,
-    tk: &[u8; 32],
+    tk: &transport::Channel,
     payload: &[u8],
     rooms: &Arc<Mutex<HashMap<[u8; 32], RoomInfo>>>,
     tls_fingerprint: [u8; 32],

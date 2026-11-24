@@ -193,7 +193,7 @@ pub async fn relay_create_room(
         Box<dyn crate::network::node::AsyncStream>,
         Vec<([u8; 32], Vec<u8>)>,
         String,
-        [u8; 32],
+        crate::network::transport::Channel,
     ),
     String,
 > {
@@ -229,7 +229,7 @@ pub async fn relay_create_room(
         let mut mgr_stream = connect_relay_tls(relay_host, relay_port, use_tor, tls_fingerprint)
             .await
             .map_err(|e| format!("manager connect: {e}"))?;
-        let tk = relay_ecd_h(&mut mgr_stream).await?;
+        let tk = crate::network::transport::Channel::client(&relay_ecd_h(&mut mgr_stream).await?);
         relay_encrypt_send(&mut mgr_stream, &tk, &header).await?;
         let ok = relay_decrypt_recv(&mut mgr_stream, &tk).await?;
         if ok.first() != Some(&0x00) {
@@ -258,7 +258,7 @@ pub async fn relay_create_room(
     let mut room_stream = connect_relay_tls(relay_host, room_port, use_tor, tls_fingerprint)
         .await
         .map_err(|e| format!("room connect: {e}"))?;
-    let tk = relay_ecd_h(&mut room_stream).await?;
+    let tk = crate::network::transport::Channel::client(&relay_ecd_h(&mut room_stream).await?);
     relay_encrypt_send(&mut room_stream, &tk, &header).await?;
     let ok = relay_decrypt_recv(&mut room_stream, &tk).await?;
     if ok.first() != Some(&0x00) {
@@ -310,7 +310,7 @@ pub async fn relay_join_room(
         String,
         [u8; 32],
         [u8; 32],
-        [u8; 32],
+        crate::network::transport::Channel,
     ),
     String,
 > {
@@ -337,7 +337,7 @@ pub async fn relay_join_room(
         let mut mgr_stream = connect_relay_tls(relay_host, relay_port, use_tor, tls_fingerprint)
             .await
             .map_err(|e| format!("manager connect: {e}"))?;
-        let tk = relay_ecd_h(&mut mgr_stream).await?;
+        let tk = crate::network::transport::Channel::client(&relay_ecd_h(&mut mgr_stream).await?);
         relay_encrypt_send(&mut mgr_stream, &tk, &header).await?;
         let ok = relay_decrypt_recv(&mut mgr_stream, &tk).await?;
         if ok.first() != Some(&0x00) {
@@ -366,7 +366,7 @@ pub async fn relay_join_room(
     let mut room_stream = connect_relay_tls(relay_host, room_port, use_tor, tls_fingerprint)
         .await
         .map_err(|e| format!("room connect: {e}"))?;
-    let tk = relay_ecd_h(&mut room_stream).await?;
+    let tk = crate::network::transport::Channel::client(&relay_ecd_h(&mut room_stream).await?);
     relay_encrypt_send(&mut room_stream, &tk, &header).await?;
     let ok = relay_decrypt_recv(&mut room_stream, &tk).await?;
     if ok.first() != Some(&0x00) {
@@ -427,7 +427,7 @@ pub async fn relay_rejoin_room(
         Vec<([u8; 32], Vec<u8>)>,
         [u8; 32],
         [u8; 32],
-        [u8; 32],
+        crate::network::transport::Channel,
     ),
     String,
 > {
@@ -443,7 +443,7 @@ pub async fn relay_rejoin_room(
     let (host, port) = crate::network::tor::parse_host_port(room_endpoint)
         .map_err(|e| format!("room endpoint parse: {e}"))?;
     let mut room_stream = connect_relay_tls(host, port, use_tor, tls_fingerprint).await?;
-    let tk = relay_ecd_h(&mut room_stream).await?;
+    let tk = crate::network::transport::Channel::client(&relay_ecd_h(&mut room_stream).await?);
     relay_encrypt_send(&mut room_stream, &tk, &header).await?;
     let ok = relay_decrypt_recv(&mut room_stream, &tk).await?;
     if ok.first() != Some(&protocol::STATUS_OK) || ok.len() < 67 {
@@ -492,7 +492,7 @@ pub async fn relay_send_room_msg(
     let (host, port) = crate::network::tor::parse_host_port(relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
     let mut stream = connect_relay_tls(host, port, use_tor, tls_fingerprint).await?;
-    let tk = relay_ecd_h(&mut stream).await?;
+    let tk = crate::network::transport::Channel::client(&relay_ecd_h(&mut stream).await?);
     let mut header = vec![0x12u8];
     header.extend_from_slice(sender);
     header.extend_from_slice(room_id);
@@ -533,7 +533,7 @@ pub async fn relay_file_upload_init(
     let (host, port) = crate::network::tor::parse_host_port(ctx.relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
     let mut stream = connect_relay_tls(host, port, use_tor, ctx.tls_fingerprint).await?;
-    let tk = relay_ecd_h(&mut stream).await?;
+    let tk = crate::network::transport::Channel::client(&relay_ecd_h(&mut stream).await?);
     let mut header = vec![0x13u8];
     header.extend_from_slice(ctx.my_id);
     header.extend_from_slice(ctx.room_id);
@@ -589,7 +589,7 @@ pub async fn relay_file_upload_data(
     let (host, port) = crate::network::tor::parse_host_port(ctx.relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
     let mut stream = connect_relay_tls(host, port, use_tor, ctx.tls_fingerprint).await?;
-    let tk = relay_ecd_h(&mut stream).await?;
+    let tk = crate::network::transport::Channel::client(&relay_ecd_h(&mut stream).await?);
     let mut header = vec![0x14u8];
     header.extend_from_slice(ctx.my_id);
     header.extend_from_slice(ctx.room_id);
@@ -626,7 +626,7 @@ pub async fn relay_file_upload_done(
     let (host, port) = crate::network::tor::parse_host_port(relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
     let mut stream = connect_relay_tls(host, port, use_tor, tls_fingerprint).await?;
-    let tk = relay_ecd_h(&mut stream).await?;
+    let tk = crate::network::transport::Channel::client(&relay_ecd_h(&mut stream).await?);
     let mut header = vec![0x15u8];
     header.extend_from_slice(my_id);
     header.extend_from_slice(room_id);
@@ -662,7 +662,7 @@ pub async fn relay_file_list(
     let (host, port) = crate::network::tor::parse_host_port(relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
     let mut stream = connect_relay_tls(host, port, use_tor, tls_fingerprint).await?;
-    let tk = relay_ecd_h(&mut stream).await?;
+    let tk = crate::network::transport::Channel::client(&relay_ecd_h(&mut stream).await?);
     let mut header = vec![0x16u8];
     header.extend_from_slice(my_id);
     header.extend_from_slice(room_id);
@@ -709,7 +709,7 @@ pub async fn relay_file_download(
     let (host, port) = crate::network::tor::parse_host_port(relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
     let mut stream = connect_relay_tls(host, port, use_tor, tls_fingerprint).await?;
-    let tk = relay_ecd_h(&mut stream).await?;
+    let tk = crate::network::transport::Channel::client(&relay_ecd_h(&mut stream).await?);
     let mut header = vec![0x17u8];
     header.extend_from_slice(my_id);
     header.extend_from_slice(room_id);
@@ -748,7 +748,7 @@ pub async fn relay_file_resume(
     let (host, port) = crate::network::tor::parse_host_port(relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
     let mut stream = connect_relay_tls(host, port, use_tor, tls_fingerprint).await?;
-    let tk = relay_ecd_h(&mut stream).await?;
+    let tk = crate::network::transport::Channel::client(&relay_ecd_h(&mut stream).await?);
     let mut header = vec![0x1Bu8];
     header.extend_from_slice(my_id);
     header.extend_from_slice(room_id);
@@ -802,7 +802,7 @@ pub async fn relay_file_delete(
     let (host, port) = crate::network::tor::parse_host_port(relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
     let mut stream = connect_relay_tls(host, port, use_tor, tls_fingerprint).await?;
-    let tk = relay_ecd_h(&mut stream).await?;
+    let tk = crate::network::transport::Channel::client(&relay_ecd_h(&mut stream).await?);
     let sig_payload = {
         let mut s = Vec::new();
         s.extend_from_slice(file_id);
@@ -839,7 +839,7 @@ pub async fn relay_config_update(
     let (host, port) = crate::network::tor::parse_host_port(relay_addr)
         .map_err(|e| format!("relay parse: {e}"))?;
     let mut stream = connect_relay_tls(host, port, use_tor, tls_fingerprint).await?;
-    let tk = relay_ecd_h(&mut stream).await?;
+    let tk = crate::network::transport::Channel::client(&relay_ecd_h(&mut stream).await?);
     let config_bytes = config_json.as_bytes();
     let mut sig_payload = Vec::new();
     sig_payload.extend_from_slice(room_id);
@@ -882,7 +882,7 @@ pub async fn relay_generate_room_invite_core(
     let (room_host, room_port) = crate::network::tor::parse_host_port(room_endpoint)
         .map_err(|e| format!("relay parse: {e}"))?;
     let mut stream = connect_relay_tls(room_host, room_port, use_tor, tls_fingerprint).await?;
-    let tk = relay_ecd_h(&mut stream).await?;
+    let tk = crate::network::transport::Channel::client(&relay_ecd_h(&mut stream).await?);
     let sig = relay_signature(
         identity,
         protocol::CMD_INVITE_GEN,

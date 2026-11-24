@@ -28,7 +28,7 @@ pub(super) fn spawn_room_reader(
     identity: Arc<Identity>,
     tx: mpsc::UnboundedSender<NetEvent>,
     initial_stream: Box<dyn AsyncStream>,
-    mut tk: [u8; 32],
+    mut tk: crate::network::transport::Channel,
     use_tor: bool,
 ) {
     tokio::spawn(async move {

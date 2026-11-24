@@ -45,7 +45,8 @@ pub enum UserMsg {
         room_id: [u8; 32],
         welcome: Vec<u8>,
         ratchet_tree: Vec<u8>,
-        pq_room_key: [u8; 32],
+        /// `PqRoomKeyHandoff::encode()` 的结果：密钥 + 内层棘轮状态
+        pq_room_key_handoff: Vec<u8>,
     },
     /// 房间密钥轮换：成员移除/退群后由创建者经 1v1 会话分发新密钥
     RoomKeyUpdate {
@@ -185,7 +186,8 @@ pub enum NetEvent {
         room_id: [u8; 32],
         welcome: Vec<u8>,
         ratchet_tree: Vec<u8>,
-        pq_room_key: [u8; 32],
+        /// `PqRoomKeyHandoff::encode()` 的结果：密钥 + 内层棘轮状态
+        pq_room_key_handoff: Vec<u8>,
     },
     /// 收到房间密钥更新（只在 1v1 PQ 会话里到达，`from` 是已认证对端）
     RoomKeyUpdateRx {

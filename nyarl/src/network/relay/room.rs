@@ -181,7 +181,7 @@ fn read_room_process_authorization(
 
 async fn read_command_payload(
     stream: &mut dyn crate::network::node::AsyncStream,
-    tk: &[u8; 32],
+    tk: &transport::Channel,
     initial_payload: &[u8],
 ) -> Result<Vec<u8>, String> {
     if initial_payload.is_empty() {
@@ -270,7 +270,7 @@ fn parse_room_process_init(config_json: &str) -> RoomInitResult {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_room_create_with_payload(
     mut stream: Box<dyn crate::network::node::AsyncStream>,
-    tk: [u8; 32],
+    tk: transport::Channel,
     payload: &[u8],
     rooms: RoomRegistry,
     db: &RelayDb,
@@ -437,7 +437,7 @@ fn admit_room_member(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_room_join_with_payload(
     mut stream: Box<dyn crate::network::node::AsyncStream>,
-    tk: [u8; 32],
+    tk: transport::Channel,
     payload: &[u8],
     rooms: RoomRegistry,
     db: &RelayDb,
@@ -547,7 +547,7 @@ pub(crate) async fn handle_room_join_with_payload(
 
 pub(crate) async fn handle_room_msg(
     mut stream: Box<dyn crate::network::node::AsyncStream>,
-    tk: [u8; 32],
+    tk: transport::Channel,
     initial_payload: &[u8],
     rooms: RoomRegistry,
     db: &RelayDb,
@@ -625,7 +625,7 @@ pub(crate) async fn handle_room_msg(
 
 pub(crate) async fn handle_config_update(
     stream: &mut dyn crate::network::node::AsyncStream,
-    tk: [u8; 32],
+    tk: transport::Channel,
     initial_payload: &[u8],
     rooms: &RoomRegistry,
     db: &RelayDb,
@@ -712,7 +712,7 @@ pub(crate) async fn serve_room_member(
     rid: [u8; 32],
     mid: [u8; 32],
     rooms: RoomRegistry,
-    tk: [u8; 32],
+    tk: transport::Channel,
 ) {
     let (mut r, mut w) = tokio::io::split(stream);
     tokio::spawn(async move {
@@ -745,7 +745,7 @@ pub(crate) async fn serve_room_member(
 
 pub(crate) async fn handle_invite_gen(
     stream: &mut dyn crate::network::node::AsyncStream,
-    tk: [u8; 32],
+    tk: transport::Channel,
     initial_payload: &[u8],
     rooms: &RoomRegistry,
     db: &RelayDb,
@@ -829,7 +829,7 @@ pub(crate) async fn handle_invite_gen(
 
 pub(crate) async fn handle_invite_revoke(
     stream: &mut dyn crate::network::node::AsyncStream,
-    tk: [u8; 32],
+    tk: transport::Channel,
     initial_payload: &[u8],
     rooms: &RoomRegistry,
     db: &RelayDb,
@@ -1179,12 +1179,14 @@ async fn dispatch_room(
     db: &RelayDb,
     rk: &[u8; 32],
 ) -> Result<(), String> {
-    let tk = tokio::time::timeout(
-        CONNECTION_HANDSHAKE_TIMEOUT,
-        crate::network::relay::crypto::relay_ecd_h(&mut stream),
-    )
-    .await
-    .map_err(|_| "room ECDH timeout".to_owned())??;
+    let tk = transport::Channel::server(
+        &tokio::time::timeout(
+            CONNECTION_HANDSHAKE_TIMEOUT,
+            crate::network::relay::crypto::relay_ecd_h(&mut stream),
+        )
+        .await
+        .map_err(|_| "room ECDH timeout".to_owned())??,
+    );
 
     let full_frame = tokio::time::timeout(FIRST_FRAME_TIMEOUT, transport::recv(&mut stream, &tk))
         .await

@@ -88,11 +88,15 @@ pub(super) fn encode_user_msg(msg: &UserMsg) -> Vec<u8> {
             room_id,
             welcome,
             ratchet_tree,
-            pq_room_key,
+            pq_room_key_handoff,
         } => {
             out.push(0x06);
             out.extend_from_slice(room_id);
-            out.extend_from_slice(pq_room_key);
+            out.extend_from_slice(
+                &u32::try_from(pq_room_key_handoff.len())
+                    .unwrap_or(u32::MAX)
+                    .to_le_bytes(),
+            );
             out.extend_from_slice(
                 &u32::try_from(welcome.len())
                     .unwrap_or(u32::MAX)
@@ -103,6 +107,7 @@ pub(super) fn encode_user_msg(msg: &UserMsg) -> Vec<u8> {
                     .unwrap_or(u32::MAX)
                     .to_le_bytes(),
             );
+            out.extend_from_slice(pq_room_key_handoff);
             out.extend_from_slice(welcome);
             out.extend_from_slice(ratchet_tree);
         }
@@ -439,7 +444,7 @@ pub(super) fn dispatch_decrypted(
             let data = plain
                 .get(1..)
                 .ok_or_else(|| PqcError::Format("wire parse".into()))?;
-            if data.len() < 72 {
+            if data.len() < 44 {
                 return Ok(());
             }
             let room_id: [u8; 32] = data
@@ -447,29 +452,34 @@ pub(super) fn dispatch_decrypted(
                 .ok_or_else(|| PqcError::Format("Welcome room parse".into()))?
                 .try_into()
                 .map_err(|_e| PqcError::Format("Welcome room parse failed".into()))?;
-            let pq_room_key: [u8; 32] = data
-                .get(32..64)
-                .ok_or_else(|| PqcError::Format("Welcome key parse".into()))?
-                .try_into()
-                .map_err(|_e| PqcError::Format("Welcome key parse failed".into()))?;
+            let handoff_len = usize::try_from(u32::from_le_bytes(
+                data.get(32..36)
+                    .ok_or_else(|| PqcError::Format("Welcome handoff len parse".into()))?
+                    .try_into()
+                    .map_err(|_e| PqcError::Format("Welcome handoff len parse failed".into()))?,
+            ))
+            .unwrap_or(usize::MAX);
             let welcome_len = usize::try_from(u32::from_le_bytes(
-                data.get(64..68)
+                data.get(36..40)
                     .ok_or_else(|| PqcError::Format("Welcome len parse".into()))?
                     .try_into()
                     .map_err(|_e| PqcError::Format("Welcome len parse failed".into()))?,
             ))
             .unwrap_or(usize::MAX);
             let tree_len = usize::try_from(u32::from_le_bytes(
-                data.get(68..72)
+                data.get(40..44)
                     .ok_or_else(|| PqcError::Format("tree len parse".into()))?
                     .try_into()
                     .map_err(|_e| PqcError::Format("tree len parse failed".into()))?,
             ))
             .unwrap_or(usize::MAX);
-            if welcome_len > 512 * 1024 || tree_len > 512 * 1024 {
+            if handoff_len > 64 * 1024 || welcome_len > 512 * 1024 || tree_len > 512 * 1024 {
                 return Ok(());
             }
-            let welcome_end = 72usize
+            let handoff_end = 44usize
+                .checked_add(handoff_len)
+                .ok_or_else(|| PqcError::Format("wire overflow".into()))?;
+            let welcome_end = handoff_end
                 .checked_add(welcome_len)
                 .ok_or_else(|| PqcError::Format("wire overflow".into()))?;
             let tree_end = welcome_end
@@ -481,15 +491,18 @@ pub(super) fn dispatch_decrypted(
             _ = tx.send(NetEvent::MlsWelcomeRx {
                 from: from.to_owned(),
                 room_id,
+                pq_room_key_handoff: data
+                    .get(44..handoff_end)
+                    .ok_or_else(|| PqcError::Format("Welcome handoff parse".into()))?
+                    .to_vec(),
                 welcome: data
-                    .get(72..welcome_end)
+                    .get(handoff_end..welcome_end)
                     .ok_or_else(|| PqcError::Format("Welcome parse".into()))?
                     .to_vec(),
                 ratchet_tree: data
                     .get(welcome_end..tree_end)
                     .ok_or_else(|| PqcError::Format("tree parse".into()))?
                     .to_vec(),
-                pq_room_key,
             });
         }
         0x07 => {
@@ -794,14 +807,14 @@ mod tests {
     #[test]
     fn mls_welcome_roundtrips_through_dispatch() {
         let room_id = [0x33; 32];
-        let pq_room_key = [0x44; 32];
+        let pq_room_key_handoff = vec![0x44; 60];
         let welcome = vec![0x55; 128];
         let ratchet_tree = vec![0x66; 160];
         let wire = encode_user_msg(&UserMsg::MlsWelcome {
             room_id,
             welcome: welcome.clone(),
             ratchet_tree: ratchet_tree.clone(),
-            pq_room_key,
+            pq_room_key_handoff: pq_room_key_handoff.clone(),
         });
         let (tx, mut rx) = mpsc::unbounded_channel();
         dispatch_decrypted(&tx, "creator", &wire).expect("dispatch welcome");
@@ -811,13 +824,13 @@ mod tests {
                 room_id: actual_room,
                 welcome: actual_welcome,
                 ratchet_tree: actual_tree,
-                pq_room_key: actual_key,
+                pq_room_key_handoff: actual_handoff,
             } => {
                 assert_eq!(from, "creator");
                 assert_eq!(actual_room, room_id);
                 assert_eq!(actual_welcome, welcome);
                 assert_eq!(actual_tree, ratchet_tree);
-                assert_eq!(actual_key, pq_room_key);
+                assert_eq!(actual_handoff, pq_room_key_handoff);
             }
             other => panic!("unexpected event: {other:?}"),
         }
