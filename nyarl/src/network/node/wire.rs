@@ -73,9 +73,14 @@ pub(super) fn encode_user_msg(msg: &UserMsg) -> Vec<u8> {
                 out.extend_from_slice(&c.to_le_bytes());
             }
         }
-        UserMsg::KeyPackage { room_id, data } => {
-            out.push(0x05);
+        UserMsg::KeyPackage {
+            room_id,
+            join_secret,
+            data,
+        } => {
+            out.push(0x08);
             out.extend_from_slice(room_id);
+            out.extend_from_slice(join_secret);
             out.extend_from_slice(&u32::try_from(data.len()).unwrap_or(u32::MAX).to_le_bytes());
             out.extend_from_slice(data);
         }
@@ -383,37 +388,50 @@ pub(super) fn dispatch_decrypted(
             });
         }
         0x05 => {
+            // 旧格式 KeyPackage 不带一次性加入凭据，任何人都能伪造；不再接收（fail closed）
+            return Err(PqcError::Format(
+                "legacy KeyPackage (0x05) is rejected: join_secret is required".into(),
+            ));
+        }
+        0x08 => {
             let data = plain
                 .get(1..)
                 .ok_or_else(|| PqcError::Format("wire parse".into()))?;
-            if data.len() < 36 {
+            // 精确长度：room_id(32) + join_secret(32) + data_len(4) + data
+            if data.len() < 68 {
                 return Ok(());
             }
             let room_id: [u8; 32] = data
                 .get(..32)
-                .ok_or_else(|| PqcError::Format("KP room parse".into()))?
+                .ok_or_else(|| PqcError::Format("KPv2 room parse".into()))?
                 .try_into()
-                .map_err(|_e| PqcError::Format("KP room parse failed".into()))?;
-            let kp_len_raw = u32::from_le_bytes(
-                data.get(32..36)
-                    .ok_or_else(|| PqcError::Format("wire parse".into()))?
+                .map_err(|_e| PqcError::Format("KPv2 room parse failed".into()))?;
+            let join_secret: [u8; 32] = data
+                .get(32..64)
+                .ok_or_else(|| PqcError::Format("KPv2 secret parse".into()))?
+                .try_into()
+                .map_err(|_e| PqcError::Format("KPv2 secret parse failed".into()))?;
+            let kp_len = usize::try_from(u32::from_le_bytes(
+                data.get(64..68)
+                    .ok_or_else(|| PqcError::Format("KPv2 len parse".into()))?
                     .try_into()
-                    .map_err(|_e| PqcError::Format("KP len parse failed".into()))?,
-            );
-            let kp_len = usize::try_from(kp_len_raw).unwrap_or(usize::MAX);
-            let kp_end = 36usize
+                    .map_err(|_e| PqcError::Format("KPv2 len parse failed".into()))?,
+            ))
+            .unwrap_or(usize::MAX);
+            let kp_end = 68usize
                 .checked_add(kp_len)
                 .ok_or_else(|| PqcError::Format("wire overflow".into()))?;
             if kp_len > 64 * 1024 || data.len() != kp_end {
                 return Ok(());
             }
             let kp_data = data
-                .get(36..kp_end)
+                .get(68..kp_end)
                 .ok_or_else(|| PqcError::Format("wire parse".into()))?
                 .to_vec();
             _ = tx.send(NetEvent::KeyPackageRx {
                 from: from.to_owned(),
                 room_id,
+                join_secret,
                 data: kp_data,
             });
         }
@@ -658,25 +676,67 @@ mod tests {
     #[test]
     fn room_scoped_key_package_roundtrips_through_dispatch() {
         let room_id = [0x11; 32];
+        let join_secret = [0x33; 32];
         let key_package = vec![0x22; 96];
         let wire = encode_user_msg(&UserMsg::KeyPackage {
             room_id,
+            join_secret,
             data: key_package.clone(),
         });
+        assert_eq!(wire.first().copied(), Some(0x08));
+        assert_eq!(wire.len(), 1 + 32 + 32 + 4 + key_package.len());
         let (tx, mut rx) = mpsc::unbounded_channel();
         dispatch_decrypted(&tx, "peer", &wire).expect("dispatch key package");
         match rx.try_recv().expect("key package event") {
             NetEvent::KeyPackageRx {
                 from,
                 room_id: actual_room,
+                join_secret: actual_secret,
                 data,
             } => {
                 assert_eq!(from, "peer");
                 assert_eq!(actual_room, room_id);
+                assert_eq!(actual_secret, join_secret);
                 assert_eq!(data, key_package);
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn legacy_key_package_without_join_secret_is_rejected() {
+        // 0x05 旧布局：[0x05][room_id:32][data_len:4][data]
+        let mut wire = vec![0x05];
+        wire.extend_from_slice(&[0x11; 32]);
+        let data = vec![0x22; 96];
+        wire.extend_from_slice(&u32::try_from(data.len()).unwrap().to_le_bytes());
+        wire.extend_from_slice(&data);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let error = dispatch_decrypted(&tx, "peer", &wire).expect_err("0x05 must be rejected");
+        assert!(format!("{error:?}").contains("0x05"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn key_package_v2_requires_exact_length() {
+        let mut short = encode_user_msg(&UserMsg::KeyPackage {
+            room_id: [0x11; 32],
+            join_secret: [0x33; 32],
+            data: vec![0x22; 96],
+        });
+        short.pop();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        dispatch_decrypted(&tx, "peer", &short).expect("dispatch truncated key package");
+        assert!(rx.try_recv().is_err());
+
+        let mut long = encode_user_msg(&UserMsg::KeyPackage {
+            room_id: [0x11; 32],
+            join_secret: [0x33; 32],
+            data: vec![0x22; 96],
+        });
+        long.push(0x00);
+        dispatch_decrypted(&tx, "peer", &long).expect("dispatch oversized key package");
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

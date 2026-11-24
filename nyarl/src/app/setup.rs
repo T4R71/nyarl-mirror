@@ -84,6 +84,7 @@ impl App {
                 authorized_mls_peers: HashMap::new(),
                 pending_peer_messages: Vec::new(),
                 room_creators: HashMap::new(),
+                invite_binding: InviteBinding::default(),
             },
             cfg: AppCfg {
                 cfg_tor_bridge: cfg.tor_bridge.clone(),

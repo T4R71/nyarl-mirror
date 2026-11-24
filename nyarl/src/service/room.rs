@@ -155,6 +155,12 @@ pub fn join_room(
         return;
     }
     let rid = invite.core.room_id;
+    // 邀请绑定：加入凭据必须来自邀请码 `#` 后缀。没带就明确报错，不降级放行——
+    // 否则创建者会拒发 Welcome，而本机还会白等一场。
+    let Some(join_secret) = invite.join_secret else {
+        app.add_msg(MsgDir::System, "", "邀请码缺少加入凭据，请让创建者重新生成");
+        return;
+    };
     let transport_policy = invite.core.transport_policy;
     let rid_hex = hex::encode(rid);
     let short_name = l10n::tr_fmt1(
@@ -212,6 +218,8 @@ pub fn join_room(
             }
             let kp_hex = hex::encode(&kp_bytes);
             app.room.room_keys.insert(rid, state);
+            // 加入凭据一路带到 KeyPackage（`NetEvent::RoomJoined` / `SessionReady` 两处发送点）
+            app.room.invite_binding.begin_joining(rid, join_secret);
             app.room.rooms.push((rid, short_name));
             let relay_addr = relay_endpoint(&invite.core.relay_host, invite.core.relay_port);
             app.room.room_relays.insert(rid, relay_addr.clone());

@@ -168,7 +168,7 @@ async fn run_relay_scenario(
         return Err("relay accepted an incorrect TLS fingerprint".to_owned());
     }
 
-    let (stream, history, endpoint) = tokio::time::timeout(
+    let (stream, history, endpoint, _tk) = tokio::time::timeout(
         Duration::from_secs(20),
         nyarl::network::relay::relay_create_room(
             &relay_addr,

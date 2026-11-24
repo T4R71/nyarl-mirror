@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use subtle::ConstantTimeEq as _;
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
@@ -119,6 +120,106 @@ pub struct AppAuth {
     pub pin_locked_permanent: bool,
 }
 
+/// 每个房间最多保留的未使用一次性加入凭据数量。
+/// 超出后拒绝签发新邀请，避免无限堆积的待用 secret。
+pub const MAX_PENDING_INVITE_SECRETS: usize = 32;
+
+/// 邀请绑定状态（P0-1）：把房间准入绑定到一份只存在于邀请码里的一次性加入凭据。
+///
+/// 创建者只能向「出示了有效加入凭据」的对端发送 MLS Welcome，因此中继自己知道的
+/// `invite_token` 不再足以伪造成员并导出房间密钥。
+#[derive(Default)]
+pub struct InviteBinding {
+    /// 创建者：room_id → 未使用的一次性加入凭据
+    pub pending: HashMap<[u8; 32], Vec<[u8; 32]>>,
+    /// `pending` 是否已从加密存储载入
+    pub loaded: bool,
+    /// 已凭有效加入凭据核销、允许发 Welcome 的 (room_id, peer_id)
+    pub verified: HashSet<([u8; 32], String)>,
+    /// 加入方：room_id → 邀请码里取出的加入凭据，KeyPackage 用它携带
+    pub joining: HashMap<[u8; 32], [u8; 32]>,
+    /// 加入方：已经向传输层交出过带凭据 KeyPackage 的房间。
+    /// 一次性凭据只能发一次：创建者把重复到达的同一凭据当成重放并撤销授权。
+    pub joining_sent: HashSet<[u8; 32]>,
+}
+
+impl InviteBinding {
+    /// 签发邀请时登记待用凭据。返回 `false` 表示该房间待用凭据已达上限。
+    pub fn register(&mut self, room_id: [u8; 32], secret: [u8; 32]) -> bool {
+        let entry = self.pending.entry(room_id).or_default();
+        if entry.len() >= MAX_PENDING_INVITE_SECRETS {
+            return false;
+        }
+        entry.push(secret);
+        true
+    }
+
+    /// 核销：命中则从待用集合移除并登记为可发 Welcome；未命中则撤销该对端的待发授权。
+    /// 一次性：同一个 secret 只能成功核销一次。
+    pub fn consume(&mut self, room_id: [u8; 32], peer_id: &str, secret: &[u8; 32]) -> bool {
+        let matched = self.take_matching(&room_id, secret);
+        let key = (room_id, peer_id.to_owned());
+        if matched {
+            self.verified.insert(key);
+        } else {
+            self.verified.remove(&key);
+        }
+        matched
+    }
+
+    /// 该对端是否已凭有效加入凭据核销过（发 Welcome 的前置条件之一）
+    pub fn is_verified(&self, room_id: &[u8; 32], peer_id: &str) -> bool {
+        self.verified.contains(&(*room_id, peer_id.to_owned()))
+    }
+
+    /// Welcome 发出（或放弃发送）后清除待发授权
+    pub fn forget_verified(&mut self, room_id: &[u8; 32], peer_id: &str) {
+        self.verified.remove(&(*room_id, peer_id.to_owned()));
+    }
+
+    /// 签发失败回滚：把刚登记但没能落盘的凭据撤下
+    pub fn release(&mut self, room_id: &[u8; 32], secret: &[u8; 32]) -> bool {
+        self.take_matching(room_id, secret)
+    }
+
+    /// 加入方登记一份新的加入凭据；同一房间的旧凭据与“已发送”标记一并作废
+    pub fn begin_joining(&mut self, room_id: [u8; 32], join_secret: [u8; 32]) {
+        self.joining.insert(room_id, join_secret);
+        self.joining_sent.remove(&room_id);
+    }
+
+    /// 该房间的加入凭据是否已交给传输层（一份凭据只发一次）
+    pub fn joining_already_sent(&self, room_id: &[u8; 32]) -> bool {
+        self.joining_sent.contains(room_id)
+    }
+
+    pub fn mark_joining_sent(&mut self, room_id: [u8; 32]) {
+        self.joining_sent.insert(room_id);
+    }
+
+    fn take_matching(&mut self, room_id: &[u8; 32], secret: &[u8; 32]) -> bool {
+        let Some(entry) = self.pending.get_mut(room_id) else {
+            return false;
+        };
+        // 常量时间比较且全量扫描：不因命中位置不同而提前返回
+        let mut matched_index = None;
+        for (index, candidate) in entry.iter().enumerate() {
+            if bool::from(candidate.ct_eq(secret)) && matched_index.is_none() {
+                matched_index = Some(index);
+            }
+        }
+        let Some(index) = matched_index else {
+            return false;
+        };
+        entry.swap_remove(index);
+        let empty = entry.is_empty();
+        if empty {
+            self.pending.remove(room_id);
+        }
+        true
+    }
+}
+
 /// 房间/群组相关字段
 pub struct AppRoom {
     pub room_keys: HashMap<[u8; 32], MlsGroupState>,
@@ -135,6 +236,8 @@ pub struct AppRoom {
     /// 房间创建者 peer id（来自 relay 加入/创建回执的 `creator_peer_id`）
     /// 房间密钥更新只接受来自这里记的创建者
     pub room_creators: HashMap<[u8; 32], String>,
+    /// 邀请绑定：一次性加入凭据的待用集合与已核销状态
+    pub invite_binding: InviteBinding,
 }
 
 /// 配置相关字段
@@ -221,5 +324,75 @@ impl SetupPayload {
             pending_identity_seed: None,
             is_first: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROOM: [u8; 32] = [0x11; 32];
+
+    #[test]
+    fn unknown_secret_does_not_authorize_a_welcome() {
+        let mut binding = InviteBinding::default();
+        assert!(binding.register(ROOM, [0x22; 32]));
+        assert!(!binding.consume(ROOM, "peer-a", &[0x33; 32]));
+        assert!(!binding.is_verified(&ROOM, "peer-a"));
+        assert!(!binding.consume(ROOM, "peer-b", &[0x44; 32]));
+        assert!(!binding.is_verified(&ROOM, "peer-b"));
+        assert_eq!(binding.pending.get(&ROOM).map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn consumed_secret_is_single_use() {
+        let mut binding = InviteBinding::default();
+        assert!(binding.register(ROOM, [0x22; 32]));
+        assert!(binding.consume(ROOM, "peer-a", &[0x22; 32]));
+        assert!(binding.is_verified(&ROOM, "peer-a"));
+        assert_eq!(binding.pending.get(&ROOM).map(Vec::len), None);
+
+        // 同一 secret 的第二次请求被拒，并撤销已登记的发 Welcome 授权
+        assert!(!binding.consume(ROOM, "peer-a", &[0x22; 32]));
+        assert!(!binding.is_verified(&ROOM, "peer-a"));
+    }
+
+    #[test]
+    fn secret_of_one_room_is_not_valid_in_another() {
+        let mut binding = InviteBinding::default();
+        assert!(binding.register(ROOM, [0x22; 32]));
+        assert!(!binding.consume([0x44; 32], "peer-a", &[0x22; 32]));
+        assert!(!binding.is_verified(&[0x44; 32], "peer-a"));
+        assert_eq!(binding.pending.get(&ROOM).map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn joining_secret_is_marked_sent_once_per_room() {
+        let mut binding = InviteBinding::default();
+        binding.joining.insert(ROOM, [0x22; 32]);
+        assert!(!binding.joining_already_sent(&ROOM));
+        binding.mark_joining_sent(ROOM);
+        assert!(binding.joining_already_sent(&ROOM));
+        assert!(!binding.joining_already_sent(&[0x44; 32]));
+        assert_eq!(binding.joining.get(&ROOM), Some(&[0x22; 32]));
+        // 换一份新凭据重试入房时，“已发送”标记必须清掉，否则新的 KeyPackage 发不出去
+        binding.begin_joining(ROOM, [0x55; 32]);
+        assert!(!binding.joining_already_sent(&ROOM));
+        assert_eq!(binding.joining.get(&ROOM), Some(&[0x55; 32]));
+    }
+
+    #[test]
+    fn pending_secrets_per_room_are_capped() {
+        let mut binding = InviteBinding::default();
+        for index in 0..MAX_PENDING_INVITE_SECRETS {
+            let mut secret = [0u8; 32];
+            secret[0] = u8::try_from(index).unwrap();
+            assert!(binding.register(ROOM, secret));
+        }
+        assert!(!binding.register(ROOM, [0xff; 32]));
+        assert_eq!(
+            binding.pending.get(&ROOM).map(Vec::len),
+            Some(MAX_PENDING_INVITE_SECRETS)
+        );
     }
 }

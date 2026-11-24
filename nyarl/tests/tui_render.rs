@@ -395,12 +395,14 @@ fn room_tor_requests_are_not_downgraded_when_tor_is_not_ready() {
         issued_at_ms + nyarl::room_protocol::DEVELOPMENT_INVITE_TTL_MS,
     )
     .expect("test invite core");
-    let invite = nyarl::room_protocol::DevelopmentRoomInvite::sign(
+    let mut invite = nyarl::room_protocol::DevelopmentRoomInvite::sign(
         genesis,
         invite_core,
         &room_signer,
     )
     .expect("sign test invite");
+    // 邀请绑定：邀请码必须携带一次性加入凭据，否则入房请求会被拒绝
+    invite.join_secret = Some([0x42u8; 32]);
     join.tui.room_form.join_room_id =
         nyarl::format::format_room_invite_code(&invite).expect("format invite code");
     join.tui.room_form.join_room_use_tor = true;

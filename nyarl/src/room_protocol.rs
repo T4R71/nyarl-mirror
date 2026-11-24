@@ -30,6 +30,9 @@ const CREATE_CODE_PREFIX: &str = "nyarl-room-create-d1:";
 const INVITE_CODE_PREFIX: &str = "nyarl-room-invite-d1:";
 const MAX_ROOM_CODE_BYTES: usize = 4096;
 const MAX_ROOM_CODE_ENCODED_BYTES: usize = (MAX_ROOM_CODE_BYTES * 4).div_ceil(3);
+/// 邀请码后缀携带的一次性加入凭据（`join_secret`）的分隔符：`<邀请码>#<base64url(secret)>`
+const INVITE_SECRET_SEPARATOR: char = '#';
+const JOIN_SECRET_LEN: usize = 32;
 const SIGNED_GENESIS_LEN: usize = 2 + 32 + 32 + 32 + 1 + 32 + 64;
 
 #[must_use]
@@ -542,6 +545,9 @@ pub struct DevelopmentRoomInvite {
     pub genesis: SignedDevelopmentRoomGenesis,
     pub core: DevelopmentRoomInviteCore,
     pub author_room_signature: [u8; 64],
+    /// 一次性加入凭据。**不参与签名与二进制编码**：它只出现在邀请码文本的 `#` 后缀里，
+    /// 因此中继永远看不到它，创建者只以自己保存的待用集合为准。
+    pub join_secret: Option<[u8; 32]>,
 }
 
 impl DevelopmentRoomInvite {
@@ -561,6 +567,7 @@ impl DevelopmentRoomInvite {
             genesis,
             core,
             author_room_signature,
+            join_secret: None,
         })
     }
 
@@ -611,6 +618,7 @@ impl DevelopmentRoomInvite {
             genesis,
             core,
             author_room_signature,
+            join_secret: None,
         };
         invite.verify_at(unix_time_ms()?)?;
         Ok(invite)
@@ -652,23 +660,61 @@ pub fn format_room_create_code(
     ))
 }
 
+fn encode_join_secret(secret: &[u8; 32]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret)
+}
+
+fn decode_join_secret(encoded: &str) -> Result<[u8; JOIN_SECRET_LEN], String> {
+    if encoded.is_empty() || encoded.len() > 64 {
+        return Err("邀请码中的加入凭据长度无效".into());
+    }
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded)
+        .map_err(|_| "邀请码中的加入凭据不是规范 base64url".to_owned())?;
+    let secret: [u8; JOIN_SECRET_LEN] = raw
+        .as_slice()
+        .try_into()
+        .map_err(|_| "邀请码中的加入凭据长度无效".to_owned())?;
+    if base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret) != encoded {
+        return Err("邀请码中的加入凭据不是规范 base64url".into());
+    }
+    Ok(secret)
+}
+
+/// 格式化邀请码。`invite.join_secret` 为 `Some` 时附带 `#<base64url(secret)>` 后缀，
+/// 邀请码主体格式不变。
 pub fn format_room_invite_code(invite: &DevelopmentRoomInvite) -> Result<String, String> {
     invite.verify_at(unix_time_ms()?)?;
     let payload = invite.encode()?;
-    Ok(format!(
+    let code = format!(
         "{INVITE_CODE_PREFIX}{}",
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload)
-    ))
+    );
+    match invite.join_secret.as_ref() {
+        Some(secret) => Ok(format!(
+            "{code}{INVITE_SECRET_SEPARATOR}{}",
+            encode_join_secret(secret)
+        )),
+        None => Ok(code),
+    }
 }
 
+/// 解析邀请码；`#` 后缀的一次性加入凭据会被解析进 `DevelopmentRoomInvite::join_secret`。
 pub fn parse_room_invite(input: &str) -> Result<ParsedRoomCode, String> {
-    let (kind, encoded) = if let Some(encoded) = input.strip_prefix(CREATE_CODE_PREFIX) {
+    let (code, join_secret) = match input.split_once(INVITE_SECRET_SEPARATOR) {
+        Some((code, secret)) => (code, Some(decode_join_secret(secret)?)),
+        None => (input, None),
+    };
+    let (kind, encoded) = if let Some(encoded) = code.strip_prefix(CREATE_CODE_PREFIX) {
         (0u8, encoded)
-    } else if let Some(encoded) = input.strip_prefix(INVITE_CODE_PREFIX) {
+    } else if let Some(encoded) = code.strip_prefix(INVITE_CODE_PREFIX) {
         (1u8, encoded)
     } else {
         return Err("legacy or unknown room-code format is disabled".into());
     };
+    if kind == 0 && join_secret.is_some() {
+        return Err("room creation code must not carry a join secret".into());
+    }
     if encoded.is_empty() || encoded.len() > MAX_ROOM_CODE_ENCODED_BYTES {
         return Err("room code encoded length is invalid".into());
     }
@@ -685,9 +731,11 @@ pub fn parse_room_invite(input: &str) -> Result<ParsedRoomCode, String> {
         0 => Ok(ParsedRoomCode::DevelopmentCreate(
             DevelopmentRoomCreateCapability::decode(&raw)?,
         )),
-        1 => Ok(ParsedRoomCode::DevelopmentInvite(
-            DevelopmentRoomInvite::decode(&raw)?,
-        )),
+        1 => {
+            let mut invite = DevelopmentRoomInvite::decode(&raw)?;
+            invite.join_secret = join_secret;
+            Ok(ParsedRoomCode::DevelopmentInvite(invite))
+        }
         _ => Err("unknown room-code type".into()),
     }
 }
@@ -846,6 +894,51 @@ mod tests {
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
         );
         assert!(parse_room_invite(&tampered).is_err());
+    }
+
+    #[test]
+    fn invite_code_carries_one_time_join_secret_suffix() {
+        let (signer, genesis) = signed_genesis(TransportPolicy::TorRequired);
+        let issued_at = unix_time_ms().unwrap();
+        let core = DevelopmentRoomInviteCore::new(
+            &genesis,
+            "relay.example".to_owned(),
+            443,
+            genesis.core.relay_tls_fingerprint,
+            [0x81; 16],
+            issued_at,
+            issued_at + DEVELOPMENT_INVITE_TTL_MS,
+        )
+        .unwrap();
+        let invite = DevelopmentRoomInvite::sign(genesis, core, &signer).unwrap();
+        let plain = format_room_invite_code(&invite).unwrap();
+        assert!(!plain.contains(INVITE_SECRET_SEPARATOR));
+
+        let mut with_secret = invite.clone();
+        with_secret.join_secret = Some([0x5a; 32]);
+        let code = format_room_invite_code(&with_secret).unwrap();
+        let (base, suffix) = code.split_once(INVITE_SECRET_SEPARATOR).unwrap();
+        assert_eq!(base, plain);
+        assert_eq!(
+            suffix,
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x5a; 32])
+        );
+
+        let ParsedRoomCode::DevelopmentInvite(parsed) = parse_room_invite(&code).unwrap() else {
+            panic!("expected development invite");
+        };
+        assert_eq!(parsed.join_secret, Some([0x5a; 32]));
+        assert_eq!(parsed.core, invite.core);
+
+        let ParsedRoomCode::DevelopmentInvite(plain_parsed) = parse_room_invite(&plain).unwrap()
+        else {
+            panic!("expected development invite");
+        };
+        assert!(plain_parsed.join_secret.is_none());
+
+        assert!(parse_room_invite(&format!("{plain}{INVITE_SECRET_SEPARATOR}AAAA")).is_err());
+        assert!(parse_room_invite(&format!("{plain}{INVITE_SECRET_SEPARATOR}")).is_err());
+        assert!(parse_room_invite(&format!("{plain}{INVITE_SECRET_SEPARATOR}!!!!")).is_err());
     }
 
     #[test]

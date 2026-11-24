@@ -283,9 +283,15 @@ pub fn parse_fingerprint_hex(input: &str) -> Result<Fingerprint, PqcError> {
 fn ensure_crypto_provider() -> Result<(), PqcError> {
     static INIT: OnceLock<Result<(), String>> = OnceLock::new();
     let result = INIT.get_or_init(|| {
-        eprintln!("[TLS] install default crypto provider");
-        CryptoProvider::install_default(rustls::crypto::aws_lc_rs::default_provider())
-            .map_err(|e| format!("TLS CryptoProvider 安装失败: {e:?}"))
+        // rustls 在只启用一个 provider feature 时，ClientConfig::builder() 会自己装上默认 provider。
+        // 若这里还把「已经装过」当错误，就会把 install_default 的 Err 缓存下来，后续全部失败。
+        if CryptoProvider::get_default().is_some() {
+            return Ok(());
+        }
+        match CryptoProvider::install_default(rustls::crypto::aws_lc_rs::default_provider()) {
+            // Err 只表示已被并发安装，同一件事已达成
+            Ok(()) | Err(_) => Ok(()),
+        }
     });
     result
         .as_ref()

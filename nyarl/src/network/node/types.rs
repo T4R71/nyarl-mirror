@@ -33,9 +33,11 @@ pub enum UserMsg {
         merkle_root: [u8; 32],
         received_chunks: Vec<u32>,
     },
-    /// MLS `KeyPackage` exchange for a specific room.
+    /// MLS `KeyPackage` exchange for a specific room, bound to a one-time join secret.
     KeyPackage {
         room_id: [u8; 32],
+        /// 邀请码里的一次性加入凭据；中继看不到它，创建者据此授权 Welcome
+        join_secret: [u8; 32],
         data: Vec<u8>,
     },
     /// MLS Welcome, ratchet tree, and room-layer key returned by a room member.
@@ -175,6 +177,7 @@ pub enum NetEvent {
     KeyPackageRx {
         from: String,
         room_id: [u8; 32],
+        join_secret: [u8; 32],
         data: Vec<u8>,
     },
     MlsWelcomeRx {

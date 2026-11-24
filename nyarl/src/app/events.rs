@@ -1,5 +1,5 @@
 use crate::app::helpers::now_time;
-use crate::app::types::{App, FileReceive, MsgDir};
+use crate::app::types::{App, FileReceive, MsgDir, MAX_PENDING_INVITE_SECRETS};
 use crate::network::node::{NetEvent, UserMsg};
 use crate::store::storage::AppStorage;
 use blake2::Digest as _;
@@ -129,6 +129,12 @@ fn try_issue_mls_welcome(app: &mut App, room_id: [u8; 32], from: &str) -> bool {
     {
         return false;
     }
+    // 邀请绑定：只有凭一次性加入凭据核销过的对端才能拿到 Welcome。
+    // 这一条与 relay 身份授权必须同时满足：中继知道自己掌握的 invite_token，也知道
+    // 它自己铸的 peer_id，但它拿不到邀请码 `#` 后面的 secret，因此发不出 KeyPackage。
+    if !app.room.invite_binding.is_verified(&room_id, from) {
+        return false;
+    }
     let room_hex = hex::encode(room_id);
     let peer_room_key = format!("{room_hex}:{from}");
     let Some(key_package) = app.room.peer_key_packages.get(&peer_room_key).cloned() else {
@@ -163,6 +169,7 @@ fn try_issue_mls_welcome(app: &mut App, room_id: [u8; 32], from: &str) -> bool {
                 },
             );
             app.room.authorized_mls_peers.remove(&authorization_key);
+            app.room.invite_binding.forget_verified(&room_id, from);
             remove_stored_key_package(app, &peer_room_key);
             let status = if sent {
                 "发送"
@@ -179,6 +186,52 @@ fn try_issue_mls_welcome(app: &mut App, room_id: [u8; 32], from: &str) -> bool {
         None => return false,
     }
     true
+}
+
+/// 签发带一次性加入凭据的邀请码：CSPRNG 生成 secret → 登记为待用并加密持久化 → 追加到邀请码 `#` 后缀。
+/// 中继看不到后缀部分，因此即使它知道 `invite_token` 也伪造不出合法的加入请求。
+fn issue_bound_room_invite(
+    app: &mut App,
+    room_id: [u8; 32],
+    core: crate::room_protocol::DevelopmentRoomInviteCore,
+) -> Result<String, String> {
+    crate::app::helpers::ensure_room_invite_secrets_loaded(app)?;
+    let used = app
+        .room
+        .invite_binding
+        .pending
+        .get(&room_id)
+        .map_or(0, Vec::len);
+    if used >= MAX_PENDING_INVITE_SECRETS {
+        return Err(format!(
+            "该房间已有 {used} 个未使用的邀请凭据，达到上限 {MAX_PENDING_INVITE_SECRETS}，已拒绝签发新邀请；请先使用已有邀请或重新创建房间"
+        ));
+    }
+    let mut join_secret = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rng(), &mut join_secret);
+    let mut invite = app
+        .room
+        .room_keys
+        .get(&room_id)
+        .ok_or_else(|| "房间密钥状态缺失，无法签署邀请码".to_owned())
+        .and_then(|state| {
+            state
+                .sign_development_room_invite(core)
+                .map_err(|error| error.to_string())
+        })?;
+    invite.join_secret = Some(join_secret);
+    let code = crate::format::format_room_invite_code(&invite)?;
+    if !app.room.invite_binding.register(room_id, join_secret) {
+        return Err(format!(
+            "该房间待用邀请凭据已达上限 {MAX_PENDING_INVITE_SECRETS}，已拒绝签发新邀请"
+        ));
+    }
+    if let Err(error) = crate::app::helpers::persist_room_invite_secrets(app, &room_id) {
+        // 存不下去就不签发：一次性语义靠存储兑现，不能只活在内存里
+        app.room.invite_binding.release(&room_id, &join_secret);
+        return Err(error);
+    }
+    Ok(code)
 }
 
 /// Handle network events from the P2P node
@@ -226,8 +279,14 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
             let mut still_pending = Vec::new();
             for (target, msg) in std::mem::take(&mut app.room.pending_peer_messages) {
                 if target == peer_id_hex {
+                    let flushed_room = match &msg {
+                        UserMsg::KeyPackage { room_id, .. } => Some(*room_id),
+                        _ => None,
+                    };
                     if let Err(msg) = router.send_to_peer(&peer_id_hex, msg) {
                         still_pending.push((target, msg));
+                    } else if let Some(room_id) = flushed_room {
+                        app.room.invite_binding.mark_joining_sent(room_id);
                     }
                 } else {
                     still_pending.push((target, msg));
@@ -294,7 +353,26 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
                 })
                 .collect();
             for (room_id, data) in pending_key_packages {
-                _ = router.send_to_peer(&peer_id_hex, UserMsg::KeyPackage { room_id, data });
+                // 邀请码里的一次性加入凭据必须随 KeyPackage 带上；没有就不发（fail closed）
+                if app.room.invite_binding.joining_already_sent(&room_id) {
+                    continue;
+                }
+                let Some(join_secret) = app.room.invite_binding.joining.get(&room_id).copied() else {
+                    continue;
+                };
+                if router
+                    .send_to_peer(
+                        &peer_id_hex,
+                        UserMsg::KeyPackage {
+                            room_id,
+                            join_secret,
+                            data,
+                        },
+                    )
+                    .is_ok()
+                {
+                    app.room.invite_binding.mark_joining_sent(room_id);
+                }
             }
         }
         NetEvent::Message { from, text } => {
@@ -492,6 +570,7 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
         NetEvent::KeyPackageRx {
             from,
             room_id,
+            join_secret,
             data,
         } => {
             if !app
@@ -525,6 +604,33 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
             }
             let room_hex = hex::encode(room_id);
             let peer_room_key = format!("{room_hex}:{from}");
+            // 邀请绑定：核销一次性加入凭据。未命中/已被用过 → 拒绝，且绝不允许发 Welcome。
+            if let Err(error) = crate::app::helpers::ensure_room_invite_secrets_loaded(app) {
+                app.room.invite_binding.forget_verified(&room_id, &from);
+                remove_stored_key_package(app, &peer_room_key);
+                app.add_msg(
+                    MsgDir::System,
+                    "",
+                    &format!("拒绝未授权的加入请求: {error}"),
+                );
+                return;
+            }
+            if !app.room.invite_binding.consume(room_id, &from, &join_secret) {
+                app.room.invite_binding.forget_verified(&room_id, &from);
+                remove_stored_key_package(app, &peer_room_key);
+                app.add_msg(MsgDir::System, "", "拒绝未授权的加入请求");
+                return;
+            }
+            if let Err(error) = crate::app::helpers::persist_room_invite_secrets(app, &room_id) {
+                // 核销没能落盘：撤销授权并拒绝，否则重启后同一凭据会被重用
+                app.room.invite_binding.forget_verified(&room_id, &from);
+                app.add_msg(
+                    MsgDir::System,
+                    "",
+                    &format!("拒绝未授权的加入请求: {error}"),
+                );
+                return;
+            }
             app.room
                 .peer_key_packages
                 .insert(peer_room_key.clone(), data.clone());
@@ -604,6 +710,9 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
                 Ok(()) => match persist_room_state(app, &room_id) {
                     Ok(()) => {
                         app.room.authorized_mls_peers.remove(&authorization_key);
+                        // 加入成功：加入凭据已用掉，不再重复携带
+                        app.room.invite_binding.joining.remove(&room_id);
+                        app.room.invite_binding.joining_sent.remove(&room_id);
                         app.add_msg(
                             MsgDir::System,
                             "",
@@ -768,17 +877,36 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
                 .filter(|state| state.is_pending_join())
                 .and_then(|state| state.export_key_package().ok());
             if let Some(data) = key_package {
-                let sent = send_or_queue_peer_message(
-                    app,
-                    creator_peer_id_hex,
-                    UserMsg::KeyPackage { room_id, data },
-                );
-                if !sent {
-                    app.add_msg(
-                        MsgDir::System,
-                        "",
-                        "KeyPackage 已排队，等待与房间创建者建立 1v1 会话",
-                    );
+                // KeyPackage 必须携带邀请码里的加入凭据，否则创建者会拒绝。
+                // 一份凭据只发一次：重复到达的同一凭据会被创建者当重放，并撤销已登记的授权。
+                if !app.room.invite_binding.joining_already_sent(&room_id) {
+                    match app.room.invite_binding.joining.get(&room_id).copied() {
+                        Some(join_secret) => {
+                            let sent = send_or_queue_peer_message(
+                                app,
+                                creator_peer_id_hex,
+                                UserMsg::KeyPackage {
+                                    room_id,
+                                    join_secret,
+                                    data,
+                                },
+                            );
+                            if sent {
+                                app.room.invite_binding.mark_joining_sent(room_id);
+                            } else {
+                                app.add_msg(
+                                    MsgDir::System,
+                                    "",
+                                    "KeyPackage 已排队，等待与房间创建者建立 1v1 会话",
+                                );
+                            }
+                        }
+                        None => app.add_msg(
+                            MsgDir::System,
+                            "",
+                            "邀请码缺少加入凭据，已取消发送 KeyPackage，请向创建者索取新的邀请码",
+                        ),
+                    }
                 }
             }
             app.add_msg(
@@ -956,24 +1084,23 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
             app.add_msg(MsgDir::System, "", "房间配置已更新");
         }
         NetEvent::RoomInviteGenerated { room_id, core } => {
-            let code = app
-                .room
-                .room_keys
-                .get(&room_id)
-                .ok_or_else(|| "房间密钥状态缺失，无法签署邀请码".to_owned())
-                .and_then(|state| {
-                    state
-                        .sign_development_room_invite(core)
-                        .map_err(|error| error.to_string())
-                })
-                .and_then(|invite| crate::format::format_room_invite_code(&invite));
-            match code {
+            match issue_bound_room_invite(app, room_id, core) {
                 Ok(code) => {
-                    app.ui.pending_clipboard = Some(code.clone());
+                    // 完整邀请码（含一次性加入凭据）只放进剪贴板；系统消息里只显示主体部分，
+                    // 避免凭据出现在消息这类留存面上。
+                    let visible = code
+                        .split_once('#')
+                        .map_or_else(|| code.clone(), |(base, _suffix)| base.to_owned());
+                    app.ui.pending_clipboard = Some(code);
                     app.add_msg(
                         MsgDir::System,
                         "",
-                        &crate::ui::l10n::tr_fmt1("msg_room_invite", &code),
+                        &crate::ui::l10n::tr_fmt1("msg_room_invite", &visible),
+                    );
+                    app.add_msg(
+                        MsgDir::System,
+                        "",
+                        "完整邀请码（含一次性加入凭据）已复制到剪贴板，请把剪贴板内容整段发给对方；# 之后那段不能省",
                     );
                 }
                 Err(error) => app.add_msg(
