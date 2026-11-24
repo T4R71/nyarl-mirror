@@ -9,6 +9,38 @@ use crate::room_protocol::{
     DevelopmentRoomCreateCapability, DevelopmentRoomInviteCore, SignedDevelopmentRoomGenesis,
 };
 
+/// 一条消息当前实际走的传输路径。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PathKind {
+    /// 直连（P2P TCP，不经中继）
+    Direct,
+    /// 经中继转发
+    Relay,
+    /// 尚未建立或不可判定
+    #[default]
+    Unknown,
+}
+
+impl PathKind {
+    #[must_use]
+    pub const fn as_wire(self) -> u8 {
+        match self {
+            Self::Direct => 0,
+            Self::Relay => 1,
+            Self::Unknown => 2,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_wire(value: u8) -> Self {
+        match value {
+            0 => Self::Direct,
+            1 => Self::Relay,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum UserMsg {
     Text(String),
@@ -53,6 +85,18 @@ pub enum UserMsg {
         room_id: [u8; 32],
         generation: u32,
         key: [u8; 32],
+    },
+    /// 地址通告：只能在已认证 1v1 会话内接受，`signature` 覆盖发布者 peer_id 与整份字段
+    AddressAnnounce {
+        issued_at_ms: u64,
+        expires_at_ms: u64,
+        endpoints: Vec<(String, [u8; 32])>,
+        signature: [u8; 64],
+    },
+    /// 带会话内单调序号的文本：接收方按 `MsgTag` 去重，重复投递不二次展示
+    TaggedText {
+        session_seq: u64,
+        text: String,
     },
 }
 
@@ -249,16 +293,29 @@ pub enum NetEvent {
         room_id: [u8; 32],
         core: DevelopmentRoomInviteCore,
     },
+    /// 与某个对端之间的路径建立或切换（直连 / 中继 / 未知）
+    PathChanged {
+        peer_id: String,
+        path: PathKind,
+    },
+    /// 已认证会话里收到并校验通过的地址通告（每 peer 最多 3 条）
+    AddressAnnounceRx {
+        from: String,
+        endpoints: Vec<(String, [u8; 32])>,
+    },
 }
 
 #[derive(Debug)]
 pub enum NetCmd {
     Listen(u16),
     Connect {
-        addr: String,
+        /// 直连候选（邀请码里的 endpoints），串行尝试；为空表示只走中继
+        candidates: Vec<super::connect_plan::DirectCandidate>,
         use_tor: bool,
         /// 邀请码里声明的对端身份公钥；一旦给出，握手时必须逐字节匹配。
         expected_peer_pk: Option<[u8; 32]>,
+        /// 直连候选全部失败时可退的中继地址；`None` 表示没有中继可退，如实报「未知」
+        relay_fallback: Option<String>,
     },
     CreateRoom {
         relay: String,
@@ -334,6 +391,8 @@ pub enum NetCmd {
         tls_fingerprint: Fingerprint,
         room_id: [u8; 32],
         room_genesis: SignedDevelopmentRoomGenesis,
+        /// 要写进邀请码的可达地址；节点会把每条绑定到自己的 peer_id
+        endpoints: Vec<String>,
     },
 }
 

@@ -227,6 +227,9 @@ pub fn join_room(
             app.room
                 .room_relay_fingerprints
                 .insert(rid, invite.core.relay_tls_fingerprint);
+            // 直连优先：先按邀请码里的地址逐条尝试与创建者建 1v1 会话（失败逐条上报），
+            // 房间本身仍需经中继加入，因此这里的路径状态随后会被中继路径覆盖为可见值。
+            dial_invite_endpoints(app, &invite, &relay_addr);
             app.send_cmd(NetCmd::JoinRoom {
                 relay: relay_addr,
                 tls_fingerprint: invite.core.relay_tls_fingerprint,
@@ -254,6 +257,53 @@ pub fn join_room(
             &l10n::tr_fmt1("join_error", &format!("{e:?}")),
         ),
     }
+}
+
+/// 按邀请码里携带的直连地址，逐条尝试与房间创建者建立 1v1 会话。
+///
+/// peer_id 与创建者不符的条目在这里就被剔除（不参与连接），全部直连失败时
+/// node 会上报落到中继的路径，界面不会静默。
+fn dial_invite_endpoints(app: &mut App, invite: &DevelopmentRoomInvite, relay_addr: &str) {
+    let rejected = invite.core.rejected_endpoint_count();
+    if rejected > 0 {
+        app.add_msg(
+            MsgDir::System,
+            "",
+            &format!("邀请码里有 {rejected} 个直连地址的 peer_id 与创建者不符，已忽略"),
+        );
+    }
+    let direct = invite.core.direct_endpoints();
+    let creator_pk = invite.core.creator_identity_pk;
+    if direct.is_empty() {
+        app.add_msg(
+            MsgDir::System,
+            "",
+            &format!("邀请码没有可用的直连地址（旧版邀请码只能走中继）：本次走中继 {relay_addr}"),
+        );
+        return;
+    }
+    let candidates: Vec<crate::network::node::DirectCandidate> = direct
+        .iter()
+        .map(|(addr, peer_id)| crate::network::node::DirectCandidate {
+            addr: addr.clone(),
+            expected_peer_id: Some(*peer_id),
+            expected_peer_pk: creator_pk,
+        })
+        .collect();
+    app.add_msg(
+        MsgDir::System,
+        "",
+        &format!(
+            "串行尝试 {} 个直连地址与创建者建会话，全部失败则走中继 {relay_addr}",
+            candidates.len()
+        ),
+    );
+    app.send_cmd(NetCmd::Connect {
+        candidates,
+        use_tor: invite.core.transport_policy.requires_tor(),
+        expected_peer_pk: creator_pk,
+        relay_fallback: Some(relay_addr.to_owned()),
+    });
 }
 
 /// 房间消息的统一落点：先进内存（每房间有上限）；只有用户固定过的房间才写加密历史。
@@ -537,11 +587,23 @@ pub fn generate_room_invite(app: &mut App) {
                 );
                 return;
             }
+            // 邀请码带上本机可达直连地址（1..=3 条），每条绑定本机 peer_id；
+            // 没有可用网卡地址时就只带中继地址，收码方会明确看到「只能走中继」。
+            let listen_port = app.net.port;
+            let endpoints = crate::network::local_direct_endpoints(listen_port);
+            if endpoints.is_empty() {
+                app.add_msg(
+                    MsgDir::System,
+                    "",
+                    "本机没有可用的直连地址，邀请码只带中继地址",
+                );
+            }
             app.send_cmd(NetCmd::RoomInviteGen {
                 relay,
                 tls_fingerprint,
                 room_id: rid,
                 room_genesis,
+                endpoints,
             });
             return;
         }
@@ -624,6 +686,184 @@ mod tests {
         let pq_key = sender.pq_room_key_bytes().expect("pq key");
         receiver.install_initial_pq_room_key(pq_key);
         (sender, receiver)
+    }
+
+    /// 造一份真实签名过的房间邀请码；endpoints 为 None 时是旧版（不带直连地址）。
+    fn room_invite(
+        room_id: [u8; 32],
+        endpoints: Option<([u8; 32], Vec<(String, [u8; 32])>)>,
+    ) -> DevelopmentRoomInvite {
+        let mut creator =
+            MlsGroupState::create(room_id.to_vec(), "creator", 0, false).expect("creator");
+        let relay_signing_pk = ed25519_dalek::SigningKey::from_bytes(&[0x61; 32])
+            .verifying_key()
+            .to_bytes();
+        let genesis_core = DevelopmentRoomGenesisCore::new(
+            room_id,
+            [0x11; 32],
+            relay_signing_pk,
+            crate::store::config::TransportPolicy::TorRequired,
+            creator.room_auth_public_key(),
+        )
+        .expect("genesis core");
+        creator
+            .sign_and_bind_development_room_genesis(genesis_core)
+            .expect("bind genesis");
+        let now = crate::room_protocol::unix_time_ms().expect("clock");
+        let mut core = crate::room_protocol::DevelopmentRoomInviteCore::new(
+            creator.development_room_genesis().expect("genesis"),
+            "relay.example".to_owned(),
+            9443,
+            [0x11; 32],
+            [0x23; 16],
+            now,
+            now + crate::room_protocol::DEVELOPMENT_INVITE_TTL_MS,
+        )
+        .expect("invite core");
+        if let Some((creator_pk, endpoints)) = endpoints {
+            core = core
+                .with_direct_endpoints(creator_pk, endpoints)
+                .expect("direct endpoints");
+        }
+        let mut invite = creator
+            .sign_development_room_invite(core)
+            .expect("sign invite");
+        invite.join_secret = Some([0x44; 32]);
+        invite
+    }
+
+    fn system_texts(app: &App) -> Vec<String> {
+        app.ui
+            .messages
+            .iter()
+            .filter(|message| message.dir == "System")
+            .map(|message| message.text.clone())
+            .collect()
+    }
+
+    fn drain_cmds(cmd_rx: &mut tokio::sync::mpsc::UnboundedReceiver<NetCmd>) -> Vec<NetCmd> {
+        let mut out = Vec::new();
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            out.push(cmd);
+        }
+        out
+    }
+
+    #[test]
+    fn invite_without_endpoints_joins_through_relay_and_says_so() {
+        let _guard = passphrase::cached_key_test_lock();
+        let mut fixture = fixture();
+        let room_id = [0x31u8; 32];
+        let invite = room_invite(room_id, None);
+        join_room(&mut fixture.app, invite);
+
+        let texts = system_texts(&fixture.app);
+        assert!(
+            texts.iter().any(|text| text.contains("只能走中继")),
+            "旧邀请码必须明说只能走中继: {texts:?}"
+        );
+        let cmds = drain_cmds(&mut fixture._cmd_rx);
+        assert!(
+            cmds.iter()
+                .any(|cmd| matches!(cmd, NetCmd::JoinRoom { .. })),
+            "仍然要经中继入房"
+        );
+        assert!(
+            !cmds.iter().any(|cmd| matches!(cmd, NetCmd::Connect { .. })),
+            "没有直连地址时不得发起直连"
+        );
+    }
+
+    #[test]
+    fn invite_endpoints_are_dialed_in_order_with_only_creator_bound_ones() {
+        let _guard = passphrase::cached_key_test_lock();
+        let mut fixture = fixture();
+        let room_id = [0x32u8; 32];
+        let creator_pk = ed25519_dalek::SigningKey::from_bytes(&[0x62; 32])
+            .verifying_key()
+            .to_bytes();
+        let creator_peer_id = crate::crypto::kdf::peer_id_from_pk(&creator_pk);
+        let stranger_peer_id = crate::crypto::kdf::peer_id_from_pk(&[0x63; 32]);
+        let endpoints = vec![
+            ("10.9.9.1:9001".to_owned(), creator_peer_id),
+            ("10.9.9.2:9002".to_owned(), stranger_peer_id),
+            ("10.9.9.3:9003".to_owned(), creator_peer_id),
+        ];
+        let invite = room_invite(room_id, Some((creator_pk, endpoints)));
+        join_room(&mut fixture.app, invite);
+
+        let cmds = drain_cmds(&mut fixture._cmd_rx);
+        let connect = cmds
+            .iter()
+            .find_map(|cmd| match cmd {
+                NetCmd::Connect {
+                    candidates,
+                    relay_fallback,
+                    ..
+                } => Some((candidates.clone(), relay_fallback.clone())),
+                _ => None,
+            })
+            .expect("直连优先：必须发起候选连接");
+        let addrs: Vec<&str> = connect.0.iter().map(|c| c.addr.as_str()).collect();
+        assert_eq!(addrs, vec!["10.9.9.1:9001", "10.9.9.3:9003"]);
+        assert!(connect
+            .0
+            .iter()
+            .all(|c| c.expected_peer_id == Some(creator_peer_id)));
+        assert!(
+            connect.1.is_some(),
+            "直连全失败时必须带着中继回落地址"
+        );
+        let texts = system_texts(&fixture.app);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("1 个直连地址的 peer_id 与创建者不符")),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn path_changed_is_visible_and_relay_is_never_silent() {
+        let _guard = passphrase::cached_key_test_lock();
+        let mut fixture = fixture();
+        let peer = "b".repeat(64);
+        handle_net_event(
+            &mut fixture.app,
+            NetEvent::PathChanged {
+                peer_id: peer.clone(),
+                path: crate::network::node::PathKind::Relay,
+            },
+        );
+        assert_eq!(
+            fixture.app.net.current_path,
+            crate::network::node::PathKind::Relay
+        );
+        assert_eq!(
+            fixture.app.net.peer_paths.get(&peer),
+            Some(&crate::network::node::PathKind::Relay)
+        );
+        let texts = system_texts(&fixture.app);
+        assert!(
+            texts.iter().any(|text| text.contains("中继")),
+            "中继路径必须在界面上明确可见: {texts:?}"
+        );
+
+        handle_net_event(
+            &mut fixture.app,
+            NetEvent::PathChanged {
+                peer_id: peer.clone(),
+                path: crate::network::node::PathKind::Direct,
+            },
+        );
+        assert_eq!(
+            fixture.app.net.current_path,
+            crate::network::node::PathKind::Direct
+        );
+        assert_eq!(
+            fixture.app.net.peer_paths.get(&peer),
+            Some(&crate::network::node::PathKind::Direct)
+        );
     }
 
     /// 给房间装一份真实 PqRoomKey：历史密钥现在只由房间密钥派生，

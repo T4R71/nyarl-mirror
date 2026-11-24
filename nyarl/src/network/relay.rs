@@ -991,6 +991,8 @@ pub async fn relay_generate_room_invite_core(
     room_id: &[u8; 32],
     identity: &Identity,
     genesis: &SignedDevelopmentRoomGenesis,
+    creator_identity_pk: Option<[u8; 32]>,
+    endpoints: Vec<(String, [u8; 32])>,
 ) -> Result<DevelopmentRoomInviteCore, String> {
     genesis.verify()?;
     if &genesis.core.room_id != room_id || genesis.core.relay_tls_fingerprint != tls_fingerprint {
@@ -1042,7 +1044,7 @@ pub async fn relay_generate_room_invite_core(
     );
     let (manager_host, manager_port) = crate::network::tor::parse_host_port(manager_addr)
         .map_err(|e| format!("manager parse: {e}"))?;
-    DevelopmentRoomInviteCore::new(
+    let core = DevelopmentRoomInviteCore::new(
         genesis,
         manager_host.to_owned(),
         manager_port,
@@ -1050,5 +1052,15 @@ pub async fn relay_generate_room_invite_core(
         token,
         issued_at_ms,
         expires_at_ms,
-    )
+    )?;
+    match creator_identity_pk {
+        Some(pk) => core.with_direct_endpoints(pk, endpoints),
+        None => {
+            if endpoints.is_empty() {
+                Ok(core)
+            } else {
+                Err("direct endpoints require the creator identity key".into())
+            }
+        }
+    }
 }

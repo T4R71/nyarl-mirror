@@ -1,3 +1,6 @@
+pub mod announce;
+pub mod connect_plan;
+pub mod dedup;
 pub mod inbound;
 pub mod outbound;
 pub mod room_reader;
@@ -5,6 +8,7 @@ pub mod session;
 pub mod types;
 pub mod wire;
 
+pub use connect_plan::DirectCandidate;
 pub use types::*;
 
 use crate::crypto::identity::Identity;
@@ -48,7 +52,10 @@ impl P2PNode {
 
     async fn run(mut self) -> Result<(), PqcError> {
         let mut listener: Option<TcpListener> = None;
+        let mut listen_port: u16 = 0;
         let inbound_limiter = Arc::new(tokio::sync::Semaphore::new(50));
+        // 本进程共享的对端地址通告表（每 peer 最多 3 条）
+        let address_book = Arc::new(parking_lot::Mutex::new(announce::PeerAddressBook::default()));
         let room_endpoints = Arc::new(parking_lot::RwLock::new(HashMap::<[u8; 32], String>::new()));
         // 每个房间的中继长期签名公钥：建房/入房时从 genesis 固定，后续操作只查表。
         let room_trust = Arc::new(parking_lot::RwLock::new(HashMap::<[u8; 32], [u8; 32]>::new()));
@@ -60,19 +67,90 @@ impl P2PNode {
                             match crate::network::transport::bind_tcp(port).await {
                                 Ok((l, actual_port)) => {
                                     listener = Some(l);
+                                    listen_port = actual_port;
                                     _ = self.event_tx.send(NetEvent::Listening(actual_port));
                                 }
                                 Err(e) => { _ = self.event_tx.send(NetEvent::Error(format!("TCP bind failed: {e}"))); }
                             }
                         }
-                        Some(NetCmd::Connect { addr: addr_str, use_tor, expected_peer_pk }) => {
+                        Some(NetCmd::Connect { candidates, use_tor, expected_peer_pk, relay_fallback }) => {
                             let id = Arc::clone(&self.identity);
-                            let bp = self.prekey_pool.take_bundle(&self.identity).ok();
+                            let mut bp = self.prekey_pool.take_bundle(&self.identity).ok();
                             let tx = self.event_tx.clone();
+                            let book = Arc::clone(&address_book);
+                            let local = crate::network::local_direct_endpoints(listen_port);
                             tokio::spawn(async move {
-                                if let Err(e) = outbound::handle_outbound(id, addr_str, expected_peer_pk, bp, tx.clone(), use_tor).await {
-                                    _ = tx.send(NetEvent::Error(format!("Connect failed: {e}")));
+                                // 没有候选时也必须显式上报，不能默默什么都不做
+                                if candidates.is_empty() {
+                                    _ = tx.send(NetEvent::Error("邀请码没有可用的直连地址".into()));
+                                    _ = tx.send(NetEvent::PathChanged {
+                                        peer_id: String::new(),
+                                        path: connect_plan::fallback_path_kind(relay_fallback.is_some()),
+                                    });
+                                    return;
                                 }
+                                let outcome = connect_plan::try_candidates(
+                                    &candidates,
+                                    connect_plan::DIRECT_ATTEMPT_TIMEOUT,
+                                    connect_plan::DIRECT_TOTAL_BUDGET,
+                                    |candidate| {
+                                        let id = Arc::clone(&id);
+                                        let bp = bp.take();
+                                        let tx = tx.clone();
+                                        let book = Arc::clone(&book);
+                                        let local = local.clone();
+                                        let expected_pk = candidate.expected_peer_pk.or(expected_peer_pk);
+                                        let expected_id = candidate.expected_peer_id;
+                                        let addr = candidate.addr.clone();
+                                        async move {
+                                            outbound::handle_outbound(
+                                                id,
+                                                addr,
+                                                expected_pk,
+                                                expected_id,
+                                                bp,
+                                                tx,
+                                                use_tor,
+                                                local,
+                                                book,
+                                            )
+                                            .await
+                                            .map_err(|e| e.to_string())
+                                        }
+                                    },
+                                )
+                                .await;
+                                for failure in outcome.failures() {
+                                    _ = tx.send(NetEvent::Info(format!(
+                                        "直连候选 {} 失败: {}",
+                                        failure.addr, failure.error
+                                    )));
+                                }
+                                if let Some(addr) = outcome.connected_addr() {
+                                    _ = tx.send(NetEvent::Info(format!("已直连 {addr}")));
+                                    return;
+                                }
+                                let path = connect_plan::fallback_path_kind(relay_fallback.is_some());
+                                match relay_fallback {
+                                    Some(relay) => {
+                                        _ = tx.send(NetEvent::Info(format!(
+                                            "直连全部失败，改走中继 {relay}"
+                                        )));
+                                    }
+                                    None => {
+                                        _ = tx.send(NetEvent::Error(
+                                            "直连全部失败，且邀请码没有中继地址".into(),
+                                        ));
+                                    }
+                                }
+                                _ = tx.send(NetEvent::PathChanged {
+                                    peer_id: candidates
+                                        .first()
+                                        .and_then(|c| c.expected_peer_id)
+                                        .map(hex::encode)
+                                        .unwrap_or_default(),
+                                    path,
+                                });
                             });
                         }
                         Some(NetCmd::CreateRoom { relay, tls_fingerprint, room_name, room_id, capability, room_genesis }) => {
@@ -123,6 +201,11 @@ impl P2PNode {
                                             room_id,
                                             creator_peer_id_hex: hex::encode(creator_peer_id),
                                             creator_identity_pk,
+                                        });
+                                        // 房间走中继：路径必须显式可见，不允许静默
+                                        _ = tx.send(NetEvent::PathChanged {
+                                            peer_id: hex::encode(creator_peer_id),
+                                            path: PathKind::Relay,
                                         });
                                         for (sender, ct) in history {
                                             _ = tx.send(NetEvent::RoomMessage {
@@ -287,13 +370,21 @@ impl P2PNode {
                                 }
                             });
                         }
-                        Some(NetCmd::RoomInviteGen { relay, tls_fingerprint, room_id, room_genesis }) => {
+                        Some(NetCmd::RoomInviteGen { relay, tls_fingerprint, room_id, room_genesis, endpoints }) => {
                             let endpoint = room_endpoints.read().get(&room_id).cloned().unwrap_or_else(|| relay.clone());
                             let id = Arc::clone(&self.identity);
                             let pid = crate::network::relay::peer_id(&self.identity);
+                            let identity_pk = *self.identity.verifying_key.as_bytes();
+                            // 邀请码最多带 3 条直连地址：多出来的本机地址直接截掉，
+                            // 不让它把整张邀请码搞成生成失败。
+                            let invite_endpoints: Vec<(String, [u8; 32])> = endpoints
+                                .into_iter()
+                                .take(crate::room_protocol::MAX_INVITE_DIRECT_ENDPOINTS)
+                                .map(|addr| (addr, pid))
+                                .collect();
                             let tx = self.event_tx.clone();
                             tokio::spawn(async move {
-                                match crate::network::relay::relay_generate_room_invite_core(&endpoint, &relay, tls_fingerprint, &pid, &room_id, &id, &room_genesis).await {
+                                match crate::network::relay::relay_generate_room_invite_core(&endpoint, &relay, tls_fingerprint, &pid, &room_id, &id, &room_genesis, Some(identity_pk), invite_endpoints).await {
                                     Ok(core) => { _ = tx.send(NetEvent::RoomInviteGenerated { room_id, core }); }
                                     Err(e) => { _ = tx.send(NetEvent::Error(e)); }
                                 }
@@ -311,9 +402,11 @@ impl P2PNode {
                         let limiter = inbound_limiter.clone();
                         let Ok(permit) = limiter.acquire_owned().await else { continue };
                         let bp = self.prekey_pool.take_bundle(&self.identity).ok();
+                        let book = Arc::clone(&address_book);
+                        let local = crate::network::local_direct_endpoints(listen_port);
                         tokio::spawn(async move {
                             let _permit = permit;
-                            if let Err(e) = inbound::handle_inbound(id, stream, addr, bp, tx.clone()).await {
+                            if let Err(e) = inbound::handle_inbound(id, stream, addr, bp, tx.clone(), local, book).await {
                                 _ = tx.send(NetEvent::Error(format!("Inbound failed: {e}")));
                             }
                         });

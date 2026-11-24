@@ -1,5 +1,6 @@
-use super::session::spawn_bidirectional_from_boxed;
-use super::types::{AsyncStream, NetEvent};
+use super::announce::{self, PeerAddressBook};
+use super::session::{spawn_bidirectional_from_boxed, SessionContext};
+use super::types::{AsyncStream, NetEvent, PathKind};
 use super::wire::de_bundle;
 use crate::crypto::identity::Identity;
 use crate::crypto::kdf::derive_transport_key;
@@ -16,28 +17,46 @@ use tokio::sync::mpsc;
 /// `expected_peer_pk` 来自邀请码里的 creator_pk：一旦给了，对端展示的身份公钥
 /// 必须逐字节相等，否则立即断开。没有这一步时，链路上的任何人只要转发连接，
 /// 就能把自己插入双方会话并读发明文。
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_outbound(
     identity: Arc<Identity>,
     addr_str: String,
     expected_peer_pk: Option<[u8; 32]>,
+    expected_peer_id: Option<[u8; 32]>,
     _bp: Option<(PreKeyBundle, PreKey)>,
     event_tx: mpsc::UnboundedSender<NetEvent>,
     use_tor: bool,
+    local_endpoints: Vec<String>,
+    address_book: Arc<parking_lot::Mutex<PeerAddressBook>>,
 ) -> Result<(), PqcError> {
     let (host, port) =
         crate::network::tor::parse_host_port(&addr_str).map_err(PqcError::Network)?;
     let stream = crate::network::tor::connect_with_tor(host, port, use_tor)
         .await
         .map_err(PqcError::Network)?;
-    handle_outbound_stream(identity, addr_str, expected_peer_pk, stream, event_tx).await
+    handle_outbound_stream(
+        identity,
+        addr_str,
+        expected_peer_pk,
+        expected_peer_id,
+        stream,
+        event_tx,
+        local_endpoints,
+        address_book,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_outbound_stream(
     identity: Arc<Identity>,
     addr: String,
     expected_peer_pk: Option<[u8; 32]>,
+    expected_peer_id: Option<[u8; 32]>,
     mut stream: Box<dyn AsyncStream>,
     event_tx: mpsc::UnboundedSender<NetEvent>,
+    local_endpoints: Vec<String>,
+    address_book: Arc<parking_lot::Mutex<PeerAddressBook>>,
 ) -> Result<(), PqcError> {
     _ = event_tx.send(NetEvent::Connected { addr: addr.clone() });
 
@@ -88,6 +107,13 @@ async fn handle_outbound_stream(
         addr: addr.clone(),
         peer_id_hex: peer_id_hex.clone(),
     });
+    if let Some(expected) = expected_peer_id {
+        if !bool::from(expected.ct_eq(&pid)) {
+            return Err(PqcError::Crypto(
+                "对端 peer_id 与邀请码声明的地址归属不一致，已断开连接".into(),
+            ));
+        }
+    }
     let bd_enc = crate::network::transport::recv(&mut stream, &transport_key).await?;
     let bundle = de_bundle(&bd_enc)?;
     let result = crate::crypto::handshake::initiate_handshake(&identity, &peer_pk, &bundle)?;
@@ -101,6 +127,9 @@ async fn handle_outbound_stream(
         result.role,
     )?;
     ratchet.initialize_pq(&result.our_pq_dk, &result.peer_pq_pk)?;
+    let announce = crate::room_protocol::unix_time_ms()
+        .ok()
+        .and_then(|now_ms| announce::local_announce(&identity, &local_endpoints, now_ms));
     spawn_bidirectional_from_boxed(
         stream,
         ratchet,
@@ -108,6 +137,11 @@ async fn handle_outbound_stream(
         pk,
         event_tx,
         transport_key,
+        SessionContext {
+            path: PathKind::Direct,
+            announce,
+            address_book,
+        },
     )
     .await
 }

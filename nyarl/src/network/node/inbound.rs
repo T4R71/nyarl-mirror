@@ -1,5 +1,6 @@
-use super::session::spawn_bidirectional_from_boxed;
-use super::types::NetEvent;
+use super::announce::{self, PeerAddressBook};
+use super::session::{spawn_bidirectional_from_boxed, SessionContext};
+use super::types::{NetEvent, PathKind};
 use super::wire::ser_bundle;
 use crate::crypto::identity::Identity;
 use crate::crypto::kdf::derive_transport_key;
@@ -19,6 +20,8 @@ pub(super) async fn handle_inbound(
     addr: SocketAddr,
     bundle_and_key: Option<(PreKeyBundle, PreKey)>,
     event_tx: mpsc::UnboundedSender<NetEvent>,
+    local_endpoints: Vec<String>,
+    address_book: Arc<parking_lot::Mutex<PeerAddressBook>>,
 ) -> Result<(), PqcError> {
     let (bundle, prekey) = bundle_and_key.ok_or_else(|| PqcError::Crypto("No prekey".into()))?;
     let addr = addr.to_string();
@@ -77,6 +80,9 @@ pub(super) async fn handle_inbound(
         result.role,
     )?;
     ratchet.initialize_pq(&result.our_pq_dk, &result.peer_pq_pk)?;
+    let announce = crate::room_protocol::unix_time_ms()
+        .ok()
+        .and_then(|now_ms| announce::local_announce(&identity, &local_endpoints, now_ms));
     spawn_bidirectional_from_boxed(
         Box::new(stream),
         ratchet,
@@ -84,6 +90,11 @@ pub(super) async fn handle_inbound(
         pk_bytes,
         event_tx,
         transport_key,
+        SessionContext {
+            path: PathKind::Direct,
+            announce,
+            address_book,
+        },
     )
     .await
 }

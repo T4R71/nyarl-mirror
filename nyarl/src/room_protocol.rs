@@ -18,6 +18,10 @@ pub const DEVELOPMENT_MAX_FUTURE_SKEW_MS: u64 = 600_000;
 
 const GENESIS_SCHEMA: u16 = 0xD111;
 const INVITE_CORE_SCHEMA: u16 = 0xD112;
+/// v2：带创建者身份公钥与直连地址
+const INVITE_CORE_SCHEMA_V2: u16 = 0xD114;
+/// 邀请码最多携带的直连地址条数
+pub const MAX_INVITE_DIRECT_ENDPOINTS: usize = 3;
 const CREATE_CODE_SCHEMA: u16 = 0xD113;
 const INVITE_CODE_SCHEMA: u16 = 0xD104;
 const CREATE_RECORD_SCHEMA: u16 = 0xD105;
@@ -76,6 +80,18 @@ fn validate_relay_endpoint(host: &str, port: u16) -> Result<(), String> {
         return Err("relay port must not be zero".into());
     }
     Ok(())
+}
+
+/// 校验邀请码里的一条直连地址（`host:port`，IPv6 用方括号）。
+fn validate_direct_endpoint(addr: &str) -> Result<(), String> {
+    if addr.trim() != addr {
+        return Err("direct endpoint must not carry surrounding whitespace".into());
+    }
+    let (host, port) = crate::network::tor::parse_host_port(addr)
+        .map_err(|_| "direct endpoint must be host:port".to_owned())?;
+    validate_relay_endpoint(host, port).map_err(|error| {
+        format!("direct endpoint is invalid: {error}")
+    })
 }
 
 fn validate_tls_fingerprint(fingerprint: &[u8; 32]) -> Result<(), String> {
@@ -458,6 +474,10 @@ pub struct DevelopmentRoomInviteCore {
     pub invite_token: [u8; 16],
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
+    /// v2：创建者的网络身份公钥（peer_id 由它派生）；旧码为 `None`
+    pub creator_identity_pk: Option<[u8; 32]>,
+    /// v2：可达地址 + 该地址应归属的 peer_id（必须等于创建者）；旧码为空
+    pub endpoints: Vec<(String, [u8; 32])>,
 }
 
 impl DevelopmentRoomInviteCore {
@@ -482,9 +502,58 @@ impl DevelopmentRoomInviteCore {
             invite_token,
             issued_at_ms,
             expires_at_ms,
+            creator_identity_pk: None,
+            endpoints: Vec::new(),
         };
         core.validate_against(genesis, unix_time_ms()?)?;
         Ok(core)
+    }
+
+    /// 附上直连地址（写入邀请码 v2）。地址数量上限 `MAX_INVITE_DIRECT_ENDPOINTS`。
+    pub fn with_direct_endpoints(
+        mut self,
+        creator_identity_pk: [u8; 32],
+        endpoints: Vec<(String, [u8; 32])>,
+    ) -> Result<Self, String> {
+        if endpoints.len() > MAX_INVITE_DIRECT_ENDPOINTS {
+            return Err(format!(
+                "a room invite carries at most {MAX_INVITE_DIRECT_ENDPOINTS} direct endpoints"
+            ));
+        }
+        for (addr, _) in &endpoints {
+            validate_direct_endpoint(addr)?;
+        }
+        self.creator_identity_pk = Some(creator_identity_pk);
+        self.endpoints = endpoints;
+        Ok(self)
+    }
+
+    /// 创建者的网络 peer id（v2 才有；旧码无法校验地址归属）。
+    #[must_use]
+    pub fn creator_peer_id(&self) -> Option<[u8; 32]> {
+        self.creator_identity_pk
+            .map(|pk| crate::crypto::kdf::peer_id_from_pk(&pk))
+    }
+
+    /// 可用直连候选：只保留 peer_id 与创建者一致的条目。
+    ///
+    /// 不符的条目在这里被拒（不会进入连接候选集），而不是让整张邀请码失效。
+    #[must_use]
+    pub fn direct_endpoints(&self) -> Vec<(String, [u8; 32])> {
+        let Some(creator_peer_id) = self.creator_peer_id() else {
+            return Vec::new();
+        };
+        self.endpoints
+            .iter()
+            .filter(|(_, peer_id)| peer_id == &creator_peer_id)
+            .cloned()
+            .collect()
+    }
+
+    /// 因 peer_id 与创建者不符而被拒的地址条数。
+    #[must_use]
+    pub fn rejected_endpoint_count(&self) -> usize {
+        self.endpoints.len() - self.direct_endpoints().len()
     }
 
     pub fn validate_against(
@@ -521,13 +590,32 @@ impl DevelopmentRoomInviteCore {
         if self.expires_at_ms <= now_ms {
             return Err("room invite has expired".into());
         }
+        if self.endpoints.len() > MAX_INVITE_DIRECT_ENDPOINTS {
+            return Err(format!(
+                "a room invite carries at most {MAX_INVITE_DIRECT_ENDPOINTS} direct endpoints"
+            ));
+        }
+        if self.creator_identity_pk.is_none() && !self.endpoints.is_empty() {
+            return Err("room invite endpoints require the creator identity key".into());
+        }
+        for (addr, _) in &self.endpoints {
+            validate_direct_endpoint(addr)?;
+        }
         Ok(())
     }
 
     fn encode(&self) -> Result<Vec<u8>, String> {
         validate_relay_endpoint(&self.relay_host, self.relay_port)?;
-        let mut out = Vec::with_capacity(176 + self.relay_host.len());
-        out.extend_from_slice(&INVITE_CORE_SCHEMA.to_be_bytes());
+        let carries_endpoints = self.creator_identity_pk.is_some() || !self.endpoints.is_empty();
+        let mut out = Vec::with_capacity(180 + self.relay_host.len());
+        out.extend_from_slice(
+            &(if carries_endpoints {
+                INVITE_CORE_SCHEMA_V2
+            } else {
+                INVITE_CORE_SCHEMA
+            })
+            .to_be_bytes(),
+        );
         out.extend_from_slice(&self.room_genesis_hash);
         out.extend_from_slice(&self.room_id);
         out.push(self.transport_policy.to_wire());
@@ -539,6 +627,27 @@ impl DevelopmentRoomInviteCore {
         out.extend_from_slice(&self.invite_token);
         out.extend_from_slice(&self.issued_at_ms.to_be_bytes());
         out.extend_from_slice(&self.expires_at_ms.to_be_bytes());
+        if carries_endpoints {
+            let creator = self
+                .creator_identity_pk
+                .ok_or("room invite endpoints require the creator identity key")?;
+            if self.endpoints.len() > MAX_INVITE_DIRECT_ENDPOINTS {
+                return Err(format!(
+                    "a room invite carries at most {MAX_INVITE_DIRECT_ENDPOINTS} direct endpoints"
+                ));
+            }
+            out.extend_from_slice(&creator);
+            out.push(
+                u8::try_from(self.endpoints.len())
+                    .map_err(|_| "direct endpoint count overflow".to_owned())?,
+            );
+            for (addr, peer_id) in &self.endpoints {
+                validate_direct_endpoint(addr)?;
+                push_u16(&mut out, addr.len(), "direct endpoint address")?;
+                out.extend_from_slice(addr.as_bytes());
+                out.extend_from_slice(peer_id);
+            }
+        }
         Ok(out)
     }
 
@@ -548,7 +657,7 @@ impl DevelopmentRoomInviteCore {
         if schema == LEGACY_INVITE_CORE_SCHEMA {
             return Err(legacy_code_error("development room invite"));
         }
-        if schema != INVITE_CORE_SCHEMA {
+        if schema != INVITE_CORE_SCHEMA && schema != INVITE_CORE_SCHEMA_V2 {
             return Err("unsupported development room invite schema".into());
         }
         let room_genesis_hash = reader.array("room genesis hash")?;
@@ -564,6 +673,28 @@ impl DevelopmentRoomInviteCore {
         let invite_token = reader.array("invite token")?;
         let issued_at_ms = reader.u64("invite issue time")?;
         let expires_at_ms = reader.u64("invite expiry")?;
+        let (creator_identity_pk, endpoints) = if schema == INVITE_CORE_SCHEMA_V2 {
+            let creator_identity_pk = reader.array("invite creator identity key")?;
+            let count = usize::from(reader.u8("invite endpoint count")?);
+            if count > MAX_INVITE_DIRECT_ENDPOINTS {
+                return Err(format!(
+                    "a room invite carries at most {MAX_INVITE_DIRECT_ENDPOINTS} direct endpoints"
+                ));
+            }
+            let mut endpoints = Vec::with_capacity(count);
+            for _ in 0..count {
+                let addr_len = usize::from(reader.u16("invite endpoint address length")?);
+                let addr = String::from_utf8(
+                    reader.take(addr_len, "invite endpoint address")?.to_vec(),
+                )
+                .map_err(|_| "invite endpoint address is not UTF-8".to_owned())?;
+                let peer_id = reader.array("invite endpoint peer id")?;
+                endpoints.push((addr, peer_id));
+            }
+            (Some(creator_identity_pk), endpoints)
+        } else {
+            (None, Vec::new())
+        };
         reader.finish()?;
         Ok(Self {
             room_genesis_hash,
@@ -576,6 +707,8 @@ impl DevelopmentRoomInviteCore {
             invite_token,
             issued_at_ms,
             expires_at_ms,
+            creator_identity_pk,
+            endpoints,
         })
     }
 
@@ -1049,6 +1182,112 @@ mod tests {
         assert!(parse_room_invite(&format!("{plain}{INVITE_SECRET_SEPARATOR}AAAA")).is_err());
         assert!(parse_room_invite(&format!("{plain}{INVITE_SECRET_SEPARATOR}")).is_err());
         assert!(parse_room_invite(&format!("{plain}{INVITE_SECRET_SEPARATOR}!!!!")).is_err());
+    }
+
+    fn core_with_endpoints(
+        endpoints: Vec<(String, [u8; 32])>,
+        creator_pk: [u8; 32],
+    ) -> (SigningKey, DevelopmentRoomInvite) {
+        let (signer, genesis) = signed_genesis(TransportPolicy::TorRequired);
+        let issued_at = unix_time_ms().unwrap();
+        let core = DevelopmentRoomInviteCore::new(
+            &genesis,
+            "relay.example".to_owned(),
+            443,
+            genesis.core.relay_tls_fingerprint,
+            [0x83; 16],
+            issued_at,
+            issued_at + DEVELOPMENT_INVITE_TTL_MS,
+        )
+        .unwrap()
+        .with_direct_endpoints(creator_pk, endpoints)
+        .unwrap();
+        let invite = DevelopmentRoomInvite::sign(genesis, core, &signer).unwrap();
+        (signer, invite)
+    }
+
+    #[test]
+    fn invite_v2_direct_endpoints_roundtrip_through_the_code() {
+        let creator = SigningKey::from_bytes(&[0x61; 32]);
+        let creator_pk = creator.verifying_key().to_bytes();
+        let creator_peer_id = crate::crypto::kdf::peer_id_from_pk(&creator_pk);
+        let stranger = crate::crypto::kdf::peer_id_from_pk(&[0x62; 32]);
+        let endpoints = vec![
+            ("192.168.1.20:9001".to_owned(), creator_peer_id),
+            ("10.1.2.3:9002".to_owned(), stranger),
+            (
+                format!("{}.onion:9003", hex::encode(creator_peer_id)),
+                creator_peer_id,
+            ),
+        ];
+        let (_signer, invite) = core_with_endpoints(endpoints.clone(), creator_pk);
+        let code = format_room_invite_code(&invite).unwrap();
+        let ParsedRoomCode::DevelopmentInvite(parsed) = parse_room_invite(&code).unwrap() else {
+            panic!("expected development invite");
+        };
+        // v2 字段随签名一起往返
+        assert_eq!(parsed.core.endpoints, endpoints);
+        assert_eq!(parsed.core.creator_identity_pk, Some(creator_pk));
+        // 只有 peer_id 等于创建者的条目进入候选集，其余被逐条拒绝
+        assert_eq!(
+            parsed.core.direct_endpoints(),
+            vec![endpoints[0].clone(), endpoints[2].clone()]
+        );
+        assert_eq!(parsed.core.rejected_endpoint_count(), 1);
+        assert_eq!(parsed.core.creator_peer_id(), Some(creator_peer_id));
+    }
+
+    #[test]
+    fn invite_v1_without_endpoints_still_parses_but_has_no_direct_candidate() {
+        let (signer, genesis) = signed_genesis(TransportPolicy::TorRequired);
+        let issued_at = unix_time_ms().unwrap();
+        let core = DevelopmentRoomInviteCore::new(
+            &genesis,
+            "relay.example".to_owned(),
+            443,
+            genesis.core.relay_tls_fingerprint,
+            [0x84; 16],
+            issued_at,
+            issued_at + DEVELOPMENT_INVITE_TTL_MS,
+        )
+        .unwrap();
+        assert!(core.creator_identity_pk.is_none());
+        let invite = DevelopmentRoomInvite::sign(genesis, core, &signer).unwrap();
+        let code = format_room_invite_code(&invite).unwrap();
+        let ParsedRoomCode::DevelopmentInvite(parsed) = parse_room_invite(&code).unwrap() else {
+            panic!("expected development invite");
+        };
+        assert!(parsed.core.direct_endpoints().is_empty());
+        assert!(parsed.core.creator_peer_id().is_none());
+        assert_eq!(parsed.core.rejected_endpoint_count(), 0);
+    }
+
+    #[test]
+    fn invite_v2_rejects_more_than_three_endpoints() {
+        let creator = SigningKey::from_bytes(&[0x63; 32]);
+        let creator_pk = creator.verifying_key().to_bytes();
+        let creator_peer_id = crate::crypto::kdf::peer_id_from_pk(&creator_pk);
+        let endpoints: Vec<(String, [u8; 32])> = (0..4)
+            .map(|index| (format!("10.0.0.{}:9001", index + 1), creator_peer_id))
+            .collect();
+        let (signer, genesis) = signed_genesis(TransportPolicy::TorRequired);
+        let issued_at = unix_time_ms().unwrap();
+        let core = DevelopmentRoomInviteCore::new(
+            &genesis,
+            "relay.example".to_owned(),
+            443,
+            genesis.core.relay_tls_fingerprint,
+            [0x85; 16],
+            issued_at,
+            issued_at + DEVELOPMENT_INVITE_TTL_MS,
+        )
+        .unwrap();
+        let error = core
+            .with_direct_endpoints(creator_pk, endpoints)
+            .expect_err("超过 3 条必须拒绝");
+        assert!(error.contains('3'), "{error}");
+        // 原 core 未被改动：拒绝的是这次调用，不是把邀请码整体作废
+        let _ = signer;
     }
 
     #[test]

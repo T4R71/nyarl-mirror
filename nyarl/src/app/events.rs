@@ -256,6 +256,46 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
                 &crate::ui::l10n::tr_fmt1("connected_to", &addr),
             );
         }
+        NetEvent::PathChanged { peer_id, path } => {
+            app.net.current_path = path;
+            if !peer_id.is_empty() {
+                app.net.peer_paths.insert(peer_id.clone(), path);
+            }
+            let short = if peer_id.len() >= 12 {
+                &peer_id[..12]
+            } else {
+                &peer_id[..]
+            };
+            let line = if peer_id.is_empty() {
+                format!("路径: {}", crate::ui::l10n::path_label(path))
+            } else {
+                format!(
+                    "路径: {}（对端 {short}）",
+                    crate::ui::l10n::path_label(path)
+                )
+            };
+            app.add_msg(MsgDir::System, "", &line);
+        }
+        NetEvent::AddressAnnounceRx { from, endpoints } => {
+            let short = if from.len() >= 12 {
+                &from[..12]
+            } else {
+                &from[..]
+            };
+            let list = endpoints
+                .iter()
+                .map(|(addr, _)| addr.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            app.add_msg(
+                MsgDir::System,
+                "",
+                &format!(
+                    "收到对端 {short} 送达的 {} 个地址通告: {list}",
+                    endpoints.len()
+                ),
+            );
+        }
         NetEvent::PeerIdentified { peer_id_hex, .. } => {
             app.add_msg(
                 MsgDir::System,

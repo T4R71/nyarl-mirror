@@ -1,5 +1,5 @@
 use crate::crypto::mls_group::MlsGroupState;
-use crate::network::node::{NetCmd, NetEvent, UserMsg};
+use crate::network::node::{NetCmd, NetEvent, PathKind, UserMsg};
 use crate::store::storage::AppStorage;
 use parking_lot::Mutex as ParkingMutex;
 use serde::{Deserialize, Serialize};
@@ -89,6 +89,10 @@ pub struct AppNet {
     pub user_tx: Option<crate::network::node::SessionRouter>,
     pub status_text: String,
     pub has_1v1: bool,
+    /// 当前链路的路径（直连 / 中继 / 未知），状态栏与聊天头部展示
+    pub current_path: PathKind,
+    /// peer_id → 该对端的路径
+    pub peer_paths: HashMap<String, PathKind>,
 }
 
 /// UI 状态字段

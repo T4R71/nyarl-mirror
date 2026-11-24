@@ -46,6 +46,8 @@ impl App {
                 user_tx: None,
                 status_text: String::new(),
                 has_1v1: false,
+                current_path: crate::network::node::PathKind::Unknown,
+                peer_paths: std::collections::HashMap::new(),
             },
             ui: AppUI {
                 messages: Vec::new(),
@@ -125,6 +127,8 @@ impl App {
                 user_tx: None,
                 status_text: String::new(),
                 has_1v1: false,
+                current_path: crate::network::node::PathKind::Unknown,
+                peer_paths: std::collections::HashMap::new(),
             },
             ui: AppUI {
                 messages: Vec::new(),

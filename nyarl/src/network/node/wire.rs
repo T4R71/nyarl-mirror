@@ -121,8 +121,64 @@ pub(super) fn encode_user_msg(msg: &UserMsg) -> Vec<u8> {
             out.extend_from_slice(&generation.to_le_bytes());
             out.extend_from_slice(key);
         }
+        UserMsg::AddressAnnounce {
+            issued_at_ms,
+            expires_at_ms,
+            endpoints,
+            signature,
+        } => {
+            out.push(0x09);
+            out.extend_from_slice(&super::announce::encode_payload(
+                &super::announce::SignedAddressAnnounce {
+                    issued_at_ms: *issued_at_ms,
+                    expires_at_ms: *expires_at_ms,
+                    endpoints: endpoints.clone(),
+                    signature: *signature,
+                },
+            ));
+        }
+        UserMsg::TaggedText {
+            session_seq,
+            text,
+        } => {
+            out.push(0x0A);
+            out.extend_from_slice(&session_seq.to_le_bytes());
+            out.extend_from_slice(text.as_bytes());
+        }
     }
     out
+}
+
+/// 会话内文本的 wire 类型字节
+pub(super) const TAGGED_TEXT: u8 = 0x0A;
+/// 地址通告的 wire 类型字节
+pub(super) const ADDRESS_ANNOUNCE: u8 = 0x09;
+
+/// 读取带序号文本的会话序号；非 0x0A 载荷返回 `None`。
+#[must_use]
+pub(super) fn tagged_text_seq(plain: &[u8]) -> Option<u64> {
+    if plain.first() != Some(&TAGGED_TEXT) {
+        return None;
+    }
+    let seq_bytes: [u8; 8] = plain.get(1..9)?.try_into().ok()?;
+    Some(u64::from_le_bytes(seq_bytes))
+}
+
+/// 会话内入站分发：先按 `MsgTag` 去重，再走常规分发。
+pub(super) fn dispatch_session_payload(
+    tx: &mpsc::UnboundedSender<NetEvent>,
+    from: &str,
+    plain: &[u8],
+    dedup: &mut super::dedup::SessionDedup,
+) -> Result<(), PqcError> {
+    if let Some(session_seq) = tagged_text_seq(plain) {
+        let tag = super::dedup::MsgTag::new(from, session_seq);
+        if !dedup.observe(tag) {
+            // 重复投递：不展示、不落盘
+            return Ok(());
+        }
+    }
+    dispatch_decrypted(tx, from, plain)
 }
 
 /// Dispatch decrypted payload to the event channel based on message type byte.
@@ -138,6 +194,27 @@ pub(super) fn dispatch_decrypted(
         .first()
         .ok_or_else(|| PqcError::Format("wire parse".into()))?
     {
+        0x0A => {
+            // 带会话序号的文本：序号由 `dispatch_session_payload` 先去重
+            let data = plain
+                .get(1..)
+                .ok_or_else(|| PqcError::Format("wire parse".into()))?;
+            if data.len() < 8 {
+                return Ok(());
+            }
+            let text = String::from_utf8_lossy(
+                data.get(8..)
+                    .ok_or_else(|| PqcError::Format("wire parse".into()))?,
+            )
+            .to_string();
+            _ = tx.send(NetEvent::Message {
+                from: from.to_owned(),
+                text,
+            });
+        }
+        0x09 => {
+            // 地址通告必须在拿到会话身份公钥处校验（见 `session`），这里是兜底丢弃
+        }
         0x00 => {
             if plain.len() >= 3 {
                 let uname_len = usize::from(
@@ -685,6 +762,52 @@ pub(super) fn de_bundle(d: &[u8]) -> Result<PreKeyBundle, PqcError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_tagged_text_is_dispatched_only_once() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let wire = encode_user_msg(&UserMsg::TaggedText {
+            session_seq: 9,
+            text: "只应出现一次".to_owned(),
+        });
+        assert_eq!(wire.first().copied(), Some(0x0A));
+        let mut dedup = super::super::dedup::SessionDedup::new();
+        dispatch_session_payload(&tx, "peer-a", &wire, &mut dedup).expect("first delivery");
+        dispatch_session_payload(&tx, "peer-a", &wire, &mut dedup).expect("duplicate delivery");
+        match rx.try_recv().expect("one message event") {
+            NetEvent::Message { from, text } => {
+                assert_eq!(from, "peer-a");
+                assert_eq!(text, "只应出现一次");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "重复投递不得产生第二条展示事件"
+        );
+        // 序号不同则是另一条消息
+        let next = encode_user_msg(&UserMsg::TaggedText {
+            session_seq: 10,
+            text: "第二条".to_owned(),
+        });
+        dispatch_session_payload(&tx, "peer-a", &next, &mut dedup).expect("next seq");
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn tagged_text_roundtrips_the_session_seq() {
+        let wire = encode_user_msg(&UserMsg::TaggedText {
+            session_seq: 0x0102_0304_0506_0708,
+            text: "hi".to_owned(),
+        });
+        assert_eq!(tagged_text_seq(&wire), Some(0x0102_0304_0506_0708));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        dispatch_decrypted(&tx, "peer-b", &wire).expect("dispatch");
+        match rx.try_recv().expect("message event") {
+            NetEvent::Message { text, .. } => assert_eq!(text, "hi"),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
 
     #[test]
     fn room_scoped_key_package_roundtrips_through_dispatch() {

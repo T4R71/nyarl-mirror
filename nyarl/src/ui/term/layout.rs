@@ -104,10 +104,12 @@ pub fn render_ui(f: &mut Frame, app: &mut App, tui: &mut TuiState) {
     };
     let room_count = app.room.rooms.len();
     let has_1v1 = if app.net.has_1v1 { " ● 1v1" } else { "" };
+    // 路径常驻：当前链路走直连还是中继，界面上必须能直接看到
+    let path = l10n::path_label(app.net.current_path);
 
     let dash_text = format!(
-        " 🆔 {} │ 🔌 端口 {} │ 📁 {} 个群组{} ",
-        short_id, app.net.port, room_count, has_1v1
+        " 🆔 {} │ 🔌 端口 {} │ 📁 {} 个群组{} │ 🛣 {} ",
+        short_id, app.net.port, room_count, has_1v1, path
     );
     let dash_span = Span::styled(dash_text, Style::default().fg(theme::TEXT_PRIMARY));
     let dash_p = Paragraph::new(Line::from(dash_span))

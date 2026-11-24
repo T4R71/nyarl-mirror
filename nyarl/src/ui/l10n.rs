@@ -176,6 +176,10 @@ static TRANSLATIONS_ZH: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "listening_port" => "监听端口 {}",
     "port_peerid" => "{} · {}",
     "connected_to" => "已连接到 {}",
+    "path_direct" => "直连",
+    "path_relay" => "中继",
+    "path_unknown" => "未知",
+    "path_label" => "路径: {}",
     "peer_identified" => "对端: {}",
     "session_with" => "与 {} 的会话",
     "e2e_established" => "端到端加密",
@@ -299,6 +303,7 @@ static TRANSLATIONS_ZH: phf::Map<&'static str, &'static str> = phf::phf_map! {
     // ── 面板 UI ──
     "panel_room_chat_title" => "群聊: {}",
     "panel_1v1_title" => "1v1: {}",
+    "panel_1v1_title_path" => "1v1: {} · {}",
     "input_room_chat" => "[群聊]",
     "input_label" => "[输入]",
     "rooms_hint" => "Enter - 选择房间",
@@ -633,6 +638,10 @@ static TRANSLATIONS_EN: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "listening_port" => "Listening on {}",
     "port_peerid" => "{} · {}",
     "connected_to" => "Connected to {}",
+    "path_direct" => "direct",
+    "path_relay" => "relay",
+    "path_unknown" => "unknown",
+    "path_label" => "Path: {}",
     "peer_identified" => "Peer: {}",
     "session_with" => "Session with {}",
     "e2e_established" => "E2E encrypted",
@@ -756,6 +765,7 @@ static TRANSLATIONS_EN: phf::Map<&'static str, &'static str> = phf::phf_map! {
     // ── 面板 UI ──
     "panel_room_chat_title" => "Room: {}",
     "panel_1v1_title" => "1v1: {}",
+    "panel_1v1_title_path" => "1v1: {} · {}",
     "input_room_chat" => "[Room Chat]",
     "input_label" => "[Input]",
     "rooms_hint" => "Enter - Select room",
@@ -932,6 +942,15 @@ static TRANSLATIONS_EN: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "settings_download_dir" => "Download Dir",
     "settings_storage_dir" => "Vault Dir",
 };
+
+/// 路径标签（直连 / 中继 / 未知）：中继路径必须显式可见，不能空着。
+pub fn path_label(path: crate::network::node::PathKind) -> &'static str {
+    match path {
+        crate::network::node::PathKind::Direct => tr("path_direct"),
+        crate::network::node::PathKind::Relay => tr("path_relay"),
+        crate::network::node::PathKind::Unknown => tr("path_unknown"),
+    }
+}
 
 /// Get translated string. Key -> (zh, en)
 pub fn tr(key: &str) -> &'static str {

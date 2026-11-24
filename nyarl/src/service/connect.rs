@@ -32,10 +32,17 @@ pub fn handle_connect(app: &mut App, target: &str) {
     // 再尝试解析 1v1 直连邀请码
     if let Ok(info) = crate::format::decode_invite(target) {
         if let Some(addr) = crate::format::extract_direct_addr(&info) {
+            // 地址必须归属邀请码里的创建者：peer_id 由 creator_pk 派生，握手时逐一核对。
+            let creator_peer_id = crate::crypto::kdf::peer_id_from_pk(&info.creator_pk);
             app.send_cmd(NetCmd::Connect {
-                addr: addr.clone(),
+                candidates: vec![crate::network::node::DirectCandidate {
+                    addr: addr.clone(),
+                    expected_peer_id: Some(creator_peer_id),
+                    expected_peer_pk: Some(info.creator_pk),
+                }],
                 use_tor,
                 expected_peer_pk: Some(info.creator_pk),
+                relay_fallback: None,
             });
             app.add_msg(MsgDir::System, "", &l10n::tr_fmt1("connecting_to", &addr));
         } else {

@@ -41,7 +41,12 @@ pub fn render_messages(
         } else {
             &app.net.peer_id_hex
         };
-        format!(" {} ", l10n::tr_fmt1("panel_1v1_title", &peer))
+        // 1v1 走的是直连还是中继，标题上直接写出来
+        let path = l10n::path_label(app.net.current_path);
+        format!(
+            " {} ",
+            l10n::tr_fmt2("panel_1v1_title_path", &peer, &path)
+        )
     } else {
         format!(" {} ", l10n::tr("messages"))
     };
