@@ -267,6 +267,9 @@ async fn manager_uses_pinned_tls_and_authorized_room_creation() {
     let mut command = Command::new(env!("CARGO_BIN_EXE_nyarl-relay"));
     command
         .current_dir(root)
+        // relay 二进制的监听端口只认 --port；配置文件里的 port 它不读。
+        .arg("--port")
+        .arg(manager_port.to_string())
         .env("NYARL_CONF", &config_path)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
