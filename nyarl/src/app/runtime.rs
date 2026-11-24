@@ -2,7 +2,6 @@ use crate::app::helpers::*;
 use crate::app::types::*;
 use crate::network::node::NetCmd;
 use crate::store::storage::AppStorage;
-use fjall::Readable;
 use parking_lot::Mutex as ParkingMutex;
 use std::sync::Arc;
 use zeroize::Zeroizing;

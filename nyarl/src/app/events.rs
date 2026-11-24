@@ -3,7 +3,6 @@ use crate::app::types::{App, FileReceive, MsgDir, MAX_PENDING_INVITE_SECRETS};
 use crate::network::node::{NetEvent, UserMsg};
 use crate::store::storage::AppStorage;
 use blake2::Digest as _;
-use fjall::Readable;
 use subtle::ConstantTimeEq as _;
 
 pub(crate) fn persist_room_state(app: &App, room_id: &[u8; 32]) -> Result<(), crate::error::PqcError> {

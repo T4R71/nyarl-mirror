@@ -6,7 +6,6 @@ use crate::crypto::mls_group::MlsGroupState;
 use crate::crypto::prekey::PreKeyPool;
 use crate::network::node::{NetCmd, P2PNode};
 use crate::store::storage::AppStorage;
-use fjall::Readable;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;

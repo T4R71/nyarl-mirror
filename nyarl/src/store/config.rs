@@ -1,6 +1,6 @@
 use crate::error::PqcError;
 use crate::store::storage::AppStorage;
-use fjall::{PersistMode, Readable};
+use crate::store::container::PersistMode;
 use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

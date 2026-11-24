@@ -13,7 +13,6 @@ use crate::error::PqcError;
 use crate::network::secure::SecureBuf;
 use crate::store::storage::AppStorage;
 use argon2::{Algorithm, Argon2, Params, Version};
-use fjall::Readable;
 use parking_lot::Mutex;
 use zeroize::Zeroizing;
 
@@ -175,7 +174,7 @@ fn matching_passphrase_factor(
     passphrase: &str,
     salt: &[u8; LOGIN_SALT_LEN],
     expected_verifier: &[u8; LOGIN_HASH_LEN],
-) -> Result<Option<Zeroizing<[u8; 32]>>, PqcError> {
+) -> Result<Option<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>)>, PqcError> {
     use subtle::ConstantTimeEq as _;
 
     let base_key = login_base_key(passphrase, salt)?;
@@ -186,10 +185,29 @@ fn matching_passphrase_factor(
         .unwrap_u8()
         == 1
     {
-        Ok(Some(passphrase_factor))
+        Ok(Some((base_key, passphrase_factor)))
     } else {
         Ok(None)
     }
+}
+
+/// 解封容器头部保存的设备因子（供存储容器派生设备区密钥）。
+///
+/// # Errors
+///
+/// TPM 解封失败时返回 `PqcError`。
+pub(crate) fn unseal_device_factor(sealed: &[u8]) -> Result<Zeroizing<[u8; 32]>, PqcError> {
+    unseal_login_device_secret(sealed)
+}
+
+/// 密封设备因子（建立口令档案时写进容器头部）。
+///
+/// # Errors
+///
+/// TPM 密封失败时返回 `PqcError`。
+#[cfg(test)]
+pub(crate) fn seal_device_factor(secret: &[u8; 32]) -> Result<Vec<u8>, PqcError> {
+    seal_login_device_secret(secret)
 }
 
 #[cfg(not(test))]
@@ -375,6 +393,15 @@ pub fn set_login_passphrase(
     device_binding_record.extend_from_slice(LOGIN_DEVICE_BINDING_PREFIX);
     device_binding_record.extend_from_slice(&sealed_device_secret);
 
+    // 先把设备因子与口令派生密钥装进容器头部：之后的 auth 写入才有区密钥。
+    storage.initialize_container(
+        &salt,
+        &*verifier,
+        &base_key,
+        &device_secret,
+        &sealed_device_secret,
+    )?;
+
     AppStorage::ks_write(&storage.db, &storage.auth_ks, |tx, ks| {
         tx.insert(ks, LOGIN_VERIFIER_KEY, &record);
         tx.insert(ks, LOGIN_WRAPPED_SEED_KEY, &wrapped_record);
@@ -402,7 +429,6 @@ pub fn verify_login_passphrase(storage: &AppStorage, passphrase: &str) -> Result
     };
     Ok(matching_passphrase_factor(passphrase, &salt, &expected_verifier)?.is_some())
 }
-
 pub fn unlock_login_identity_seed(
     storage: &AppStorage,
     passphrase: &str,
@@ -415,11 +441,13 @@ pub fn unlock_login_identity_seed(
     let Some((salt, expected_verifier)) = read_login_verifier(storage)? else {
         return Err(PqcError::Crypto("login verifier is missing".into()));
     };
-    let Some(passphrase_factor) =
+    let Some((base_key, passphrase_factor)) =
         matching_passphrase_factor(passphrase, &salt, &expected_verifier)?
     else {
         return Ok(None);
     };
+    // 口令与容器头部的校验值一致：解锁口令区并补完待办的旧库导入。
+    storage.unlock_container(&base_key)?;
 
     let (wrapped_record, device_binding_record): (Option<Vec<u8>>, Option<Vec<u8>>) =
         AppStorage::ks_read(&storage.db, &storage.auth_ks, |snap, ks| {

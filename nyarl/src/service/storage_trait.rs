@@ -5,7 +5,6 @@
 use crate::crypto::sealed_box;
 use crate::error::PqcError;
 use crate::store::storage::AppStorage;
-use fjall::Readable;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 

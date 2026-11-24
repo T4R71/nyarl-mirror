@@ -14,7 +14,6 @@ use crate::room_protocol::{
 use crate::store::storage::AppStorage;
 use blake2::{Blake2s256, Digest as _};
 use ed25519_dalek::SigningKey;
-use fjall::Readable;
 use openmls::prelude::tls_codec::{Deserialize as _, Serialize as _};
 use openmls::prelude::*;
 use openmls_basic_credential::SignatureKeyPair;

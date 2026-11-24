@@ -5,7 +5,6 @@ use crate::network::node::NetCmd;
 use crate::store::config::AppConfig;
 use crate::store::storage::AppStorage;
 use crate::ui::l10n;
-use fjall::Readable;
 use parking_lot::Mutex as ParkingMutex;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -413,6 +412,11 @@ impl App {
 
             self.net.identity_loaded = true;
             self.auth.passphrase_error.clear();
+
+            // 旧库导入完成后给一次系统提示（同一进程内只提示一次）。
+            if let Some(notice) = crate::store::storage::take_migration_notice() {
+                self.add_msg(MsgDir::System, "", &notice);
+            }
 
             // 从磁盘恢复 MLS 房间状态和对端 KeyPackage
             let (room_count, kp_count, has_default, default_room_error) = if let Some(ref storage) =

@@ -1,7 +1,6 @@
 use crate::crypto::identity::Identity;
 use crate::error::PqcError;
 use crate::store::storage::AppStorage;
-use fjall::Readable;
 use rand::RngCore as _;
 use std::sync::Arc;
 use zeroize::Zeroizing;

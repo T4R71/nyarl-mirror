@@ -543,7 +543,6 @@ mod tests {
     use crate::crypto::mls_group::MlsGroupState;
     use crate::network::node::{NetCmd, NetEvent};
     use crate::store::storage::AppStorage;
-    use fjall::Readable;
     use std::path::PathBuf;
     use std::sync::Arc;
 

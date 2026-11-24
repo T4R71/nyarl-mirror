@@ -8,7 +8,6 @@ use crate::auth::passphrase;
 use crate::crypto::sealed_box;
 use crate::error::PqcError;
 use crate::store::storage::AppStorage;
-use fjall::Readable;
 use hkdf::Hkdf;
 use sha2::Sha256;
 
@@ -309,7 +308,6 @@ mod tests {
     use super::*;
     use crate::app::types::MsgDir;
     use crate::auth::passphrase;
-    use fjall::Readable;
     use std::ops::Deref;
     use tempfile::TempDir;
 
