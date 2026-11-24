@@ -28,6 +28,7 @@ pub(super) fn spawn_room_reader(
     identity: Arc<Identity>,
     tx: mpsc::UnboundedSender<NetEvent>,
     initial_stream: Box<dyn AsyncStream>,
+    mut tk: [u8; 32],
     use_tor: bool,
 ) {
     tokio::spawn(async move {
@@ -39,7 +40,7 @@ pub(super) fn spawn_room_reader(
         let mut seen: Vec<[u8; 8]> = Vec::with_capacity(200); // dedup ring buffer
 
         loop {
-            if let Ok(data) = read_room_frame(&mut stream).await {
+            if let Ok(data) = crate::network::transport::recv(&mut stream, &tk).await {
                 match parse_room_stream_frame(&data) {
                     Ok(RoomStreamFrame::Message { sender, data }) => {
                         let h = msg_hash(&data);
@@ -105,8 +106,9 @@ pub(super) fn spawn_room_reader(
                 )
                 .await
                 {
-                    Ok((new_stream, history, _creator_peer_id, _creator_identity_pk)) => {
+                    Ok((new_stream, history, _creator_peer_id, _creator_identity_pk, new_tk)) => {
                         stream = new_stream;
+                        tk = new_tk;
                         backoff_ms = 1000;
                         retries = 0;
 
@@ -210,23 +212,6 @@ fn msg_hash(data: &[u8]) -> [u8; 8] {
     let mut h = [0u8; 8];
     h.copy_from_slice(digest.get(..8).expect("digest always >= 8"));
     h
-}
-
-/// Read one frame from `serve_room_member` relay: [len:4][data]
-async fn read_room_frame(stream: &mut dyn AsyncStream) -> Result<Vec<u8>, std::io::Error> {
-    use tokio::io::AsyncReadExt as _;
-    let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf).await?;
-    let len = usize::try_from(u32::from_le_bytes(len_buf)).unwrap_or(0);
-    if len > 10_000_000 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "frame too large",
-        ));
-    }
-    let mut data = vec![0u8; len];
-    stream.read_exact(&mut data).await?;
-    Ok(data)
 }
 
 #[cfg(test)]

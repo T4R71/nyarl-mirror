@@ -193,6 +193,7 @@ pub async fn relay_create_room(
         Box<dyn crate::network::node::AsyncStream>,
         Vec<([u8; 32], Vec<u8>)>,
         String,
+        [u8; 32],
     ),
     String,
 > {
@@ -285,6 +286,7 @@ pub async fn relay_create_room(
         room_stream,
         history,
         format_relay_endpoint(relay_host, room_port),
+        tk,
     ))
 }
 
@@ -306,6 +308,7 @@ pub async fn relay_join_room(
         Box<dyn crate::network::node::AsyncStream>,
         Vec<([u8; 32], Vec<u8>)>,
         String,
+        [u8; 32],
         [u8; 32],
         [u8; 32],
     ),
@@ -403,6 +406,7 @@ pub async fn relay_join_room(
         format_relay_endpoint(relay_host, room_port),
         creator_peer_id,
         creator_identity_pk,
+        tk,
     ))
 }
 
@@ -421,6 +425,7 @@ pub async fn relay_rejoin_room(
     (
         Box<dyn crate::network::node::AsyncStream>,
         Vec<([u8; 32], Vec<u8>)>,
+        [u8; 32],
         [u8; 32],
         [u8; 32],
     ),
@@ -469,7 +474,7 @@ pub async fn relay_rejoin_room(
             history.push((sender, frame.get(32..).ok_or("frame short")?.to_vec()));
         }
     }
-    Ok((room_stream, history, creator_peer_id, creator_identity_pk))
+    Ok((room_stream, history, creator_peer_id, creator_identity_pk, tk))
 }
 
 /// # Errors

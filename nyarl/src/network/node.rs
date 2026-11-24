@@ -82,7 +82,7 @@ impl P2PNode {
                             tokio::spawn(async move {
                                 let use_tor = room_genesis.core.transport_policy.requires_tor();
                                 match crate::network::relay::relay_create_room(&relay, tls_fingerprint, &pid, &room_id, &identity_pk, &capability, &id, &room_genesis).await {
-                                    Ok((stream, history, endpoint)) => {
+                                    Ok((stream, history, endpoint, tk)) => {
                                         endpoints.write().insert(room_id, endpoint.clone());
                                         _ = tx.send(NetEvent::RoomCreated { room_id, room_name });
                                         for (sender, ct) in history {
@@ -92,7 +92,7 @@ impl P2PNode {
                                                 data: ct,
                                             });
                                         }
-                                        room_reader::spawn_room_reader(endpoint, tls_fingerprint, room_id, room_genesis.hash(), pid, identity_pk, id, tx, stream, use_tor);
+                                        room_reader::spawn_room_reader(endpoint, tls_fingerprint, room_id, room_genesis.hash(), pid, identity_pk, id, tx, stream, tk, use_tor);
                                     }
                                     Err(e) => { _ = tx.send(NetEvent::Error(e)); }
                                 }
@@ -107,7 +107,7 @@ impl P2PNode {
                             tokio::spawn(async move {
                                 let use_tor = room_genesis.core.transport_policy.requires_tor();
                                 match crate::network::relay::relay_join_room(&relay, tls_fingerprint, &pid, &room_id, &identity_pk, &invite_token, &id, &room_genesis).await {
-                                    Ok((stream, history, endpoint, creator_peer_id, creator_identity_pk)) => {
+                                    Ok((stream, history, endpoint, creator_peer_id, creator_identity_pk, tk)) => {
                                         endpoints.write().insert(room_id, endpoint.clone());
                                         _ = tx.send(NetEvent::RoomJoined {
                                             room_id,
@@ -121,7 +121,7 @@ impl P2PNode {
                                                 data: ct,
                                             });
                                         }
-                                        room_reader::spawn_room_reader(endpoint, tls_fingerprint, room_id, room_genesis.hash(), pid, identity_pk, id, tx, stream, use_tor);
+                                        room_reader::spawn_room_reader(endpoint, tls_fingerprint, room_id, room_genesis.hash(), pid, identity_pk, id, tx, stream, tk, use_tor);
                                     }
                                     Err(e) => { _ = tx.send(NetEvent::Error(e)); }
                                 }

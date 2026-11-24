@@ -16,7 +16,7 @@ use crate::network::relay::{accept_relay_tls, load_relay_tls_identity};
 use crate::network::transport;
 use crate::room_protocol::SignedDevelopmentRoomGenesis;
 use blake2::Digest as _;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::AsyncReadExt as _;
 
 pub(crate) const ROOM_PROCESS_READY_LINE: &str = "NYARL_ROOM_TLS_READY_V1";
 const CONNECTION_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -383,7 +383,7 @@ pub(crate) async fn handle_room_create_with_payload(
         .await
         .map_err(|e| e.to_string())?;
 
-    serve_room_member(stream, rx, rid, creator, rooms).await;
+    serve_room_member(stream, rx, rid, creator, rooms, tk).await;
     Ok(())
 }
 
@@ -539,7 +539,7 @@ pub(crate) async fn handle_room_join_with_payload(
             .map_err(|e| e.to_string())?;
     }
 
-    serve_room_member(stream, rx, rid, joiner, rooms).await;
+    serve_room_member(stream, rx, rid, joiner, rooms, tk).await;
     Ok(())
 }
 
@@ -712,15 +712,14 @@ pub(crate) async fn serve_room_member(
     rid: [u8; 32],
     mid: [u8; 32],
     rooms: RoomRegistry,
+    tk: [u8; 32],
 ) {
     let (mut r, mut w) = tokio::io::split(stream);
     tokio::spawn(async move {
         while let Some(data) = rx.recv().await {
-            let l = u32::try_from(data.len()).unwrap_or(u32::MAX);
-            if w.write_all(&l.to_le_bytes()).await.is_err() {
-                break;
-            }
-            if w.write_all(&data).await.is_err() {
+            // 推送帧同样走内层加密：裸帧会把消息体与发送者身份暴露给链路监听者，
+            // 也让帧可以拿到其他连接上重放。
+            if transport::send(&mut w, &tk, &data).await.is_err() {
                 break;
             }
         }
