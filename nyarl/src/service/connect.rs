@@ -35,6 +35,7 @@ pub fn handle_connect(app: &mut App, target: &str) {
             app.send_cmd(NetCmd::Connect {
                 addr: addr.clone(),
                 use_tor,
+                expected_peer_pk: Some(info.creator_pk),
             });
             app.add_msg(MsgDir::System, "", &l10n::tr_fmt1("connecting_to", &addr));
         } else {

@@ -324,13 +324,22 @@ pub(super) async fn handle_file_upload_init(
         .get(&sender)
         .ok_or_else(|| "sender not in room".to_owned())?;
 
-    // 检查大小限制
-    if room.config.max_file_size > 0 && file_size > room.config.max_file_size {
+    // 检查大小限制：房间未配限额时也必须有一个硬上限，否则任一成员都能堆满磁盘。
+    // 配置值只能把上限调小，不能取消硬上限。
+    const HARD_MAX_FILE_SIZE: u64 = 512 * 1024 * 1024;
+    const HARD_MAX_ROOM_TOTAL: u64 = 2 * 1024 * 1024 * 1024;
+    let file_limit = if room.config.max_file_size > 0 {
+        room.config.max_file_size.min(HARD_MAX_FILE_SIZE)
+    } else {
+        HARD_MAX_FILE_SIZE
+    };
+    let room_total = room.file_total_size.saturating_add(file_size);
+    if file_size > file_limit || room_total > HARD_MAX_ROOM_TOTAL {
         drop(lock);
         transport::send(stream, &tk, &[0x01])
             .await
             .map_err(|e| e.to_string())?;
-        return Err("file exceeds max_file_size".into());
+        return Err("file exceeds room storage quota".into());
     }
     let identity_pk = *pk;
     drop(lock);

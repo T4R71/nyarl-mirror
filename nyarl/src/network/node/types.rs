@@ -239,6 +239,8 @@ pub enum NetCmd {
     Connect {
         addr: String,
         use_tor: bool,
+        /// 邀请码里声明的对端身份公钥；一旦给出，握手时必须逐字节匹配。
+        expected_peer_pk: Option<[u8; 32]>,
     },
     CreateRoom {
         relay: String,

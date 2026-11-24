@@ -63,12 +63,12 @@ impl P2PNode {
                                 Err(e) => { _ = self.event_tx.send(NetEvent::Error(format!("TCP bind failed: {e}"))); }
                             }
                         }
-                        Some(NetCmd::Connect { addr: addr_str, use_tor }) => {
+                        Some(NetCmd::Connect { addr: addr_str, use_tor, expected_peer_pk }) => {
                             let id = Arc::clone(&self.identity);
                             let bp = self.prekey_pool.take_bundle(&self.identity).ok();
                             let tx = self.event_tx.clone();
                             tokio::spawn(async move {
-                                if let Err(e) = outbound::handle_outbound(id, addr_str, bp, tx.clone(), use_tor).await {
+                                if let Err(e) = outbound::handle_outbound(id, addr_str, expected_peer_pk, bp, tx.clone(), use_tor).await {
                                     _ = tx.send(NetEvent::Error(format!("Connect failed: {e}")));
                                 }
                             });

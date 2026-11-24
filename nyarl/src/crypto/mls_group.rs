@@ -1097,10 +1097,19 @@ impl MlsGroupState {
         };
         let plaintext = match processed.into_content() {
             ProcessedMessageContent::ApplicationMessage(app_msg) => app_msg.into_bytes(),
-            ProcessedMessageContent::StagedCommitMessage(_staged) => {
+            ProcessedMessageContent::StagedCommitMessage(staged) => {
+                // 收到的是其他成员发起的提交，必须合并这个暂存提交本身。
+                // 旧实现调用 merge_pending_commit，在 Operational 状态下是空操作，
+                // 会让本地 epoch 与房间其余成员分叉，成员变更永远不落地。
                 group
-                    .merge_pending_commit(&self.backend)
+                    .merge_staged_commit(&self.backend, *staged)
                     .map_err(|e| PqcError::Crypto(format!("合并 commit 失败: {e:?}")))?;
+                if !group.is_active() {
+                    // 本次提交把本成员移出了群组：立即丢弃房间层密钥，停止解密。
+                    self.pq_room_key = None;
+                    self.pq_key_history.clear();
+                    self.recv_counters.clear();
+                }
                 return Ok(b"_COMMIT_ACK_".to_vec());
             }
             _ => return Ok(Vec::new()),

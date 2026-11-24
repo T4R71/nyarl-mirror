@@ -17,8 +17,13 @@ pub(super) fn encode_user_msg(msg: &UserMsg) -> Vec<u8> {
                 &username
             };
             let ub = uname.as_bytes();
-            out.push(u8::try_from(ub.len().min(255)).unwrap_or(u8::MAX));
-            out.extend_from_slice(ub.get(..ub.len().min(255)).expect("slice within bounds"));
+            // 按字节截断必须落在 UTF-8 字符边界上，否则长昵称会让本进程报错退出。
+            let mut cut = ub.len().min(255);
+            while cut > 0 && !uname.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.push(u8::try_from(cut).unwrap_or(u8::MAX));
+            out.extend_from_slice(ub.get(..cut).unwrap_or_default());
             out.extend_from_slice(s.as_bytes());
         }
         UserMsg::FileStart {
@@ -136,7 +141,13 @@ pub(super) fn dispatch_decrypted(
                             .ok_or_else(|| PqcError::Format("wire parse".into()))?,
                     )
                     .to_string();
-                    _ = tx.send(NetEvent::Message { from: uname, text });
+                    // 未认证的自报用户名不能当作发送者身份：对端可以在任意一条消息里
+                    // 冒充其他会话成员。发送者一律用调用方传入的已认证 peer id。
+                    let _claimed_name = uname;
+                    _ = tx.send(NetEvent::Message {
+                        from: from.to_owned(),
+                        text,
+                    });
                     return Ok(());
                 }
             }

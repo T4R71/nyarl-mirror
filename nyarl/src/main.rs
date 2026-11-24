@@ -215,16 +215,8 @@ fn main() {
     log!("启动终端界面...");
     let _rt_guard = rt;
 
-    // 启动 OS 锁屏监听（后台线程）
-    {
-        let on_lock = std::sync::Arc::new(move || {
-            nyarl::auth::passphrase::screen_lock_wipe();
-        });
-        let on_unlock = std::sync::Arc::new(move || {
-            nyarl::dlog!("[lock] OS unlock detected; application passphrase is still required");
-        });
-        nyarl::app::lock::start_lock_monitor(on_lock, on_unlock);
-    }
+    // 锁屏清理已移除：它只清 CACHED_KEY，而房间密钥、身份种子、已解密消息都还在内存，
+    // 不解密也不停止，给不出实际保护。真锁屏见审查报告待决项。
 
     let mut tui_state = TuiState::new();
 

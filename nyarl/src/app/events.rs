@@ -266,22 +266,15 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
                 ipc.send_to_child(
                     &from,
                     crate::ipc::IpcToChild::Msg {
-                        sender: if from.len() > 12 {
-                            from[..12].to_string()
-                        } else {
-                            from.clone()
-                        },
+                        sender: from.chars().take(12).collect(),
                         text: text.clone(),
                         time: now_time(),
                     },
                 )
             });
             if !routed {
-                app.add_msg(
-                    MsgDir::Received,
-                    if from.len() > 16 { &from[..16] } else { &from },
-                    &text,
-                );
+                let sender: String = from.chars().take(16).collect();
+                app.add_msg(MsgDir::Received, &sender, &text);
             }
         }
         NetEvent::FileStartRx {
@@ -507,7 +500,7 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
                     }
                 }
             }
-            let short = if from.len() > 12 { &from[..12] } else { &from };
+            let short: String = from.chars().take(12).collect();
             if !try_issue_mls_welcome(app, room_id, &from) {
                 app.add_msg(
                     MsgDir::System,
@@ -679,7 +672,7 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
             from,
             data,
         } => {
-            let short = if from.len() > 12 { &from[..12] } else { &from };
+            let short: String = from.chars().take(12).collect();
             // 先解密（可能修改 MLS 状态如合并 commit），再保存
             let decrypt_result = if let Some(state) = app.room.room_keys.get_mut(&room_id) {
                 state.decrypt_message(&data)
@@ -696,7 +689,7 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
                 Ok(plaintext) => {
                     let mut msg = crate::app::types::Message::from_parts(
                         MsgDir::Received,
-                        short,
+                        &short,
                         &format!("[Room] {}", String::from_utf8_lossy(&plaintext)),
                         now_time(),
                     );

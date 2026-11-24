@@ -844,7 +844,9 @@ pub fn has_pin(storage: &AppStorage) -> Result<bool, PqcError> {
     })
 }
 
-/// 锁屏时调用：清零内存中的 CACHED_KEY
+/// 仅测试用：清空内存中的 CACHED_KEY。
+/// 曾经由 OS 锁屏回调调用，但只清这一个副本挡不住任何东西（房间密钥与身份种子仍在），
+/// 已从锁屏路径移除，避免造成“锁屏=密钥清空”的错觉。
 pub fn screen_lock_wipe() {
     *CACHED_KEY.lock() = None;
     crate::dlog!("[lock] OS lock detected, CACHED_KEY wiped");

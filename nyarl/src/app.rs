@@ -1,7 +1,6 @@
 pub mod commands;
 pub mod events;
 pub mod helpers;
-pub mod lock;
 pub mod runtime;
 pub mod setup;
 pub mod types;

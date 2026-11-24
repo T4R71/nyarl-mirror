@@ -69,6 +69,9 @@ pub(crate) fn sanitize_download_basename(name: &str) -> Result<String, String> {
         || name.contains("..")
         || name.contains('/')
         || name.contains('\\')
+        // ':' 会在 NTFS 上把名字拆成“主文件流:替代流”，写到下载目录之外的保护属性里
+        || name.contains(':')
+        || name.chars().any(char::is_control)
     {
         return Err("文件名包含非法路径".into());
     }

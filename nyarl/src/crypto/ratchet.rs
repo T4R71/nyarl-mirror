@@ -27,6 +27,37 @@ const MAX_SEEN_IDS: usize = 1000;
 /// 每次重放保护清理时的裁剪数量（保留最近 500 个）
 const TRIM_SEEN_IDS: usize = 500;
 
+/// 头部承诺：把 AEAD 之外的 flags、新 DH 公钥、PQ 密文绑定进消息密钥派生。
+///
+/// 这些字段不能放进密文内部（接收方要先解密才知道链密钥是否推进），因此必须
+/// 参与 KDF：否则链路上的主动攻击者只改尾部字段，就能让接收方混入攻击者已知
+/// 的 DH/PQ 共享密钥，永久破坏会话同步。
+fn header_commitment(flags: u8, new_dh_pk: Option<&[u8; 32]>, pq_ct: Option<&[u8]>) -> [u8; 32] {
+    use blake2::Digest as _;
+    let mut hasher = blake2::Blake2b512::new();
+    hasher.update(b"nyarl-ratchet-header-v1");
+    hasher.update([flags]);
+    match new_dh_pk {
+        Some(pk) => {
+            hasher.update([1u8]);
+            hasher.update(pk);
+        }
+        None => hasher.update([0u8]),
+    }
+    match pq_ct {
+        Some(ct) => {
+            hasher.update([1u8]);
+            hasher.update((u16::try_from(ct.len()).unwrap_or(u16::MAX)).to_le_bytes());
+            hasher.update(ct);
+        }
+        None => hasher.update([0u8]),
+    }
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.get(..32).unwrap_or(&[0u8; 32]));
+    out
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RatchetRole {
     Initiator,
@@ -190,40 +221,55 @@ impl RatchetState {
         msg_plain.extend_from_slice(&id.to_le_bytes());
         msg_plain.extend_from_slice(plaintext);
 
+        // 头部字段（flags/新 DH 公钥/PQ 密文）只能放在 AEAD 之外，先把它们算出来，
+        // 绑定进消息密钥派生，再加密。接收方用自己解析到的相同字段重算。
+        let send_counter_after = self.send_counter.wrapping_add(1);
+        let pq_counter_after = self.pq_send_counter.wrapping_add(1);
+        let rehandshake_due =
+            send_counter_after >= self.rehandshake_at && !self.peer_pq_pk.is_empty();
+        let pq_due = rehandshake_due
+            || (pq_counter_after >= PQ_INTERVAL && !self.peer_pq_pk.is_empty());
+        let (pq_ct, pq_ss) = if pq_due {
+            let (ct, ss) = crate::crypto::pq_kem::pq_encapsulate(&self.peer_pq_pk)?;
+            (Some(ct), Some(ss))
+        } else {
+            (None, None)
+        };
+        let new_dh = if self.peer_dh_known {
+            let (new_sk, new_pk) = crate::crypto::random_x25519_keypair();
+            Some((new_sk, new_pk))
+        } else {
+            None
+        };
+        let flags: u8 = u8::from(pq_ct.is_some()) | (if new_dh.is_some() { 0x02 } else { 0x00 });
+        let commitment = header_commitment(
+            flags,
+            new_dh.as_ref().map(|(_, pk)| pk),
+            pq_ct.as_deref(),
+        );
+
         // 从 send_chain 派生 msg_key + nonce（带对称棘轮自推进）
-        let (msg_key, nonce) = self.derive_message_key_send()?;
+        let (msg_key, nonce) = self.derive_message_key_send(&commitment)?;
         let ciphertext = sealed_box::seal_with_nonce(&msg_key, &nonce, &msg_plain);
-        self.send_counter = self.send_counter.wrapping_add(1);
-        self.pq_send_counter = self.pq_send_counter.wrapping_add(1);
+
+        self.send_counter = send_counter_after;
+        self.pq_send_counter = pq_counter_after;
 
         // 随机重验证：达到阈值时强制触发 PQ 棘轮，刷新 root_key
-        if self.send_counter >= self.rehandshake_at && !self.peer_pq_pk.is_empty() {
-            self.pq_send_counter = PQ_INTERVAL; // 强制触发下方 pq_ct 生成
-            self.rehandshake_at = self
-                .send_counter
+        if rehandshake_due {
+            self.rehandshake_at = send_counter_after
                 .saturating_add(rand::random_range(REHANDSHAKE_MIN..REHANDSHAKE_MAX));
         }
 
-        let new_dh_pk = if self.peer_dh_known {
-            let (new_sk, new_pk) = crate::crypto::random_x25519_keypair();
+        let new_dh_pk = new_dh.as_ref().map(|(_, pk)| *pk);
+        if let Some((new_sk, new_pk)) = new_dh {
             self.dh_ratchet(*new_sk, new_pk)?;
-            Some(new_pk)
-        } else {
-            None
-        };
-
-        let pq_ct = if self.pq_send_counter >= PQ_INTERVAL && !self.peer_pq_pk.is_empty() {
-            let (ct, ss) = crate::crypto::pq_kem::pq_encapsulate(&self.peer_pq_pk)?;
+        }
+        if let Some(ss) = pq_ss {
             self.pq_ratchet(ss.as_slice())?;
             self.pq_send_counter = 0;
-            Some(ct)
-        } else {
-            None
-        };
+        }
 
-        // FIX P0-6: new_dh_pk 为 None 时不发送 DH pk（由 flag 位 0x02 标记）
-        // 旧代码用 [0u8; 32] 作为哨兵，接收方会将全零 pk 解释为新 DH 公钥，
-        // 触发 X25519(0, pk) 的零输出 DH 计算，导致密钥状态被污染
         Ok(RatchetOutput {
             ciphertext,
             new_dh_pk,
@@ -312,8 +358,10 @@ impl RatchetState {
                 .get(1..pk_start)
                 .ok_or(PqcError::Crypto("ciphertext truncated".into()))?;
 
-            // 用旧 chain_key_recv 派生 msg_key + nonce（带对称棘轮自推进）
-            let (msg_key, nonce) = self.derive_message_key_recv()?;
+            // 用旧 chain_key_recv 派生 msg_key + nonce（带对称棘轮自推进），
+            // 头部承诺必须与发送端一致
+            let commitment = header_commitment(flags, Some(&peer_pk_bytes), pq_ct.as_deref());
+            let (msg_key, nonce) = self.derive_message_key_recv(&commitment)?;
 
             // 用旧 chain_key_recv 解密
             let nonce_bytes: &[u8] = nonce.as_ref();
@@ -360,7 +408,8 @@ impl RatchetState {
             Ok(plaintext)
         } else {
             // 无新 DH pk：直接解密，对称棘轮在 derive_message_key_recv 中已自推进
-            let (msg_key, nonce) = self.derive_message_key_recv()?;
+            let commitment = header_commitment(flags, None, pq_ct.as_deref());
+            let (msg_key, nonce) = self.derive_message_key_recv(&commitment)?;
             let ciphertext = data
                 .get(1..tail)
                 .ok_or(PqcError::Crypto("ciphertext truncated".into()))?;
@@ -415,42 +464,45 @@ impl RatchetState {
     }
 
     /// 对称棘轮自推进：从 `send_chain` 派生 `msg_key` + nonce 后推进 `chain_key`
-    fn derive_message_key_send(&mut self) -> Result<(Zeroizing<[u8; 32]>, Nonce), PqcError> {
-        let (msg_key, nonce) = Self::derive_msg_key_impl(&self.chain_key_send, self.send_counter)?;
+    fn derive_message_key_send(
+        &mut self,
+        commitment: &[u8; 32],
+    ) -> Result<(Zeroizing<[u8; 32]>, Nonce), PqcError> {
+        let (msg_key, nonce) =
+            Self::derive_msg_key_impl(&self.chain_key_send, self.send_counter, commitment)?;
         // 对称棘轮自推进：HKDF(chain_key) → new_chain_key
         self.chain_key_send = Self::sym_ratchet(&self.chain_key_send)?;
         Ok((msg_key, nonce))
     }
 
     /// 对称棘轮自推进：从 `recv_chain` 派生 `msg_key` + nonce 后推进 `chain_key`
-    fn derive_message_key_recv(&mut self) -> Result<(Zeroizing<[u8; 32]>, Nonce), PqcError> {
-        let (msg_key, nonce) = Self::derive_msg_key_impl(&self.chain_key_recv, self.recv_counter)?;
+    fn derive_message_key_recv(
+        &mut self,
+        commitment: &[u8; 32],
+    ) -> Result<(Zeroizing<[u8; 32]>, Nonce), PqcError> {
+        let (msg_key, nonce) =
+            Self::derive_msg_key_impl(&self.chain_key_recv, self.recv_counter, commitment)?;
         // 对称棘轮自推进：HKDF(chain_key) → new_chain_key
         self.chain_key_recv = Self::sym_ratchet(&self.chain_key_recv)?;
         Ok((msg_key, nonce))
     }
 
     /// 基础 `msg_key` + nonce 派生（纯函数，无副作用）
+    /// salt = counter || 头部承诺，把 AEAD 之外的 flags/DH 公钥/PQ 密文绑进密钥
     fn derive_msg_key_impl(
         chain_key: &[u8; 32],
         counter: u32,
+        commitment: &[u8; 32],
     ) -> Result<(Zeroizing<[u8; 32]>, Nonce), PqcError> {
+        let mut salt = [0u8; 36];
+        salt[..4].copy_from_slice(&counter.to_le_bytes());
+        salt[4..].copy_from_slice(commitment);
         let mut msg_key = Zeroizing::new([0u8; 32]);
-        kdf::hkdf_expand_salted_into(
-            chain_key,
-            &counter.to_le_bytes(),
-            b"nyarl-msg-key-v3",
-            &mut *msg_key,
-        )?;
+        kdf::hkdf_expand_salted_into(chain_key, &salt, b"nyarl-msg-key-v3", &mut *msg_key)?;
         // FIX P0-3: 构造完整 24 字节 Nonce: [counter:4][HKDF 派生 20 字节]
         // 确保 Nonce 唯一性，防止 XChaCha20-Poly1305 复用
         let mut nonce_deriver = [0u8; 20];
-        kdf::hkdf_expand_salted_into(
-            chain_key,
-            &counter.to_le_bytes(),
-            b"nyarl-nonce-v3",
-            &mut nonce_deriver,
-        )?;
+        kdf::hkdf_expand_salted_into(chain_key, &salt, b"nyarl-nonce-v3", &mut nonce_deriver)?;
         let mut nonce_bytes = [0u8; 24];
         nonce_bytes[..4].copy_from_slice(&counter.to_le_bytes());
         nonce_bytes[4..].copy_from_slice(&nonce_deriver);

@@ -31,6 +31,11 @@ pub(super) async fn handle_inbound(
     stream.write_all(&ephemeral_pk).await?;
     let shared = x25519_dalek::x25519(*eph_sk, peer_eph_pk);
     drop(eph_sk);
+    if shared.iter().all(|byte| *byte == 0) {
+        return Err(PqcError::Crypto(
+            "X25519 低阶点：对端临时公钥会得到全零共享密钥".into(),
+        ));
+    }
     let transport_key = derive_transport_key(&shared);
 
     crate::network::transport::send(

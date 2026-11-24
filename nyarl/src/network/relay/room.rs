@@ -185,7 +185,15 @@ async fn read_command_payload(
     initial_payload: &[u8],
 ) -> Result<Vec<u8>, String> {
     if initial_payload.is_empty() {
-        transport::recv(stream, tk).await.map_err(|e| e.to_string())
+        // 首帧只发命令字节、不带 payload 的连接会落到这里。没有超时限制时，
+        // 256 个这样的空连接就能占满房间连接配额，让房间对所有成员不可用。
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            transport::recv(stream, tk),
+        )
+        .await
+        .map_err(|_| "room command payload timeout".to_owned())?
+        .map_err(|e| e.to_string())
     } else {
         Ok(initial_payload.to_vec())
     }

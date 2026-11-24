@@ -742,6 +742,11 @@ pub(crate) async fn relay_ecd_h<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
         .map_err(|e| e.to_string())?;
     let shared = x25519_dalek::x25519(*eph_sk, peer_eph_pk);
     drop(eph_sk);
+    // 低阶点会让 X25519 输出全零，双方会派生出同一个可离线计算的常量密钥。
+    // libsodium 的 crypto_scalarmult 会直接报错，这里显式拒绝。
+    if shared.iter().all(|byte| *byte == 0) {
+        return Err("relay ECDH rejected low-order peer key".into());
+    }
     Ok(kdf::derive_transport_key(&shared))
 }
 

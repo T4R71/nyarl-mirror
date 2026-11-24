@@ -7,13 +7,19 @@ use crate::crypto::prekey::{PreKey, PreKeyBundle};
 use crate::crypto::ratchet::RatchetState;
 use crate::error::PqcError;
 use std::sync::Arc;
+use subtle::ConstantTimeEq as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::mpsc;
 
 /// Handle an outbound connection: parse address, connect via Tor or TCP, then run stream handshake.
+///
+/// `expected_peer_pk` 来自邀请码里的 creator_pk：一旦给了，对端展示的身份公钥
+/// 必须逐字节相等，否则立即断开。没有这一步时，链路上的任何人只要转发连接，
+/// 就能把自己插入双方会话并读发明文。
 pub(super) async fn handle_outbound(
     identity: Arc<Identity>,
     addr_str: String,
+    expected_peer_pk: Option<[u8; 32]>,
     _bp: Option<(PreKeyBundle, PreKey)>,
     event_tx: mpsc::UnboundedSender<NetEvent>,
     use_tor: bool,
@@ -23,12 +29,13 @@ pub(super) async fn handle_outbound(
     let stream = crate::network::tor::connect_with_tor(host, port, use_tor)
         .await
         .map_err(PqcError::Network)?;
-    handle_outbound_stream(identity, addr_str, stream, event_tx).await
+    handle_outbound_stream(identity, addr_str, expected_peer_pk, stream, event_tx).await
 }
 
 async fn handle_outbound_stream(
     identity: Arc<Identity>,
     addr: String,
+    expected_peer_pk: Option<[u8; 32]>,
     mut stream: Box<dyn AsyncStream>,
     event_tx: mpsc::UnboundedSender<NetEvent>,
 ) -> Result<(), PqcError> {
@@ -41,6 +48,11 @@ async fn handle_outbound_stream(
     stream.read_exact(&mut peer_eph_pk).await?;
     let shared = x25519_dalek::x25519(*eph_sk, peer_eph_pk);
     drop(eph_sk);
+    if shared.iter().all(|byte| *byte == 0) {
+        return Err(PqcError::Crypto(
+            "X25519 低阶点：对端临时公钥会得到全零共享密钥".into(),
+        ));
+    }
     let transport_key = derive_transport_key(&shared);
 
     let pk_enc = crate::network::transport::recv(&mut stream, &transport_key).await?;
@@ -48,6 +60,13 @@ async fn handle_outbound_stream(
         .as_slice()
         .try_into()
         .map_err(|_e| PqcError::Crypto("pk len".into()))?;
+    if let Some(expected) = expected_peer_pk {
+        if !bool::from(expected.as_slice().ct_eq(pk.as_slice())) {
+            return Err(PqcError::Crypto(
+                "对端身份公钥与邀请码不一致，已断开连接（可能被中间人替换）".into(),
+            ));
+        }
+    }
     let peer_pk = ed25519_dalek::VerifyingKey::from_bytes(&pk)
         .map_err(|_e| PqcError::Crypto("Invalid peer PK".into()))?;
     crate::network::transport::send(
