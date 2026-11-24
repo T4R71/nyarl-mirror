@@ -28,6 +28,12 @@ const ROOM_RATCHET_INTERVAL: u32 = 10;
 /// 保留最近 K 代 pq_key 用于解密延迟消息
 const ROOM_RATCHET_HISTORY: usize = 5;
 
+/// 房间密钥（`PqRoomKey`）轮换后保留的代次数。
+///
+/// 历史消息密钥由「代次对应的房间密钥」派生，所以读旧代条目需要旧代密钥。
+/// 保留最近 `ROOM_KEY_RETENTION` 代，更早的密钥被丢弃，对应条目只报错不误读。
+pub const ROOM_KEY_RETENTION: usize = 5;
+
 /// 房间密钥交接负载的线格式版本
 pub const PQ_HANDOFF_VERSION: u8 = 1;
 /// 交接负载里最多携带的接收计数器条数（防止对端塞入超大负载）
@@ -174,6 +180,10 @@ pub struct MlsGroupState {
     pub recv_counters: HashMap<[u8; 32], u32>,
     /// 房间密钥轮换代次：成员移除/主动退群后递增，接收方只接受严格更大的代号
     pq_room_key_gen: u32,
+    /// 已退役的房间密钥（代次, 密钥），由旧到新，用来读旧代次的历史条目。
+    ///
+    /// 只在内存与本地房间状态里存在，不进任何线协议；离开/被移除时清空。
+    pq_room_key_prev: VecDeque<(u32, Zeroizing<[u8; 32]>)>,
     /// 方案B：当前 pq_key 代次
     pub pq_gen: u16,
     /// 方案B：历史 pq_key（用于解密使用旧代次的延迟消息）
@@ -296,6 +306,7 @@ impl MlsGroupState {
             encrypt_counter: 0,
             recv_counters: HashMap::new(),
             pq_room_key_gen: 0,
+            pq_room_key_prev: VecDeque::with_capacity(ROOM_KEY_RETENTION),
             pq_gen: 0,
             pq_key_history: VecDeque::with_capacity(ROOM_RATCHET_HISTORY),
             pq_gen_rejects: 0,
@@ -348,6 +359,7 @@ impl MlsGroupState {
             encrypt_counter: 0,
             recv_counters: HashMap::new(),
             pq_room_key_gen: 0,
+            pq_room_key_prev: VecDeque::with_capacity(ROOM_KEY_RETENTION),
             pq_gen: 0,
             pq_key_history: VecDeque::with_capacity(ROOM_RATCHET_HISTORY),
             pq_gen_rejects: 0,
@@ -482,7 +494,7 @@ impl MlsGroupState {
 
         // 5. 构建二进制
         let flags = has_group | (has_pq << 1);
-        buf.extend_from_slice(&0x06u8.to_le_bytes());
+        buf.extend_from_slice(&0x07u8.to_le_bytes());
         buf.extend_from_slice(&flags.to_le_bytes());
 
         match &group_id {
@@ -569,6 +581,14 @@ impl MlsGroupState {
         // v0x06: 房间密钥轮换代次（接收方按严格单调规则校验）
         buf.extend_from_slice(&self.pq_room_key_gen.to_le_bytes());
 
+        // v0x07: 退役房间密钥（代次, 密钥），供旧代次历史条目按代读取
+        let retained = u8::try_from(self.pq_room_key_prev.len()).unwrap_or(u8::MAX);
+        buf.push(retained);
+        for (generation, key) in self.pq_room_key_prev.iter().take(usize::from(retained)) {
+            buf.extend_from_slice(&generation.to_le_bytes());
+            buf.extend_from_slice(&key[..]);
+        }
+
         Ok(sealed_box::seal(enc_key, &buf))
     }
 
@@ -591,7 +611,7 @@ impl MlsGroupState {
         let version = *plain
             .first()
             .ok_or_else(|| PqcError::Crypto("data too short".into()))?;
-        if !(0x05..=0x06).contains(&version) {
+        if !(0x05..=0x07).contains(&version) {
             return Err(PqcError::Crypto(format!(
                 "legacy or unsupported room state version: {version}"
             )));
@@ -1085,6 +1105,39 @@ impl MlsGroupState {
         } else {
             0
         };
+        // v0x07: 退役房间密钥（代次, 密钥）；旧 v0x06 记录没有该段，视为空
+        let mut pq_room_key_prev = VecDeque::with_capacity(ROOM_KEY_RETENTION);
+        if version >= 0x07 {
+            let count = usize::from(
+                *plain
+                    .get(pos)
+                    .ok_or_else(|| PqcError::Crypto("v0x07 retained count is truncated".into()))?,
+            );
+            pos = pos
+                .checked_add(1)
+                .ok_or_else(|| PqcError::Crypto("v0x07 pos overflow".into()))?;
+            if count > ROOM_KEY_RETENTION {
+                return Err(PqcError::Crypto(format!(
+                    "v0x07 retained key count {count} exceeds {ROOM_KEY_RETENTION}"
+                )));
+            }
+            for _ in 0..count {
+                let end = pos
+                    .checked_add(36)
+                    .ok_or_else(|| PqcError::Crypto("v0x07 retained key overflow".into()))?;
+                let chunk = plain
+                    .get(pos..end)
+                    .ok_or_else(|| PqcError::Crypto("v0x07 retained key is truncated".into()))?;
+                let generation = u32::from_le_bytes(
+                    <[u8; 4]>::try_from(&chunk[..4])
+                        .map_err(|_| PqcError::Crypto("v0x07 generation parse".into()))?,
+                );
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&chunk[4..]);
+                pq_room_key_prev.push_back((generation, Zeroizing::new(key)));
+                pos = end;
+            }
+        }
         if pos != plain.len() {
             return Err(PqcError::Crypto(
                 "room state contains trailing bytes".into(),
@@ -1164,6 +1217,7 @@ impl MlsGroupState {
             encrypt_counter,
             recv_counters,
             pq_room_key_gen,
+            pq_room_key_prev,
             pq_gen,
             pq_key_history,
             pq_gen_rejects: 0,
@@ -1271,6 +1325,7 @@ impl MlsGroupState {
                 if !group.is_active() {
                     // 本次提交把本成员移出了群组：立即丢弃房间层密钥，停止解密。
                     self.pq_room_key = None;
+                    self.pq_room_key_prev.clear();
                     self.pq_key_history.clear();
                     self.recv_counters.clear();
                 }
@@ -1470,9 +1525,42 @@ impl MlsGroupState {
     pub fn install_initial_pq_room_key(&mut self, key: [u8; 32]) {
         self.pq_room_key = Some(Zeroizing::new(key));
         self.pq_room_key_gen = 0;
+        self.pq_room_key_prev.clear();
         self.pq_gen = 0;
         self.pq_key_history.clear();
         self.recv_counters.clear();
+    }
+
+    /// 将当前房间密钥（如果有）记入退役序列，供旧代次历史条目按代读取。
+    fn retire_current_pq_room_key(&mut self) {
+        if let Some(current) = self.pq_room_key.as_ref() {
+            let entry = (self.pq_room_key_gen, Zeroizing::new(**current));
+            self.pq_room_key_prev.push_back(entry);
+            while self.pq_room_key_prev.len() > ROOM_KEY_RETENTION {
+                self.pq_room_key_prev.pop_front();
+            }
+        }
+    }
+
+    /// 已退役的房间密钥（代次, 密钥），由旧到新，最多 `ROOM_KEY_RETENTION` 代
+    #[must_use]
+    pub fn retired_pq_room_keys(&self) -> Vec<(u32, [u8; 32])> {
+        self.pq_room_key_prev
+            .iter()
+            .map(|(generation, key)| (*generation, **key))
+            .collect()
+    }
+
+    /// 指定代次的房间密钥：当前代或保留代；已丢弃的代次返回 None
+    #[must_use]
+    pub fn pq_room_key_at(&self, generation: u32) -> Option<[u8; 32]> {
+        if generation == self.pq_room_key_gen {
+            return self.pq_room_key_bytes();
+        }
+        self.pq_room_key_prev
+            .iter()
+            .find(|(retired, _)| *retired == generation)
+            .map(|(_, key)| **key)
     }
 
     /// 构建房间密钥交接负载（创建者调用，H1）
@@ -1566,6 +1654,7 @@ impl MlsGroupState {
         if generation <= self.pq_room_key_gen {
             return false;
         }
+        self.retire_current_pq_room_key();
         self.install_initial_pq_room_key(key);
         self.pq_room_key_gen = generation;
         true
@@ -1596,6 +1685,7 @@ impl MlsGroupState {
     pub fn rotate_pq_room_key(&mut self) -> Option<[u8; 32]> {
         let mut new_key = Zeroizing::new([0u8; 32]);
         rand::rng().fill_bytes(&mut *new_key);
+        self.retire_current_pq_room_key();
         self.pq_room_key = Some(new_key);
         self.pq_room_key_gen = self.pq_room_key_gen.saturating_add(1);
         // 新密钥开启新的内层棘轮支线：旧代次/历史与它无继承关系
@@ -2156,6 +2246,79 @@ mod tests {
         let restored = MlsGroupState::deserialize_encrypted(&enc_key, &data)
             .expect("deserialize state");
         assert_eq!(restored.pq_room_key_gen(), 1);
+        assert_eq!(restored.pq_room_key_bytes(), creator.pq_room_key_bytes());
+    }
+
+    #[test]
+    fn retired_room_keys_survive_state_serialization() {
+        let (mut creator, _joiner, _creator_peer, _joiner_peer) = setup_peer_identified_pair();
+        let gen0 = creator.pq_room_key_bytes().expect("gen0 key");
+        creator.rotate_pq_room_key().expect("rotate to 1");
+        let gen1 = creator.pq_room_key_bytes().expect("gen1 key");
+        creator.rotate_pq_room_key().expect("rotate to 2");
+        let gen2 = creator.pq_room_key_bytes().expect("gen2 key");
+
+        assert_eq!(creator.pq_room_key_at(0), Some(gen0));
+        assert_eq!(creator.pq_room_key_at(1), Some(gen1));
+        assert_eq!(creator.pq_room_key_at(2), Some(gen2));
+        assert_eq!(creator.pq_room_key_at(9), None);
+
+        let enc_key = [0x5Bu8; 32];
+        let data = creator.serialize_encrypted(&enc_key).expect("serialize state");
+        let restored =
+            MlsGroupState::deserialize_encrypted(&enc_key, &data).expect("deserialize state");
+        // 重启后旧代次仍可用来读旧历史条目
+        assert_eq!(restored.pq_room_key_at(0), Some(gen0));
+        assert_eq!(restored.pq_room_key_at(1), Some(gen1));
+        assert_eq!(restored.pq_room_key_at(2), Some(gen2));
+        assert_eq!(restored.pq_room_key_gen(), 2);
+        assert_eq!(restored.retired_pq_room_keys(), vec![(0, gen0), (1, gen1)]);
+    }
+
+    #[test]
+    fn retired_room_keys_are_capped_by_retention() {
+        let (mut creator, _joiner, _creator_peer, _joiner_peer) = setup_peer_identified_pair();
+        for _ in 0..(ROOM_KEY_RETENTION + 3) {
+            creator.rotate_pq_room_key().expect("rotate");
+        }
+        let retired = creator.retired_pq_room_keys();
+        assert_eq!(retired.len(), ROOM_KEY_RETENTION, "保留代数封顶");
+        let current = creator.pq_room_key_gen();
+        let oldest_kept = current - u32::try_from(ROOM_KEY_RETENTION).expect("fits");
+        assert_eq!(
+            retired.first().map(|(generation, _)| *generation),
+            Some(oldest_kept)
+        );
+        assert_eq!(creator.pq_room_key_at(oldest_kept - 1), None, "更老的代次已丢");
+    }
+
+    #[test]
+    fn cleared_room_key_does_not_come_back_after_reload() {
+        let peer = peer_id_hex(0xCC);
+        let pending = MlsGroupState::prepare_joiner(&peer).unwrap();
+        assert!(pending.pq_room_key_bytes().is_none());
+        let enc_key = [0x5Du8; 32];
+        let blob = pending.serialize_encrypted(&enc_key).expect("serialize");
+        let restored = MlsGroupState::deserialize_encrypted(&enc_key, &blob).expect("deserialize");
+        assert!(restored.pq_room_key_bytes().is_none(), "重启不得凭空多出房间密钥");
+        assert_eq!(restored.pq_room_key_at(0), None);
+        assert!(restored.retired_pq_room_keys().is_empty());
+    }
+
+    #[test]
+    fn legacy_v0x06_room_state_still_loads_without_retired_keys() {
+        let (creator, _joiner, _creator_peer, _joiner_peer) = setup_peer_identified_pair();
+        assert!(creator.retired_pq_room_keys().is_empty());
+        let enc_key = [0x5Cu8; 32];
+        let blob = creator.serialize_encrypted(&enc_key).expect("serialize");
+        let mut plain = sealed_box::open(&enc_key, &blob).expect("open");
+        assert_eq!(plain.first().copied(), Some(0x07));
+        plain[0] = 0x06;
+        plain.pop(); // 去掉 v0x07 退役段（0 条 = 1 字节）
+        let downgraded = sealed_box::seal(&enc_key, &plain);
+        let restored = MlsGroupState::deserialize_encrypted(&enc_key, &downgraded)
+            .expect("v0x06 状态应仍可读");
+        assert!(restored.retired_pq_room_keys().is_empty());
         assert_eq!(restored.pq_room_key_bytes(), creator.pq_room_key_bytes());
     }
 

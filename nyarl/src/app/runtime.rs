@@ -161,9 +161,28 @@ impl App {
             if let Some(cached) = self.room.message_cache.remove(&rid) {
                 self.ui.messages = cached;
             } else if let Some(ref storage) = self.storage {
-                if let Ok(mut msgs) = crate::store::history::load_room_messages(storage, &rid) {
-                    trim_memory_messages(&mut msgs);
-                    self.ui.messages = msgs;
+                let keys = crate::app::helpers::room_history_keys(self, &rid);
+                if let Ok(mut history) =
+                    crate::store::history::load_room_messages(storage, &rid, &keys)
+                {
+                    trim_memory_messages(&mut history.messages);
+                    let has_gaps = history.has_gaps();
+                    let notice = has_gaps.then(|| {
+                        format!(
+                            "房间 {} 有 {} 条历史消息读不出（缺失代次 {:?}，校验失败 {} 条）",
+                            hex::encode(rid),
+                            history
+                                .missing_generations
+                                .len()
+                                .saturating_add(history.rejected_entries),
+                            history.missing_generations,
+                            history.rejected_entries
+                        )
+                    });
+                    self.ui.messages = history.messages;
+                    if let Some(notice) = notice {
+                        self.add_msg(MsgDir::System, "", &notice);
+                    }
                 }
             }
         }

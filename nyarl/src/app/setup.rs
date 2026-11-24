@@ -503,22 +503,41 @@ impl App {
 
                 // Load room messages into cache for all rooms
                 let mut loaded_msgs: Vec<([u8; 32], Vec<Message>)> = Vec::new();
+                let mut history_gaps: Vec<String> = Vec::new();
                 for &(rid, _) in &self.room.rooms {
-                    if let Ok(mut msgs) = crate::store::history::load_room_messages(storage, &rid) {
+                    let keys = crate::app::helpers::room_history_keys(self, &rid);
+                    if let Ok(mut history) =
+                        crate::store::history::load_room_messages(storage, &rid, &keys)
+                    {
+                        if history.has_gaps() {
+                            history_gaps.push(format!(
+                                "房间 {} 有 {} 条历史消息读不出（缺失代次 {:?}，校验失败 {} 条）",
+                                hex::encode(rid),
+                                history
+                                    .missing_generations
+                                    .len()
+                                    .saturating_add(history.rejected_entries),
+                                history.missing_generations,
+                                history.rejected_entries
+                            ));
+                        }
                         // 已写历史可能远超内存上限：只留最新的那一段
-                        crate::app::runtime::trim_memory_messages(&mut msgs);
-                        if !msgs.is_empty() {
+                        crate::app::runtime::trim_memory_messages(&mut history.messages);
+                        if !history.messages.is_empty() {
                             crate::dlog!(
                                 "[room-load] loaded {} messages for room {}",
-                                msgs.len(),
+                                history.messages.len(),
                                 hex::encode(rid)
                             );
-                            loaded_msgs.push((rid, msgs));
+                            loaded_msgs.push((rid, history.messages));
                         }
                     }
                 }
                 for (rid, msgs) in loaded_msgs {
                     self.room.message_cache.insert(rid, msgs);
+                }
+                for notice in history_gaps {
+                    self.add_msg(MsgDir::System, "", &notice);
                 }
 
                 (room_count, kp_count, has_default, default_room_error)

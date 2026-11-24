@@ -246,6 +246,26 @@ pub(crate) fn load_pinned_rooms(storage: &AppStorage) -> HashSet<[u8; 32]> {
     pinned
 }
 
+/// 该房间历史读写可用的房间密钥代次（当前代 + 保留代）。
+///
+/// 派生源只有房间自己的 `PqRoomKey`：房间不在内存（未加入、已丢弃、已离开）时
+/// 返回空集，调用方据此报错而不得回退到 `data_key` 派生。
+pub(crate) fn room_history_keys(
+    app: &App,
+    room_id: &[u8; 32],
+) -> crate::store::history::RoomHistoryKeys {
+    app.room.room_keys.get(room_id).map_or_else(
+        || crate::store::history::RoomHistoryKeys::new(None, 0, Vec::new()),
+        |state| {
+            crate::store::history::RoomHistoryKeys::new(
+                state.pq_room_key_bytes(),
+                state.pq_room_key_gen(),
+                state.retired_pq_room_keys(),
+            )
+        },
+    )
+}
+
 /// 落盘一个房间的固定标记（用房间密钥加密，与房间状态同一 keyspace）：
 /// 固定时写入记录，取消固定时删掉记录。
 pub(crate) fn persist_room_pinned(app: &App, room_id: &[u8; 32]) -> Result<(), String> {

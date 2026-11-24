@@ -18,6 +18,10 @@ const LOGIN_VERIFIER_INFO_LABEL: &[u8] = b"nyarl-login-verifier-v3";
 const LOGIN_PASSPHRASE_FACTOR_INFO_LABEL: &[u8] = b"nyarl-login-passphrase-factor-v1";
 const LOGIN_DEVICE_BOUND_SEED_INFO_LABEL: &[u8] = b"nyarl-login-device-bound-seed-v1";
 const ROOM_TRANSPORT_POLICY_INFO_LABEL: &[u8] = b"nyarl-room-transport-policy-v1";
+/// 房间历史消息密钥派生标签（v4：派生源是房间的 `PqRoomKey`）
+pub const HISTORY_KEY_INFO_LABEL: &[u8] = b"nyarl-history-v4";
+/// 房间历史条目 MAC 密钥派生标签
+pub const HISTORY_MAC_INFO_LABEL: &[u8] = b"nyarl-history-v4-mac";
 const LEGACY_CONFIG_KEY_INFO_PREFIX: &[u8] = b"nyarl-config-v4:";
 const CONFIG_STORAGE_KEY_INFO_PREFIX: &[u8] = b"nyarl-config-storage-key-v1:";
 
@@ -248,7 +252,51 @@ pub(crate) fn derive_room_transport_policy_key(
     Ok(policy_key)
 }
 
-/// `派生传输层加密密钥：BLAKE2b(shared_secret` || "nyarl-transport-v1")
+/// 派生某房间某代次的 32 字节历史消息密钥
+///
+/// info = `HISTORY_KEY_INFO_LABEL` || room_id || generation_le
+///
+/// 派生源是该房间自己的 `PqRoomKey`，与全局 `data_key` 无关：拿不到房间密钥
+/// 就推不出该房间的历史密钥。代次进 info，轮换后的新密钥与旧代次互不可推。
+///
+/// # Errors
+///
+/// 当 HKDF 扩展失败时返回 `PqcError`。
+pub fn derive_history_key(
+    room_key: &[u8; 32],
+    room_id: &[u8; 32],
+    generation: u32,
+) -> Result<Zeroizing<[u8; 32]>, PqcError> {
+    let mut info = Vec::with_capacity(
+        HISTORY_KEY_INFO_LABEL
+            .len()
+            .saturating_add(room_id.len())
+            .saturating_add(4),
+    );
+    info.extend_from_slice(HISTORY_KEY_INFO_LABEL);
+    info.extend_from_slice(room_id);
+    info.extend_from_slice(&generation.to_le_bytes());
+
+    let mut history_key = Zeroizing::new([0u8; 32]);
+    hkdf_expand_into(room_key, &info, history_key.as_mut())?;
+    Ok(history_key)
+}
+
+/// 从历史消息密钥派生该代次的条目 MAC 密钥
+///
+/// 历史条目的 AEAD（`dryoc` 的 XChaCha20-Poly1305 封装）没有 AAD 参数，按仓库
+/// 既有传输层做法改为 encrypt-then-MAC：MAC 密钥与加密密钥同源但域分离。
+///
+/// # Errors
+///
+/// 当 HKDF 扩展失败时返回 `PqcError`。
+pub fn derive_history_mac_key(history_key: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, PqcError> {
+    let mut mac_key = Zeroizing::new([0u8; 32]);
+    hkdf_expand_into(history_key, HISTORY_MAC_INFO_LABEL, mac_key.as_mut())?;
+    Ok(mac_key)
+}
+
+/// 派生传输层加密密钥：`BLAKE2b(shared_secret || "nyarl-transport-v1")`
 ///
 /// 用于 TCP/Tor 传输层的 XChaCha20-Poly1305 加密
 ///
@@ -373,6 +421,28 @@ mod tests {
 
         assert_eq!(*key_a, *key_b);
         assert_ne!(*key_a, *key_c);
+    }
+
+    #[test]
+    fn history_key_is_room_and_generation_scoped() {
+        let room_key_a = [0x11u8; 32];
+        let room_key_b = [0x12u8; 32];
+        let room_a = [0xA1u8; 32];
+        let room_b = [0xB2u8; 32];
+
+        let key_a0 = derive_history_key(&room_key_a, &room_a, 0).unwrap();
+        let key_a1 = derive_history_key(&room_key_a, &room_a, 1).unwrap();
+        let key_b0 = derive_history_key(&room_key_b, &room_a, 0).unwrap();
+        let key_a0_other_room = derive_history_key(&room_key_a, &room_b, 0).unwrap();
+
+        assert_ne!(*key_a0, *key_a1, "同一房间不同代次必须不同密钥");
+        assert_ne!(*key_a0, *key_b0, "不同房间密钥必须推出不同历史密钥");
+        assert_ne!(*key_a0, *key_a0_other_room, "房间号必须进派生上下文");
+
+        let mac_a = derive_history_mac_key(&key_a0).unwrap();
+        let mac_b = derive_history_mac_key(&key_a1).unwrap();
+        assert_ne!(*mac_a, *key_a0, "MAC 密钥必须与加密密钥域分离");
+        assert_ne!(*mac_a, *mac_b);
     }
 
     #[test]

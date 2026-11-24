@@ -273,6 +273,19 @@ pub fn handle_key_event(app: &mut App, tui: &mut TuiState, key: KeyEvent) -> boo
                                 let name = name.clone();
                                 app.room.rooms.remove(idx);
                                 app.room.room_keys.remove(&rid);
+                                // 丢本地密钥派生源：删掉落盘的房间状态（含 PqRoomKey 与代记录），
+                                // 否则重启后会被重新加载，历史又变得可解密。
+                                if let Some(storage) = app.storage.as_ref() {
+                                    let db_key = format!("room:state:{}", hex::encode(rid));
+                                    _ = crate::store::storage::AppStorage::ks_write(
+                                        &storage.db,
+                                        &storage.rooms_ks,
+                                        |tx, ks| {
+                                            tx.remove(ks, db_key.as_bytes());
+                                            Ok(())
+                                        },
+                                    );
+                                }
                                 app.room.selected_room = if app.room.rooms.is_empty() {
                                     None
                                 } else {

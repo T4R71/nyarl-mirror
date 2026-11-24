@@ -268,8 +268,22 @@ pub fn record_room_message(app: &mut App, room_id: &[u8; 32], msg: &Message, rem
     let Some(storage) = app.storage.as_ref() else {
         return;
     };
-    if let Err(e) = crate::store::history::append_message(storage, msg, room_id) {
+    // 历史密钥派生源是该房间自己的 PqRoomKey（当前代 + 保留代），与 data_key 无关。
+    let keys = crate::app::helpers::room_history_keys(app, room_id);
+    if let Err(e) = crate::store::history::append_message(storage, msg, room_id, &keys) {
         crate::dlog!("[history] room append failed: {:?}", e);
+        app.add_msg(
+            MsgDir::System,
+            "",
+            &format!(
+                "房间 {} 的历史消息未写入（房间密钥不可用）: {e}",
+                hex::encode(room_id)
+            ),
+        );
+    }
+    // 旧格式条目迁移失败只提示一次
+    if let Some(notice) = crate::store::history::take_history_notice() {
+        app.add_msg(MsgDir::System, "", &notice);
     }
 }
 
@@ -584,7 +598,10 @@ mod tests {
     }
 
     fn history(app: &App, room_id: &[u8; 32]) -> Vec<Message> {
-        crate::store::history::load_room_messages(&storage_of(app), room_id).expect("load history")
+        let keys = crate::app::helpers::room_history_keys(app, room_id);
+        crate::store::history::load_room_messages(&storage_of(app), room_id, &keys)
+            .expect("load history")
+            .messages
     }
 
     fn msg(text: &str) -> Message {
@@ -606,6 +623,13 @@ mod tests {
         let pq_key = sender.pq_room_key_bytes().expect("pq key");
         receiver.install_initial_pq_room_key(pq_key);
         (sender, receiver)
+    }
+
+    /// 给房间装一份真实 PqRoomKey：历史密钥现在只由房间密钥派生，
+    /// 没有它就不写历史（也不退回 data_key）。
+    fn install_room_key(app: &mut App, room_id: [u8; 32]) {
+        let (_sender, receiver) = mls_pair(room_id);
+        app.room.room_keys.insert(room_id, receiver);
     }
 
     #[test]
@@ -649,6 +673,7 @@ mod tests {
         let mut fixture = fixture();
         let room_id = [0x22u8; 32];
         select_room(&mut fixture.app, room_id, "pinned-room");
+        install_room_key(&mut fixture.app, room_id);
 
         record_room_message(&mut fixture.app, &room_id, &msg("before-pin"), true);
         assert!(history(&fixture.app, &room_id).is_empty());
@@ -688,6 +713,7 @@ mod tests {
         let mut fixture = fixture();
         let room_id = [0x23u8; 32];
         select_room(&mut fixture.app, room_id, "unpin-room");
+        install_room_key(&mut fixture.app, room_id);
 
         set_room_pinned(&mut fixture.app, "", true);
         record_room_message(&mut fixture.app, &room_id, &msg("m1"), true);
@@ -778,6 +804,7 @@ mod tests {
         let mut fixture = fixture();
         let room_id = [0x26u8; 32];
         select_room(&mut fixture.app, room_id, "cmd-room");
+        install_room_key(&mut fixture.app, room_id);
         let mut tui = crate::ui::term::TuiState::new();
 
         let prefix = hex::encode(room_id);
