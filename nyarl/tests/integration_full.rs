@@ -223,12 +223,6 @@ async fn manager_uses_pinned_tls_and_authorized_room_creation() {
     let temp = tempfile::tempdir().expect("create integration tempdir");
     let root = temp.path();
     let manager_port = available_manager_port().expect("reserve test ports");
-    let config_path = root.join("nyarl.conf");
-    std::fs::write(
-        &config_path,
-        format!("mode = \"relay-server\"\nport = {manager_port}\n"),
-    )
-    .expect("write relay config");
 
     let tls_identity = TlsCertIdentity::load_or_generate(
         root.join("relay-manager-data/tls-cert.der"),
@@ -270,7 +264,6 @@ async fn manager_uses_pinned_tls_and_authorized_room_creation() {
         // relay 二进制的监听端口只认 --port；配置文件里的 port 它不读。
         .arg("--port")
         .arg(manager_port.to_string())
-        .env("NYARL_CONF", &config_path)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(stderr));

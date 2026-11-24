@@ -1,13 +1,12 @@
 use crate::app::App;
-use crate::ui::clickable_list::ClickableList;
 use crate::ui::l10n;
 use crate::ui::term::TuiState;
 use crate::ui::theme;
 
 use ratatui::{
     layout::Rect,
-    style::Style,
-    text::Span,
+    style::{Modifier, Style},
+    text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
     Frame,
 };
@@ -41,7 +40,19 @@ fn render_step_lang(f: &mut Frame, area: Rect, _app: &mut App, tui: &mut TuiStat
     } else {
         0
     };
-    ClickableList::render_with_prefix(f, inner, &items, sel, true, "▶ ");
+    let hl = Style::default()
+        .fg(theme::ACCENT_GLOW)
+        .add_modifier(Modifier::BOLD | Modifier::REVERSED);
+    let normal = Style::default().fg(theme::TEXT_PRIMARY);
+    let lines: Vec<Line> = items
+        .iter()
+        .enumerate()
+        .map(|(i, text)| {
+            let style = if i == sel { hl } else { normal };
+            Line::from(Span::styled(format!("▶ {text}"), style))
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), inner);
 
     // 底部提示
     let hint_area = Rect::new(
@@ -175,33 +186,6 @@ fn render_step_confirm(f: &mut Frame, area: Rect, app: &mut App, _tui: &mut TuiS
             .style(Style::default().fg(theme::TEXT_PRIMARY)),
         area,
     );
-}
-
-/// 处理鼠标点击事件
-pub fn handle_onboarding_mouse(
-    _app: &mut App,
-    tui: &mut TuiState,
-    column: u16,
-    row: u16,
-    term_width: u16,
-    term_height: u16,
-) -> bool {
-    // 全屏区域
-    let area = Rect::new(0, 0, term_width, term_height);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(format!(" {} ", l10n::tr("onboarding_title")))
-        .style(Style::default().bg(theme::BG_SURFACE));
-    let inner = block.inner(area);
-
-    if tui.onboarding.onboarding_step == 1 {
-        let items: Vec<String> = vec!["中文".to_owned(), "English".to_owned()];
-        if let Some(idx) = ClickableList::hit_test_with_prefix(column, row, inner, &items, "▶ ") {
-            tui.onboarding.onboarding_lang_choice = if idx == 1 { 2 } else { 1 };
-            return true;
-        }
-    }
-    false
 }
 
 /// 处理按键事件（KeyCode）

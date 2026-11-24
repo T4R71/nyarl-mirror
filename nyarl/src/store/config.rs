@@ -3,7 +3,6 @@ use crate::store::storage::AppStorage;
 use crate::store::container::PersistMode;
 use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -27,15 +26,6 @@ pub fn init_db(storage: Arc<AppStorage>) {
 
 pub fn get_db() -> Option<&'static Arc<AppStorage>> {
     GLOBAL_DB.get()
-}
-
-const CONF_FILE: &str = "nyarl.conf";
-
-/// 设置实例名（多实例测试用），影响配置文件路径
-static INSTANCE_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-
-pub fn set_instance_name(name: &str) {
-    _ = INSTANCE_NAME.set(name.to_owned());
 }
 
 /// 运行时压缩配置（全局，供 network 层读取）
@@ -478,24 +468,6 @@ impl AppConfig {
     }
 
     pub fn load() -> Self {
-        // 优先尝试未加密配置文件（无需解锁，支持 relay-server 等模式）。
-        let path = Self::path();
-        match std::fs::read_to_string(&path) {
-            Ok(data) => match parse_plain_config(&data) {
-                Ok(cfg) => {
-                    Self::sync_globals(&cfg);
-                    return cfg;
-                }
-                Err(error) => {
-                    eprintln!("[Config] failed to parse {}: {error}", path.display());
-                }
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                eprintln!("[Config] failed to read {}: {error}", path.display());
-            }
-        }
-
         if !crate::auth::passphrase::is_unlocked() {
             return Self::default();
         }
@@ -571,44 +543,9 @@ impl AppConfig {
         }
     }
 
-    fn path() -> PathBuf {
-        // 环境变量 NYARL_CONF 覆盖配置文件路径
-        if let Ok(env_path) = std::env::var("NYARL_CONF") {
-            if !env_path.is_empty() {
-                return PathBuf::from(env_path);
-            }
-        }
-        let base = std::env::current_exe()
-            .unwrap_or_default()
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("."))
-            .to_path_buf();
-        match INSTANCE_NAME.get() {
-            Some(name) if !name.is_empty() => base.join(format!("nyarl-{name}.conf")),
-            _ => {
-                let executable_config = base.join(CONF_FILE);
-                if executable_config.exists() {
-                    executable_config
-                } else {
-                    std::env::current_dir()
-                        .unwrap_or_else(|_| PathBuf::from("."))
-                        .join(CONF_FILE)
-                }
-            }
-        }
-    }
-
     pub fn set_last_invite_ip(&mut self, ip: &str) {
         ip.clone_into(&mut self.last_invite_ip);
         self.save();
-    }
-}
-
-fn parse_plain_config(data: &str) -> Result<AppConfig, String> {
-    match serde_json::from_str(data) {
-        Ok(config) => Ok(config),
-        Err(json_error) => toml::from_str(data)
-            .map_err(|toml_error| format!("JSON error: {json_error}; TOML error: {toml_error}")),
     }
 }
 
@@ -852,32 +789,6 @@ mod plain_config_tests {
             username: "strict-user".into(),
             ..AppConfig::default()
         }
-    }
-
-    #[test]
-    fn parses_json_config() {
-        let config = parse_plain_config(r#"{"mode":"relay-server","port":50100}"#).unwrap();
-
-        assert_eq!(config.mode, "relay-server");
-        assert_eq!(config.port, 50100);
-        assert_eq!(config.download_dir, "downloads");
-    }
-
-    #[test]
-    fn parses_toml_config() {
-        let config = parse_plain_config("mode = \"relay-server\"\nport = 50100\n").unwrap();
-
-        assert_eq!(config.mode, "relay-server");
-        assert_eq!(config.port, 50100);
-        assert!(config.compression);
-    }
-
-    #[test]
-    fn reports_both_parser_errors() {
-        let error = parse_plain_config("mode = [").unwrap_err();
-
-        assert!(error.contains("JSON error:"));
-        assert!(error.contains("TOML error:"));
     }
 
     #[test]

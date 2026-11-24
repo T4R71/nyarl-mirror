@@ -1,6 +1,5 @@
 use crate::app::App;
 use crate::store::config::AppConfig;
-use crate::ui::clickable_list::ClickableList;
 use crate::ui::l10n;
 use crate::ui::term::state::TuiState;
 use crate::ui::theme;
@@ -12,6 +11,56 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
     Frame,
 };
+
+/// 渲染选项列表：每项一行，选中项高亮
+fn render_list_rows(f: &mut Frame, inner: Rect, items: &[String], selected: usize, focused: bool) {
+    let hl = Style::default()
+        .fg(theme::ACCENT_GLOW)
+        .add_modifier(Modifier::BOLD | Modifier::REVERSED);
+    let normal = Style::default().fg(theme::TEXT_PRIMARY);
+
+    let lines: Vec<Line> = items
+        .iter()
+        .enumerate()
+        .map(|(i, text)| {
+            let style = if focused && i == selected { hl } else { normal };
+            Line::from(Span::styled(format!("  {text}"), style))
+        })
+        .collect();
+
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// 渲染选项列表，跳过空字符串项（空字符串渲染为空行但不可选中）
+fn render_list_rows_skip_empty(
+    f: &mut Frame,
+    inner: Rect,
+    items: &[String],
+    selected: usize,
+    focused: bool,
+) {
+    let hl = Style::default()
+        .fg(theme::ACCENT_GLOW)
+        .add_modifier(Modifier::BOLD | Modifier::REVERSED);
+    let normal = Style::default().fg(theme::TEXT_PRIMARY);
+
+    let mut visible_idx = 0usize;
+    let lines: Vec<Line> = items
+        .iter()
+        .map(|text| {
+            if text.is_empty() {
+                Line::from(Span::raw(""))
+            } else {
+                let is_selected = focused && visible_idx == selected;
+                visible_idx = visible_idx.saturating_add(1);
+                let style = if is_selected { hl } else { normal };
+                Line::from(Span::styled(format!("  {text}"), style))
+            }
+        })
+        .collect();
+
+    f.render_widget(Paragraph::new(lines), inner);
+}
 
 /// Helper to create a centered popup area
 fn popup_area(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
@@ -235,7 +284,7 @@ pub fn render_settings_inline(
         format!("{} {}", l10n::tr("settings_download_dir"), download_str),
         format!("{} {}", l10n::tr("settings_storage_dir"), storage_str),
     ];
-    ClickableList::render(f, inner, &items, tui.dialogs.settings_edit_field, focused);
+    render_list_rows(f, inner, &items, tui.dialogs.settings_edit_field, focused);
 
     // F5 提示
     let hint_y = inner
@@ -355,7 +404,7 @@ pub fn render_create_room_inline(
         inner.height.saturating_sub(5),
     );
     let list_focused = focused && tui.room_form.create_room_focus != 0;
-    ClickableList::render_skip_empty(
+    render_list_rows_skip_empty(
         f,
         list_area,
         &list_items,
@@ -448,7 +497,7 @@ pub fn render_join_room_inline(
         inner.height.saturating_sub(5),
     );
     let list_focused = focused && tui.room_form.join_room_focus != 0;
-    ClickableList::render_skip_empty(
+    render_list_rows_skip_empty(
         f,
         list_area,
         &list_items,
@@ -525,7 +574,7 @@ pub fn render_connect_inline(
         inner.height.saturating_sub(4),
     );
     let list_focused = focused && tui.dialogs.connect_focus != 0;
-    ClickableList::render_skip_empty(
+    render_list_rows_skip_empty(
         f,
         list_area,
         &list_items,
@@ -793,7 +842,7 @@ pub fn render_room_file_list_inline(
             inner.width,
             inner.height.saturating_sub(2),
         );
-        ClickableList::render(
+        render_list_rows(
             f,
             list_inner,
             &items,

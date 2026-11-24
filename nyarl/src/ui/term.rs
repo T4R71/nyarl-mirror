@@ -1,6 +1,5 @@
 pub mod input;
 pub mod layout;
-pub mod mouse;
 pub mod remote;
 pub mod state;
 
@@ -81,82 +80,6 @@ pub fn handle_terminal_paste(app: &mut App, tui: &mut TuiState, text: &str) {
     }
 }
 
-/// 收取聊天子窗口 IPC 队列里的消息并分派
-pub fn poll_chat_ipc(app: &mut App, tui: &mut TuiState) {
-    let mut messages: Vec<(String, String)> = Vec::new();
-    if let Some(ipc) = app.ipc_server.as_ref() {
-        let mut queue = ipc.message_queue.lock();
-        while !queue.is_empty() {
-            messages.push(queue.remove(0));
-        }
-    }
-    for (target, text) in messages {
-        if let Some(action) = text.strip_prefix("__toolbar__") {
-            if target.len() == 64 {
-                if let Ok(bytes) = hex::decode(&target) {
-                    if bytes.len() == 32 {
-                        let mut rid = [0u8; 32];
-                        rid.copy_from_slice(&bytes);
-                        match action {
-                            "invite" => {
-                                if let Some(idx) = app.room.rooms.iter().position(|(r, _)| *r == rid) {
-                                    app.room.selected_room = Some(idx);
-                                    crate::service::room::generate_room_invite(app);
-                                }
-                            }
-                            "file" => {
-                                tui.dialogs.show_file_input = true;
-                            }
-                            "room_files" => {
-                                if let Some(idx) = app.room.rooms.iter().position(|(r, _)| *r == rid) {
-                                    app.room.selected_room = Some(idx);
-                                    crate::service::file::list_room_files(app);
-                                }
-                            }
-                            "room_settings" => {
-                                tui.dialogs.show_room_settings = true;
-                            }
-                            "settings" => {
-                                tui.dialogs.connect_use_tor =
-                                    crate::store::config::AppConfig::load().use_tor;
-                                tui.dialogs.show_settings = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            } else {
-                match action {
-                    "file" => {
-                        tui.dialogs.show_file_input = true;
-                    }
-                    "safety" => {
-                        tui.dialogs.show_safety_popup = true;
-                    }
-                    "settings" => {
-                        tui.dialogs.connect_use_tor = crate::store::config::AppConfig::load().use_tor;
-                        tui.dialogs.show_settings = true;
-                    }
-                    _ => {}
-                }
-            }
-        } else if target.len() == 64 {
-            if let Ok(bytes) = hex::decode(&target) {
-                if bytes.len() == 32 {
-                    let mut rid = [0u8; 32];
-                    rid.copy_from_slice(&bytes);
-                    if let Some(idx) = app.room.rooms.iter().position(|(r, _)| *r == rid) {
-                        app.room.selected_room = Some(idx);
-                        crate::service::room::send_room_msg(app, &text);
-                    }
-                }
-            }
-        } else if let Some(ref tx) = app.net.user_tx {
-            _ = tx.send(crate::network::node::UserMsg::Text(text));
-        }
-    }
-}
-
 /// 把 `app.ui.room_file_list_json` 解析进房间文件列表面板
 pub fn sync_file_list(app: &mut App, tui: &mut TuiState) {
     if !app.ui.room_file_list_json.is_empty() && !tui.dialogs.show_room_file_list {
@@ -196,11 +119,7 @@ pub fn copy_pending_clipboard(app: &mut App) {
 pub fn run_tui(app: &mut App, tui: &mut TuiState) -> Result<(), io::Error> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(
-        stdout,
-        EnterAlternateScreen,
-        crossterm::event::EnableMouseCapture
-    )?;
+    execute!(stdout, EnterAlternateScreen)?;
     execute!(stdout, EnableBracketedPaste)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
@@ -224,9 +143,6 @@ pub fn run_tui(app: &mut App, tui: &mut TuiState) -> Result<(), io::Error> {
         sync_file_list(app, tui);
 
         terminal.draw(|f| layout::render_ui(f, app, tui))?;
-
-        // IPC message queue polling
-        poll_chat_ipc(app, tui);
 
         // 自动复制邀请码到系统剪贴板
         copy_pending_clipboard(app);
@@ -255,26 +171,6 @@ pub fn run_tui(app: &mut App, tui: &mut TuiState) -> Result<(), io::Error> {
                         break;
                     }
                 }
-                Event::Mouse(mouse) => {
-                    crate::dlog!(
-                        "[TUI] Mouse event kind={:?} col={} row={}",
-                        mouse.kind,
-                        mouse.column,
-                        mouse.row
-                    );
-                    tui.needs_redraw = true;
-                    if mouse::handle_mouse_event(
-                        app,
-                        tui,
-                        mouse.kind,
-                        mouse.column,
-                        mouse.row,
-                        terminal.size()?.width,
-                        terminal.size()?.height,
-                    ) {
-                        tui.needs_redraw = true;
-                    }
-                }
                 Event::Paste(text) => {
                     handle_terminal_paste(app, tui, &text);
                 }
@@ -290,8 +186,7 @@ pub fn run_tui(app: &mut App, tui: &mut TuiState) -> Result<(), io::Error> {
     execute!(
         terminal.backend_mut(),
         DisableBracketedPaste,
-        LeaveAlternateScreen,
-        crossterm::event::DisableMouseCapture
+        LeaveAlternateScreen
     )?;
     terminal.show_cursor()?;
 

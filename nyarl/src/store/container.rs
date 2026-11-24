@@ -3,24 +3,30 @@
 //! ## 文件布局
 //!
 //! ```text
-//! [0, 320)      定长头部
-//!   [0]           flags         bit0=口令档案已建立  bit1=设备因子已建立
-//!   [1, 17)       salt          16 字节，口令派生用
-//!   [17, 49)      verifier      32 字节，口令校验值（Argon2id → HKDF）
-//!   [49, 51)      device_len    设备因子密封块长度
-//!   [51, 320)     device_area   密封块（TPM 输出，不透明）+ 随机填充
-//! [320, ...)     定长页日志，每页 4096 字节
+//! [0, 512)       定长头部
+//!   [0]           flags         bit0=真库密钥槽已建立  bit1=设备因子已建立
+//!   [1, 49)       槽 A（真库）  16 字节 salt + 32 字节 verifier
+//!   [49, 97)      槽 B（假库）  同上
+//!   [97, 99)      device_len    设备因子密封块长度
+//!   [99, 512)     device_area   密封块（TPM 输出，不透明）+ 随机填充
+//! [512, ...)     定长页日志，每页 4096 字节
 //! ```
 //!
-//! 头部没有魔数、没有零区：salt / verifier / device_area 全部是随机字节，
-//! 档案是否存在只由 flags 的一位表示，因此不带口令时看到的就是 320 字节随机
-//! 数据。
+//! 两个密钥槽等长、建库时都预分配：未使用的槽是 48 字节 CSPRNG 随机，已使用
+//! 的槽是随机 salt 加 HKDF 输出的 verifier，二者在字节层面同分布，也没有任何
+//! 一位表示「这个槽被用了」。所以文件本身看不出存在几个库、更看不出哪个是真
+//! 库；`/duress set` 只把槽 B 的 48 字节从随机换成一枚新的随机 salt 加新
+//! verifier，文件长度与其余字节完全不变。头部没有魔数、没有零区。
+//!
+//! 旧版头部（v1，320 字节单槽）在打开时按文件长度识别并升级到本版：页内容
+//! 原样平移到新偏移（页号不变，所以不需要任何区密钥），临时文件 + 原子替换。
 //!
 //! ## 页
 //!
 //! 每页恰好 4096 字节 = `XChaCha20-Poly1305(page_key, 4056 字节明文)`，密文
-//! 前 24 字节是随机 nonce。页密钥由**区密钥 + 区标识 + 页号**经 HKDF-SHA256
-//! 派生：
+//! 前 24 字节是随机 nonce。区标识 0 = 设备区、1 = 真库区、2 = 假库区；同一条
+//! 页日志上两个库的页交错存放，页的区标识在 AEAD 明文里，不看密钥无法把页归
+//! 到某个库。页密钥由**区密钥 + 区标识 + 页号**经 HKDF-SHA256 派生：
 //!
 //! ```text
 //! page_key = HKDF(region_key, "nyarl-container-page-v1" || region || page_no)
@@ -64,11 +70,16 @@
 //!
 //! ```text
 //! device_secret ──HKDF("nyarl-container-auth-region-v1")────→ 设备区密钥（键空间 0）
-//! base_key ──────HKDF("nyarl-container-data-region-v1")────→ 口令区密钥（键空间 1..5）
+//! 真库 base_key ──HKDF("nyarl-container-data-region-v1")────→ 真库区密钥（区 1，键空间 1..5）
+//! 假库 base_key ──HKDF("nyarl-container-data-region-duress-v1")→ 假库区密钥（区 2，键空间 1..5）
 //! 区密钥 ────────HKDF("nyarl-container-key-index-v1"||space)→ 键索引密钥
 //! 区密钥+区+页号 ─HKDF("nyarl-container-page-v1")──────────→ 页密钥
 //! key_tag = HKDF(键索引密钥, "nyarl-container-key-tag-v1" || 明文键名)
 //! ```
+//!
+//! 键空间 1..=5 属于「当前解锁的那一个库」：登录时判定命中的是哪个槽，内存
+//! 里记下活动槽（仅内存，不落盘），此后该进程内的读写只走对应区。调用方（业务
+//! 代码）看不到任何「真库 / 假库」分支。
 //!
 //! `base_key` 是现有登录路径的 Argon2id 输出（64 MiB / 6 迭代 / 1 lane，沿用
 //! `auth::passphrase` 的参数）。设备区与口令区各自独立派生，互不可推——
@@ -76,10 +87,11 @@
 //!
 //! ## 崩溃恢复
 //!
-//! 打开时顺序扫描页：页号连续、每页独立认证。末页认证失败（写到一半掉电）
-//! 就把它连同之后的内容截掉，恢复到最后一条完整记录；中间页认证失败按损坏
-//! 处理并拒绝打开，不静默丢数据。缺区密钥时该区页被跳过并计入
-//! `opaque_pages`（不截断、不猜测内容），解锁后重扫补齐。
+//! 打开时顺序扫描页：页号连续、每页独立认证。解不开的页（另一个库的页、缺区密钥、
+//! 或真的损坏）一律跳过并计入 `opaque_pages`：不截断、不猜测——它完全可能正是
+//! 另一个库的最后一条记录，截了就丢数据。解锁后重扫，本区的记录全部补齐。
+//! 代价是两个库共处一个页日志时，无法区分「这一页是另一个库的」与「这一页是我
+//! 自己的、但位翻转了」，所以本区内的静默损坏也会被当作无关页跳过。
 
 use crate::crypto::kdf;
 use crate::crypto::sealed_box;
@@ -104,7 +116,17 @@ pub const CONTAINER_FILE_NAME: &str = "vault.dat";
 /// 页大小（含 nonce 与认证标签）。
 pub const PAGE_SIZE: usize = 4096;
 /// 头部长度。
-pub const HEADER_LEN: usize = 320;
+pub const HEADER_LEN: usize = 512;
+
+/// 旧版（单密钥槽）头部长度：仅在打开旧文件时用于识别布局。
+const HEADER_LEN_V1: usize = 320;
+
+/// 密钥槽数量：0 = 真库、1 = 假库。两槽等长、建库时全部预分配。
+const SLOT_COUNT: usize = 2;
+/// 真库槽下标。
+pub const SLOT_REAL: usize = 0;
+/// 假库槽下标。
+pub const SLOT_DURESS: usize = 1;
 
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
@@ -112,19 +134,32 @@ const PAGE_PLAIN: usize = PAGE_SIZE - NONCE_LEN - TAG_LEN;
 const PAGE_HDR: usize = 20;
 const PAGE_DATA: usize = PAGE_PLAIN - PAGE_HDR;
 
-const SALT_LEN: usize = 16;
-const VERIFIER_LEN: usize = 32;
+/// 密钥槽里 salt 的长度。
+pub const SALT_LEN: usize = 16;
+/// 密钥槽里口令校验值的长度。
+pub const VERIFIER_LEN: usize = 32;
+const SLOT_LEN: usize = SALT_LEN + VERIFIER_LEN;
 const SEALED_DEVICE_LEN: usize = 256;
+/// 头部里设备因子长度字段的位置（两个密钥槽之后）。
+const DEVICE_LEN_OFFSET: usize = 1 + SLOT_COUNT * SLOT_LEN;
 /// 头部里设备因子占用区（长度字段之后到文件头末尾）：密封块占前一段，其余随机。
-const DEVICE_AREA_LEN: usize = HEADER_LEN - (1 + SALT_LEN + VERIFIER_LEN + 2);
+const DEVICE_AREA_LEN: usize = HEADER_LEN - (DEVICE_LEN_OFFSET + 2);
 const FLAG_PROFILE: u8 = 1 << 0;
 const FLAG_DEVICE: u8 = 1 << 1;
+
+/// 区标识：设备区（登录前可读的认证键空间）。
+const REGION_AUTH: u8 = 0;
+/// 区标识：真库。
+const REGION_REAL: u8 = 1;
+/// 区标识：假库（可否认库）。
+const REGION_DURESS: u8 = 2;
 
 const LOG_PAGE_INFO: &[u8] = b"nyarl-container-page-v1";
 const KEY_INDEX_INFO: &[u8] = b"nyarl-container-key-index-v1";
 const KEY_TAG_INFO: &[u8] = b"nyarl-container-key-tag-v1";
 const AUTH_REGION_INFO: &[u8] = b"nyarl-container-auth-region-v1";
 const DATA_REGION_INFO: &[u8] = b"nyarl-container-data-region-v1";
+const DURESS_REGION_INFO: &[u8] = b"nyarl-container-data-region-duress-v1";
 const AUTH_FALLBACK_INFO: &[u8] = b"nyarl-container-auth-region-fallback-v1";
 const DATA_FALLBACK_INFO: &[u8] = b"nyarl-container-data-region-fallback-v1";
 
@@ -164,10 +199,63 @@ pub enum PersistMode {
     SyncAll,
 }
 
-#[derive(Debug)]
-struct Header {
+/// 一个密钥槽：口令派生用的 salt 加口令校验值。
+///
+/// 未使用的槽跟已使用的槽同形：salt 与 verifier 都是随机字节，没有任何位提示
+/// 「这个槽被用过」。
+#[derive(Debug, Clone, Copy)]
+struct KeySlot {
     salt: [u8; SALT_LEN],
     verifier: [u8; VERIFIER_LEN],
+}
+
+impl KeySlot {
+    fn random() -> Self {
+        let mut slot = Self {
+            salt: [0u8; SALT_LEN],
+            verifier: [0u8; VERIFIER_LEN],
+        };
+        slot.re_randomize();
+        slot
+    }
+
+    /// 把整个槽换成新的 CSPRNG 随机字节（建库预分配与 `/duress clear` 用）。
+    fn re_randomize(&mut self) {
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut self.salt);
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut self.verifier);
+    }
+
+    fn encode_into(&self, out: &mut [u8]) {
+        let Some(target) = out.get_mut(..SLOT_LEN) else {
+            return;
+        };
+        let (salt_part, verifier_part) = target.split_at_mut(SALT_LEN);
+        salt_part.copy_from_slice(&self.salt);
+        verifier_part.copy_from_slice(&self.verifier);
+    }
+
+    fn decode(raw: &[u8]) -> Result<Self, KvError> {
+        if raw.len() != SLOT_LEN {
+            return Err(KvError::new("container key slot is truncated"));
+        }
+        let mut salt = [0u8; SALT_LEN];
+        let mut verifier = [0u8; VERIFIER_LEN];
+        salt.copy_from_slice(
+            raw.get(..SALT_LEN)
+                .ok_or_else(|| KvError::new("container key slot salt is truncated"))?,
+        );
+        verifier.copy_from_slice(
+            raw.get(SALT_LEN..)
+                .ok_or_else(|| KvError::new("container key slot verifier is truncated"))?,
+        );
+        Ok(Self { salt, verifier })
+    }
+}
+
+#[derive(Debug)]
+struct Header {
+    /// 两个等长密钥槽：0 = 真库、1 = 假库。
+    slots: [KeySlot; SLOT_COUNT],
     /// 设备因子的密封块（长度由头部里的 u16 标明）。
     device_sealed: Vec<u8>,
     /// 设备因子占用区里没被密封块盖住的随机填充：让头部不出现可辨认的零区。
@@ -178,17 +266,12 @@ struct Header {
 
 impl Header {
     fn blank() -> Self {
-        let mut salt = [0u8; SALT_LEN];
-        let mut verifier = [0u8; VERIFIER_LEN];
         let mut device_pad = [0u8; DEVICE_AREA_LEN];
         let mut device_sealed = vec![0u8; SEALED_DEVICE_LEN];
-        rand::RngCore::fill_bytes(&mut rand::rng(), &mut salt);
-        rand::RngCore::fill_bytes(&mut rand::rng(), &mut verifier);
         rand::RngCore::fill_bytes(&mut rand::rng(), &mut device_pad);
         rand::RngCore::fill_bytes(&mut rand::rng(), &mut device_sealed);
         Self {
-            salt,
-            verifier,
+            slots: [KeySlot::random(), KeySlot::random()],
             device_sealed,
             device_pad,
             has_profile: false,
@@ -208,18 +291,17 @@ impl Header {
         if let Some(slot) = out.get_mut(0) {
             *slot = flags;
         }
-        if let Some(slot) = out.get_mut(1..1 + SALT_LEN) {
-            slot.copy_from_slice(&self.salt);
+        for (index, key_slot) in self.slots.iter().enumerate() {
+            let start = 1 + index * SLOT_LEN;
+            if let Some(target) = out.get_mut(start..start + SLOT_LEN) {
+                key_slot.encode_into(target);
+            }
         }
-        if let Some(slot) = out.get_mut(1 + SALT_LEN..1 + SALT_LEN + VERIFIER_LEN) {
-            slot.copy_from_slice(&self.verifier);
-        }
-        let device_start = 1 + SALT_LEN + VERIFIER_LEN;
         let stored = self.device_sealed.len().min(SEALED_DEVICE_LEN);
-        if let Some(slot) = out.get_mut(device_start..device_start + 2) {
+        if let Some(slot) = out.get_mut(DEVICE_LEN_OFFSET..DEVICE_LEN_OFFSET + 2) {
             slot.copy_from_slice(&u16::try_from(stored).unwrap_or(0).to_le_bytes());
         }
-        let bytes_start = device_start + 2;
+        let bytes_start = DEVICE_LEN_OFFSET + 2;
         if let Some(slot) = out.get_mut(bytes_start..HEADER_LEN) {
             slot.copy_from_slice(&self.device_pad);
             if let (Some(target), Some(source)) =
@@ -236,24 +318,21 @@ impl Header {
             return Err(KvError::new("container header has an invalid length"));
         }
         let flags = raw.first().copied().unwrap_or(0);
-        let mut salt = [0u8; SALT_LEN];
-        salt.copy_from_slice(
-            raw.get(1..1 + SALT_LEN)
-                .ok_or_else(|| KvError::new("container header salt is truncated"))?,
-        );
-        let mut verifier = [0u8; VERIFIER_LEN];
-        verifier.copy_from_slice(
-            raw.get(1 + SALT_LEN..1 + SALT_LEN + VERIFIER_LEN)
-                .ok_or_else(|| KvError::new("container header verifier is truncated"))?,
-        );
-        let device_start = 1 + SALT_LEN + VERIFIER_LEN;
+        let mut slots = [KeySlot::random(), KeySlot::random()];
+        for (index, key_slot) in slots.iter_mut().enumerate() {
+            let start = 1 + index * SLOT_LEN;
+            *key_slot = KeySlot::decode(
+                raw.get(start..start + SLOT_LEN)
+                    .ok_or_else(|| KvError::new("container key slot is truncated"))?,
+            )?;
+        }
         let device_len = raw
-            .get(device_start..device_start + 2)
+            .get(DEVICE_LEN_OFFSET..DEVICE_LEN_OFFSET + 2)
             .and_then(|bytes| bytes.try_into().ok())
             .map(u16::from_le_bytes)
             .ok_or_else(|| KvError::new("container header device length is truncated"))?;
         let stored = usize::from(device_len).min(SEALED_DEVICE_LEN);
-        let bytes_start = device_start + 2;
+        let bytes_start = DEVICE_LEN_OFFSET + 2;
         let area = raw
             .get(bytes_start..HEADER_LEN)
             .ok_or_else(|| KvError::new("container header device factor is truncated"))?;
@@ -264,8 +343,7 @@ impl Header {
             .ok_or_else(|| KvError::new("container header device factor is truncated"))?
             .to_vec();
         Ok(Self {
-            salt,
-            verifier,
+            slots,
             device_sealed,
             device_pad,
             has_profile: flags & FLAG_PROFILE != 0,
@@ -274,8 +352,118 @@ impl Header {
     }
 }
 
-fn region_of_space(space: u8) -> u8 {
-    u8::from(space != SPACE_AUTH)
+/// 旧版（v1）头部：只有一个密钥槽，偏移与新版不同。只在打开旧文件时解析一次，
+/// 随即升级到新版布局。
+struct LegacyHeader {
+    flags: u8,
+    slot: KeySlot,
+    device_sealed: Vec<u8>,
+}
+
+impl LegacyHeader {
+    fn decode(raw: &[u8]) -> Result<Self, KvError> {
+        if raw.len() != HEADER_LEN_V1 {
+            return Err(KvError::new("legacy container header has an invalid length"));
+        }
+        let flags = raw.first().copied().unwrap_or(0);
+        let slot = KeySlot::decode(
+            raw.get(1..1 + SLOT_LEN)
+                .ok_or_else(|| KvError::new("legacy container key slot is truncated"))?,
+        )?;
+        let device_len = raw
+            .get(1 + SLOT_LEN..1 + SLOT_LEN + 2)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(u16::from_le_bytes)
+            .ok_or_else(|| KvError::new("legacy container device length is truncated"))?;
+        let stored = usize::from(device_len).min(SEALED_DEVICE_LEN);
+        let area = raw
+            .get(1 + SLOT_LEN + 2..HEADER_LEN_V1)
+            .ok_or_else(|| KvError::new("legacy container device factor is truncated"))?;
+        let device_sealed = area
+            .get(..stored)
+            .ok_or_else(|| KvError::new("legacy container device factor is truncated"))?
+            .to_vec();
+        Ok(Self {
+            flags,
+            slot,
+            device_sealed,
+        })
+    }
+
+    /// 升级成新版头部：真库槽沿用旧值，假库槽与设备区填充保持 CSPRNG 随机。
+    fn upgrade(self) -> Header {
+        let mut header = Header::blank();
+        header.slots[SLOT_REAL] = self.slot;
+        header.device_sealed = self.device_sealed;
+        header.has_profile = self.flags & FLAG_PROFILE != 0;
+        header.has_device = self.flags & FLAG_DEVICE != 0;
+        header
+    }
+}
+
+/// 把旧版（320 字节单槽头部）容器升级到本版布局：页字节原样平移到新偏移。
+///
+/// 页号不变，所以这一步不需要任何区密钥，也不会改变任何页的密文。先写临时
+/// 文件再原子替换：中途失败时原文件原封不动。
+fn migrate_legacy_layout(path: &Path, len: u64, header: &Header) -> Result<(), KvError> {
+    let shift = (HEADER_LEN - HEADER_LEN_V1) as u64;
+    let temp_path = path.with_extension("dat.upgrade");
+    let result = (|| -> Result<(), KvError> {
+        let mut source = File::open(path)
+            .map_err(|error| KvError::new(format!("open container for upgrade: {error}")))?;
+        let mut target = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&temp_path)
+            .map_err(|error| KvError::new(format!("create upgrade file: {error}")))?;
+        target
+            .write_all(&header.encode())
+            .map_err(|error| KvError::new(format!("write upgrade header: {error}")))?;
+        let mut buffer = vec![0u8; 1 << 20];
+        let mut offset = HEADER_LEN_V1 as u64;
+        while offset < len {
+            let want = usize::try_from((len - offset).min(buffer.len() as u64))
+                .unwrap_or(buffer.len());
+            source
+                .seek(SeekFrom::Start(offset))
+                .map_err(|error| KvError::new(format!("seek legacy page: {error}")))?;
+            source
+                .read_exact(&mut buffer[..want])
+                .map_err(|error| KvError::new(format!("read legacy page: {error}")))?;
+            target
+                .seek(SeekFrom::Start(offset + shift))
+                .map_err(|error| KvError::new(format!("seek upgraded page: {error}")))?;
+            target
+                .write_all(&buffer[..want])
+                .map_err(|error| KvError::new(format!("write upgraded page: {error}")))?;
+            offset += want as u64;
+        }
+        target
+            .set_len(HEADER_LEN as u64 + (len - HEADER_LEN_V1 as u64))
+            .map_err(|error| KvError::new(format!("size upgrade file: {error}")))?;
+        target
+            .sync_all()
+            .map_err(|error| KvError::new(format!("sync upgrade file: {error}")))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+        return result;
+    }
+    std::fs::rename(&temp_path, path).map_err(|error| {
+        let _ = std::fs::remove_file(&temp_path);
+        KvError::new(format!("replace container with the upgraded layout: {error}"))
+    })
+}
+
+fn region_of_slot(slot: usize) -> u8 {
+    if slot == SLOT_DURESS {
+        REGION_DURESS
+    } else {
+        REGION_REAL
+    }
 }
 
 fn hkdf32(master: &[u8], info: &[u8]) -> Result<[u8; 32], KvError> {
@@ -364,11 +552,14 @@ struct Container {
     file: Option<File>,
     header: Header,
     auth_region_key: Option<Zeroizing<[u8; 32]>>,
+    /// 当前解锁的那个库的区密钥（只有真库与假库其中一个）。
     data_region_key: Option<Zeroizing<[u8; 32]>>,
+    /// 当前解锁的密钥槽：仅内存持有，不落盘、不影响任何文件字节。
+    active_slot: usize,
     spaces: Vec<BTreeMap<Vec<u8>, Vec<u8>>>,
     alive: Vec<bool>,
     page_count: u64,
-    /// 扫描时因缺区密钥跳过的页数。>0 表示索引可能不完整。
+    /// 扫描时解不开的页数（属于另一个库，或缺少区密钥）。>0 表示索引可能不完整。
     opaque_pages: u64,
     next_record_id: u32,
 }
@@ -392,7 +583,16 @@ impl Container {
             .metadata()
             .map_err(|error| KvError::new(format!("container metadata: {error}")))?
             .len();
-        let header = if len < HEADER_LEN as u64 {
+
+        // 布局识别：页日志长度减头部长度必须是页大小的整数倍，两个原版本的
+        // 头部长度相差 192，不可能同时成立。
+        let legacy_layout =
+            len >= HEADER_LEN_V1 as u64 && (len - HEADER_LEN_V1 as u64) % PAGE_SIZE as u64 == 0;
+        let current_layout =
+            len >= HEADER_LEN as u64 && (len - HEADER_LEN as u64) % PAGE_SIZE as u64 == 0;
+
+        let header = if len < HEADER_LEN_V1 as u64 {
+            // 新文件，或旧版头部没写完整： 按全新容器建头。
             let blank = Header::blank();
             let bytes = blank.encode();
             file.seek(SeekFrom::Start(0))
@@ -404,13 +604,32 @@ impl Container {
             file.sync_all()
                 .map_err(|error| KvError::new(format!("sync container header: {error}")))?;
             blank
-        } else {
+        } else if legacy_layout {
+            let mut raw = [0u8; HEADER_LEN_V1];
+            file.seek(SeekFrom::Start(0))
+                .map_err(|error| KvError::new(format!("seek legacy header: {error}")))?;
+            file.read_exact(&mut raw)
+                .map_err(|error| KvError::new(format!("read legacy header: {error}")))?;
+            let upgraded = LegacyHeader::decode(&raw)?.upgrade();
+            drop(file);
+            migrate_legacy_layout(path, len, &upgraded)?;
+            file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .map_err(|error| KvError::new(format!("reopen upgraded container: {error}")))?;
+            upgraded
+        } else if current_layout {
             let mut raw = [0u8; HEADER_LEN];
             file.seek(SeekFrom::Start(0))
                 .map_err(|error| KvError::new(format!("seek container header: {error}")))?;
             file.read_exact(&mut raw)
                 .map_err(|error| KvError::new(format!("read container header: {error}")))?;
             Header::decode(&raw)?
+        } else {
+            return Err(KvError::new(format!(
+                "container file has an invalid length: {len} bytes is neither a whole number of pages"
+            )));
         };
 
         let mut container = Self {
@@ -419,6 +638,7 @@ impl Container {
             header,
             auth_region_key: None,
             data_region_key: None,
+            active_slot: SLOT_REAL,
             spaces: (0..SPACE_COUNT).map(|_| BTreeMap::new()).collect(),
             alive: vec![true; SPACE_COUNT],
             page_count: 0,
@@ -466,8 +686,21 @@ impl Container {
         data_region_fallback()
     }
 
+    fn active_region(&self) -> u8 {
+        region_of_slot(self.active_slot)
+    }
+
+    /// 键空间属于哪个区：0 = 设备区，其余全部属于当前解锁的那个库。
+    fn region_of_space(&self, space: u8) -> u8 {
+        if space == SPACE_AUTH {
+            REGION_AUTH
+        } else {
+            self.active_region()
+        }
+    }
+
     fn effective_region_key(&self, region: u8) -> Option<Zeroizing<[u8; 32]>> {
-        if region == 0 {
+        if region == REGION_AUTH {
             if self.device_factor_lost() {
                 return None;
             }
@@ -478,18 +711,22 @@ impl Container {
             // 方交出的密钥；生产构建没有固定密钥退路。
             return auth_region_fallback();
         }
+        // 内存里只持有一个数据区密钥：未解锁的那个库页一律解不开。
+        if region != self.active_region() {
+            return None;
+        }
         self.effective_data_key()
     }
 
-    fn require_region_key(&self, region: u8, space: u8) -> Result<Zeroizing<[u8; 32]>, KvError> {
-        if region == 0 && self.device_factor_lost() {
+    fn require_region_key(&self, region: u8) -> Result<Zeroizing<[u8; 32]>, KvError> {
+        if region == REGION_AUTH && self.device_factor_lost() {
             return Err(KvError::new(
                 "container device factor is unavailable; the auth region cannot be read",
             ));
         }
         self.effective_region_key(region).ok_or_else(|| {
             KvError::new(format!(
-                "container region of keyspace {space} is locked (unlock the passphrase first)"
+                "container region {region} is locked (unlock the passphrase first)"
             ))
         })
     }
@@ -525,10 +762,6 @@ impl Container {
             None => return Ok(()),
         };
         let available = len.saturating_sub(HEADER_LEN as u64) / PAGE_SIZE as u64;
-        // 只有“本来能解开”的页才算损坏：头部声明了哪个因子却拿不到，就不能
-        // 把那个区的页当成损坏或可丢弃。
-        let strict = (!self.header.has_profile || self.effective_data_key().is_some())
-            && (!self.header.has_device || self.auth_region_key.is_some());
 
         let mut page_no = 0u64;
         let mut pending: Option<PendingRecord> = None;
@@ -542,16 +775,9 @@ impl Container {
             };
             let opened = self.open_page(&raw, page_no)?;
             let Some((header, fragment)) = opened else {
-                if strict {
-                    if page_no + 1 < available {
-                        return Err(KvError::new(format!(
-                            "container page {page_no} failed authentication (corruption before the last page)"
-                        )));
-                    }
-                    torn = true;
-                    break;
-                }
-                // 缺密钥：跳过本页，它所属的记录保持不完整、不会生效。
+                // 解不开的页：属于另一个库（本进程没拿那枚口令），或本来就缺区
+                // 密钥。两种情形在字节上不可区分，所以一律当不透明页跳过：不报
+                // 错、不截断、不猜测内容；它所属的记录保持不完整、不会生效。
                 self.opaque_pages += 1;
                 pending = None;
                 page_no += 1;
@@ -602,13 +828,17 @@ impl Container {
             page_no += 1;
         }
 
-        self.page_count = applied_pages;
-        if !torn && self.opaque_pages > 0 {
-            // 有跳过的页：物理末尾就是可续写位置，且不做截断。
+        if self.opaque_pages > 0 {
+            // 有解不开的页：物理末尾就是可续写位置，且绝不截断——那些字节可能
+            // 正是另一个库的最后一条记录。
             self.page_count = page_no;
+        } else {
+            self.page_count = applied_pages;
         }
 
-        if self.opaque_pages == 0 && torn {
+        if torn {
+            // 只读到了半页（open 已保证当前布局的文件长度是整页的整数倍，所以
+            // 这只能是扫描期间文件被截短）：收回到最后一个完整页。
             let wanted = HEADER_LEN as u64 + self.page_count * PAGE_SIZE as u64;
             if len > wanted {
                 if let Some(file) = self.file.as_mut() {
@@ -625,7 +855,7 @@ impl Container {
 
     /// 用任一条可用区密钥解一页；成功返回页头与片段数据。
     fn open_page(&self, raw: &[u8], page_no: u64) -> Result<Option<(PageHeader, Vec<u8>)>, KvError> {
-        for region in [0u8, 1u8] {
+        for region in [REGION_AUTH, self.active_region()] {
             let Some(region_key) = self.effective_region_key(region) else {
                 continue;
             };
@@ -715,8 +945,7 @@ impl Container {
 
     /// 把一区内的记录写成页（必要时切页）。
     fn append_record(&mut self, region: u8, record: &[u8]) -> Result<(), KvError> {
-        let space = if region == 0 { SPACE_AUTH } else { 1 };
-        let region_key = self.require_region_key(region, space)?;
+        let region_key = self.require_region_key(region)?;
         let record_id = self.next_record_id;
         self.next_record_id = self.next_record_id.wrapping_add(1);
         let total = u16::try_from(record.len().div_ceil(PAGE_DATA).max(1))
@@ -772,12 +1001,12 @@ impl Container {
             }
         }
 
-        // 一个事务可能同时落设备区与口令区，按区分成两条记录。
-        for region in [0u8, 1u8] {
+        // 一个事务可能同时落设备区与当前库所在区，按区分成两条记录。
+        for region in [REGION_AUTH, self.active_region()] {
             let mut encoded = Vec::new();
             let mut count = 0u16;
-            for op in ops.iter().filter(|op| region_of_space(op.space) == region) {
-                let region_key = self.require_region_key(region, op.space)?;
+            for op in ops.iter().filter(|op| self.region_of_space(op.space) == region) {
+                let region_key = self.require_region_key(region)?;
                 let index_key = key_index_key(&region_key, op.space)?;
                 let tag = key_tag(&index_key, &op.key)?;
                 let key_len = u16::try_from(op.key.len())
@@ -848,9 +1077,12 @@ impl Container {
 
     /// 活条目重写成新文件再原子替换；任何一步失败都保留原文件。
     ///
-    /// 只在两个区密钥都就绪时执行——缺密钥的区无法重写（页号绑进页密钥，
-    /// 也不能把旧页原样搬位置）。
+    /// 只要存在解不开的页就完全跳过：那些页很可能就是另一个库的全部数据，
+    /// 重写会把它们从文件里抹掉。宁可让本库的页日志长着，也不动别人的字节。
     fn compact(&mut self) -> Result<(), KvError> {
+        if self.opaque_pages > 0 {
+            return Ok(());
+        }
         let Some(auth_key) = self.auth_region_key.as_ref().map(|key| Zeroizing::new(**key)) else {
             return Ok(());
         };
@@ -875,12 +1107,14 @@ impl Container {
 
         let temp_path = self.path.with_extension("dat.compact");
         let header_bytes = self.header.encode();
+        let data_region = self.active_region();
         let rebuilt = Self::write_compacted(
             &temp_path,
             &header_bytes,
             &self.spaces,
             &auth_key,
             &data_key,
+            data_region,
         );
         if rebuilt.is_err() {
             let _ = std::fs::remove_file(&temp_path);
@@ -906,6 +1140,7 @@ impl Container {
         spaces: &[BTreeMap<Vec<u8>, Vec<u8>>],
         auth_key: &[u8; 32],
         data_key: &[u8; 32],
+        data_region: u8,
     ) -> Result<(), KvError> {
         let mut file = OpenOptions::new()
             .read(true)
@@ -918,14 +1153,23 @@ impl Container {
             .map_err(|error| KvError::new(format!("write compaction header: {error}")))?;
         let mut page_no = 0u64;
         let mut record_id = 1u32;
-        for region in [0u8, 1u8] {
-            let region_key: &[u8; 32] = if region == 0 { auth_key } else { data_key };
+        for region in [REGION_AUTH, data_region] {
+            let region_key: &[u8; 32] = if region == REGION_AUTH {
+                auth_key
+            } else {
+                data_key
+            };
             let mut encoded = Vec::new();
             let mut count = 0u16;
             for (space, map) in spaces.iter().enumerate() {
                 let space =
                     u8::try_from(space).map_err(|_| KvError::new("keyspace index overflow"))?;
-                if region_of_space(space) != region {
+                let space_region = if space == SPACE_AUTH {
+                    REGION_AUTH
+                } else {
+                    data_region
+                };
+                if space_region != region {
                     continue;
                 }
                 let index_key = key_index_key(region_key, space)?;
@@ -1032,12 +1276,35 @@ impl Container {
         base_key: &[u8; 32],
     ) -> Result<(), KvError> {
         let key = hkdf32(base_key, DATA_REGION_INFO)?;
-        self.header.salt = *salt;
-        self.header.verifier = *verifier;
+        self.header.slots[SLOT_REAL].salt = *salt;
+        self.header.slots[SLOT_REAL].verifier = *verifier;
         self.header.has_profile = true;
+        self.active_slot = SLOT_REAL;
         self.data_region_key = Some(Zeroizing::new(key));
         self.write_header()?;
         self.rescan()
+    }
+
+    /// 写入（或更换）假库的密钥槽：只改头部里那 48 字节，不碰页日志。
+    ///
+    /// 不装填假库区密钥：这个进程仍待在真库里，假库的页依旧解不开。
+    fn attach_duress_passphrase(
+        &mut self,
+        salt: &[u8; SALT_LEN],
+        verifier: &[u8; VERIFIER_LEN],
+    ) -> Result<(), KvError> {
+        self.header.slots[SLOT_DURESS].salt = *salt;
+        self.header.slots[SLOT_DURESS].verifier = *verifier;
+        self.write_header()
+    }
+
+    /// 清掉假库密钥槽：换成新的 CSPRNG 随机字节。
+    ///
+    /// 旧假库的页从此没有任何可推的密钥（口令校验值与 salt 一起没了），等价于
+    /// 那些页被密码学抹除；文件长度与页字节一个不动。
+    fn clear_duress_slot(&mut self) -> Result<(), KvError> {
+        self.header.slots[SLOT_DURESS].re_randomize();
+        self.write_header()
     }
 
     /// 采用一份已有的口令校验值（旧库迁移）：只写头部，口令区密钥留待解锁。
@@ -1046,22 +1313,50 @@ impl Container {
         salt: &[u8; SALT_LEN],
         verifier: &[u8; VERIFIER_LEN],
     ) -> Result<(), KvError> {
-        self.header.salt = *salt;
-        self.header.verifier = *verifier;
+        self.header.slots[SLOT_REAL].salt = *salt;
+        self.header.slots[SLOT_REAL].verifier = *verifier;
         self.header.has_profile = true;
         self.write_header()
     }
 
-    fn unlock(&mut self, base_key: &[u8; 32]) -> Result<bool, KvError> {
-        if !self.header.has_profile {
-            return Err(KvError::new("container has no passphrase profile"));
-        }
+    /// 只做一次恒定时间口令校验，不动任何状态。
+    fn verify_slot(&self, slot: usize, base_key: &[u8; 32]) -> Result<bool, KvError> {
+        let key_slot = self
+            .header
+            .slots
+            .get(slot)
+            .ok_or_else(|| KvError::new("container key slot index is out of range"))?;
         let (verifier, _factor) = kdf::derive_login_subkeys(base_key)
             .map_err(|error| KvError::new(format!("derive login subkeys: {error}")))?;
-        if verifier.as_ref().ct_eq(&self.header.verifier).unwrap_u8() != 1 {
+        Ok(verifier.as_ref().ct_eq(&key_slot.verifier).unwrap_u8() == 1)
+    }
+
+    fn key_slot_salts(&self) -> [[u8; SALT_LEN]; SLOT_COUNT] {
+        let mut salts = [[0u8; SALT_LEN]; SLOT_COUNT];
+        for (index, key_slot) in self.header.slots.iter().enumerate() {
+            salts[index] = key_slot.salt;
+        }
+        salts
+    }
+
+    /// 校验并解锁指定密钥槽；口令不符返回 `Ok(false)`。
+    fn unlock_slot(&mut self, slot: usize, base_key: &[u8; 32]) -> Result<bool, KvError> {
+        if slot == SLOT_REAL && !self.header.has_profile {
+            return Err(KvError::new("container has no passphrase profile"));
+        }
+        if slot != SLOT_REAL && slot != SLOT_DURESS {
+            return Err(KvError::new("container key slot index is out of range"));
+        }
+        if !self.verify_slot(slot, base_key)? {
             return Ok(false);
         }
-        let key = hkdf32(base_key, DATA_REGION_INFO)?;
+        let info: &[u8] = if slot == SLOT_REAL {
+            DATA_REGION_INFO
+        } else {
+            DURESS_REGION_INFO
+        };
+        let key = hkdf32(base_key, info)?;
+        self.active_slot = slot;
         self.data_region_key = Some(Zeroizing::new(key));
         self.rescan()?;
         Ok(true)
@@ -1525,6 +1820,7 @@ impl OptimisticTxDatabase {
         state.header = header;
         state.auth_region_key = None;
         state.data_region_key = None;
+        state.active_slot = SLOT_REAL;
         // 焚毁后不再持有文件句柄：调用方紧接着要删目录。
         state.file = None;
         state.page_count = 0;
@@ -1584,13 +1880,77 @@ impl OptimisticTxDatabase {
         state.attach_passphrase(salt, verifier, base_key)
     }
 
-    /// 用登录得到的 Argon2id 输出解锁口令区。
+    /// 用登录得到的 Argon2id 输出解锁某个密钥槽（0 = 真库、1 = 假库）。
     ///
     /// # Errors
     ///
-    /// 头部缺档或重扫失败时返回错误；口令不符返回 `Ok(false)`。
-    pub fn unlock(&self, base_key: &[u8; 32]) -> Result<bool, KvError> {
-        self.shared.lock().unlock(base_key)
+    /// 头部缺档、槽下标越界或重扫失败时返回错误；口令不符返回 `Ok(false)`。
+    pub fn unlock(&self, slot: usize, base_key: &[u8; 32]) -> Result<bool, KvError> {
+        self.shared.lock().unlock_slot(slot, base_key)
+    }
+
+    /// 只校验某个密钥槽，不装填任何密钥、不改变活动槽。
+    ///
+    /// 调用方先对所有槽各调一次再决定用哪一个，两次校验的开销因此与命中哪个
+    /// 槽无关。
+    ///
+    /// # Errors
+    ///
+    /// 槽下标越界或子密钥派生失败时返回错误。
+    pub fn verify_slot(&self, slot: usize, base_key: &[u8; 32]) -> Result<bool, KvError> {
+        self.shared.lock().verify_slot(slot, base_key)
+    }
+
+    /// 两个密钥槽的 salt（口令派生用）。
+    #[must_use]
+    pub fn key_slot_salts(&self) -> [[u8; SALT_LEN]; SLOT_COUNT] {
+        self.shared.lock().key_slot_salts()
+    }
+
+    /// 当前活动密钥槽：0 = 真库、1 = 假库。仅内存状态，不落盘。
+    #[must_use]
+    pub fn active_slot(&self) -> usize {
+        self.shared.lock().active_slot
+    }
+
+    /// 写入（或更换）假库口令槽。
+    ///
+    /// 不区分当前活动槽：无论从哪个库的会话调用，都只改槽 B 的 48 字节。若从
+    /// 假库会话调用，抹掉的就是这个会话自己的口令（跟真库会话下的结果字节一致），
+    /// 因此不存在「这个库是不是假库」的可测差异。
+    ///
+    /// # Errors
+    ///
+    /// 没有已解锁的库会话、头部还没有口令档案或写盘失败时返回错误。
+    pub fn attach_duress_passphrase(
+        &self,
+        salt: &[u8; SALT_LEN],
+        verifier: &[u8; VERIFIER_LEN],
+    ) -> Result<(), KvError> {
+        let mut state = self.shared.lock();
+        if !state.header.has_profile {
+            return Err(KvError::new("container has no passphrase profile"));
+        }
+        if state.data_region_key.is_none() {
+            return Err(KvError::new("no unlocked vault session"));
+        }
+        state.attach_duress_passphrase(salt, verifier)
+    }
+
+    /// 清掉假库口令槽（换成新的 CSPRNG 随机字节）。
+    ///
+    /// 同样不区分活动槽：从假库会话清掉的就是自己的口令，与真库会话下对文件
+    /// 的影响字节一致。
+    ///
+    /// # Errors
+    ///
+    /// 没有已解锁的库会话或头部写盘失败时返回错误。
+    pub fn clear_duress_passphrase(&self) -> Result<(), KvError> {
+        let mut state = self.shared.lock();
+        if state.data_region_key.is_none() {
+            return Err(KvError::new("no unlocked vault session"));
+        }
+        state.clear_duress_slot()
     }
 
     /// 批量导入（旧库迁移用）：同一键空间的条目写成一条或多条记录。
@@ -1607,8 +1967,8 @@ impl OptimisticTxDatabase {
             return Ok(());
         }
         let mut state = self.shared.lock();
-        let region = region_of_space(space);
-        let region_key = state.require_region_key(region, space)?;
+        let region = state.region_of_space(space);
+        let region_key = state.require_region_key(region)?;
         let index_key = key_index_key(&region_key, space)?;
         for chunk in entries.chunks(256) {
             let mut encoded = Vec::new();
@@ -1768,7 +2128,7 @@ mod tests {
 
         let db = OptimisticTxDatabase::open(&path).unwrap();
         let wrong = [0x99u8; 32];
-        assert!(!db.unlock(&wrong).unwrap(), "错口令不得解锁");
+        assert!(!db.unlock(SLOT_REAL, &wrong).unwrap(), "错口令不得解锁");
         let ks = db.keyspace(3);
         assert!(
             db.read_tx().get(&ks, b"history:msg:room:1").unwrap().is_none(),
@@ -1778,7 +2138,7 @@ mod tests {
         tx.insert(&ks, b"history:msg:room:1", b"overwrite");
         assert!(tx.commit().is_err(), "未解锁的口令区不得接受写入");
 
-        assert!(db.unlock(&base_key).unwrap(), "正确口令应解锁");
+        assert!(db.unlock(SLOT_REAL, &base_key).unwrap(), "正确口令应解锁");
         let value = db.read_tx().get(&ks, b"history:msg:room:1").unwrap();
         assert_eq!(
             value.as_ref().map(Bytes::as_slice),
@@ -1813,7 +2173,7 @@ mod tests {
         }
 
         let db = OptimisticTxDatabase::open(&path).unwrap();
-        assert!(db.unlock(&base_key).unwrap());
+        assert!(db.unlock(SLOT_REAL, &base_key).unwrap());
         let ks = db.keyspace(3);
         let items: Vec<(Vec<u8>, Vec<u8>)> = db
             .read_tx()
@@ -1832,8 +2192,10 @@ mod tests {
         );
     }
 
+    /// 恢复语义（本轮改动后）：解不开的整页一律保留——它可能正是另一个库的
+    /// 最后一条记录；不截断、不猜测，前面的完整记录全部恢复，容器仍可继续写。
     #[test]
-    fn torn_tail_page_is_dropped_and_previous_records_survive() {
+    fn undecryptable_tail_page_is_kept_opaque_and_previous_records_survive() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(CONTAINER_FILE_NAME);
         let base_key = sample_base_key();
@@ -1854,13 +2216,26 @@ mod tests {
         raw.extend_from_slice(&[0x5Au8; PAGE_SIZE]);
         std::fs::write(&path, &raw).unwrap();
 
+        // 整页垃圾：不截、不猜、不计入记录，但容器仍可写。
         let db = OptimisticTxDatabase::open(&path).unwrap();
-        assert!(db.unlock(&base_key).unwrap());
+        assert!(db.unlock(SLOT_REAL, &base_key).unwrap());
         let ks = db.keyspace(3);
-        assert_eq!(db.read_tx().iter(&ks).count(), 2, "完整页应恢复，残页应丢弃");
+        assert_eq!(db.read_tx().iter(&ks).count(), 2, "完整页应恢复，解不开的末页不算记录");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            raw.len() as u64,
+            "整页宁可留着也不截：它可能是另一个库的最后一条记录"
+        );
+        write_sample(&db, 3, b"history:msg:room:3", b"third");
+        db.persist(PersistMode::SyncAll).unwrap();
+        assert_eq!(db.read_tx().iter(&ks).count(), 3, "垃圾页之后仍可继续写");
         drop(db);
-        let trimmed = std::fs::metadata(&path).unwrap().len();
-        assert_eq!(trimmed, raw.len() as u64 - PAGE_SIZE as u64);
+
+        // 重开：三条记录都在，垃圾页仍然不影响索引。
+        let db = OptimisticTxDatabase::open(&path).unwrap();
+        assert!(db.unlock(SLOT_REAL, &base_key).unwrap());
+        let ks = db.keyspace(3);
+        assert_eq!(db.read_tx().iter(&ks).count(), 3, "垃圾页不会碍住后续记录");
     }
 
     #[test]
@@ -1898,7 +2273,7 @@ mod tests {
         );
 
         let db = OptimisticTxDatabase::open(&path).unwrap();
-        assert!(db.unlock(&base_key).unwrap());
+        assert!(db.unlock(SLOT_REAL, &base_key).unwrap());
         let ks = db.keyspace(3);
         let items: Vec<(Vec<u8>, Vec<u8>)> = db
             .read_tx()
@@ -1918,5 +2293,387 @@ mod tests {
                 "压实后 {key} 的值应保持一致"
             );
         }
+    }
+
+    // 头部偏移：flags 占 1 字节，槽 A 从 1 开始，槽 B 紧跟其后。
+    const SLOT_B_START: usize = 1 + SLOT_LEN;
+    const SLOT_B_END: usize = 1 + 2 * SLOT_LEN;
+
+    fn page_count_in(path: &Path) -> u64 {
+        let len = std::fs::metadata(path).unwrap().len();
+        len.saturating_sub(HEADER_LEN as u64) / PAGE_SIZE as u64
+    }
+
+    fn collect_space(db: &OptimisticTxDatabase, space: u8) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let ks = db.keyspace(space);
+        db.read_tx()
+            .iter(&ks)
+            .filter_map(|item| item.into_inner().ok())
+            .map(|(key, value)| (key.to_vec(), value.to_vec()))
+            .collect()
+    }
+
+    /// 两个库在同一页日志上互不可见：真库写了很多页，假库一条记录也看不到；
+    /// 假库写入后，真库也看不到；两边各自打开都不改变文件长度。
+    #[test]
+    fn duress_region_is_independent_from_the_real_region() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONTAINER_FILE_NAME);
+        let real_key = sample_base_key();
+        let duress_key = [0x6Du8; 32];
+        {
+            let db = OptimisticTxDatabase::open(&path).unwrap();
+            let device_secret = [0x6Eu8; 32];
+            db.attach_device_factor(&device_secret, &sealed_device(&device_secret))
+                .unwrap();
+            db.attach_passphrase(&[0x6Fu8; SALT_LEN], &sample_verifier(&real_key), &real_key)
+                .unwrap();
+            db.attach_duress_passphrase(&[0x70u8; SALT_LEN], &sample_verifier(&duress_key))
+                .unwrap();
+            for index in 0..40u8 {
+                write_sample(
+                    &db,
+                    3,
+                    format!("history:msg:real:{index}").as_bytes(),
+                    &[index; 2000],
+                );
+            }
+            db.persist(PersistMode::SyncAll).unwrap();
+        }
+        let real_len = std::fs::metadata(&path).unwrap().len();
+        let real_pages = page_count_in(&path);
+        assert!(real_pages >= 40, "真库应真的写出多页: {real_pages}");
+
+        // 只用假库密钥打开：真库记录一条也看不见，也不报错、不截断。
+        let db = OptimisticTxDatabase::open(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            real_len,
+            "打开容器不得改变文件长度"
+        );
+        assert!(db.unlock(SLOT_DURESS, &duress_key).unwrap(), "假口令解锁假库槽");
+        assert_eq!(db.active_slot(), SLOT_DURESS);
+        for space in 1..SPACE_COUNT as u8 {
+            assert!(
+                collect_space(&db, space).is_empty(),
+                "假库里不得出现真库在键空间 {space} 的任何一条记录"
+            );
+        }
+        write_sample(&db, 3, b"history:msg:decoy:1", b"decoy-only");
+        db.persist(PersistMode::SyncAll).unwrap();
+        let decoy_len = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(
+            decoy_len,
+            real_len + PAGE_SIZE as u64,
+            "两个库同价：假库写一条记录也只占一页"
+        );
+        db.close();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            decoy_len,
+            "另一个库有不可读页时关闭不得压实（会抹掉它的字节）"
+        );
+
+        // 重开读假库：只有自己那条。
+        let db = OptimisticTxDatabase::open(&path).unwrap();
+        assert!(db.unlock(SLOT_DURESS, &duress_key).unwrap());
+        assert_eq!(
+            collect_space(&db, 3),
+            vec![(
+                b"history:msg:decoy:1".to_vec(),
+                b"decoy-only".to_vec()
+            )]
+        );
+        db.close();
+
+        // 真库视角：40 条都在，假库那条看不见。
+        let db = OptimisticTxDatabase::open(&path).unwrap();
+        assert!(db.unlock(SLOT_REAL, &real_key).unwrap());
+        assert_eq!(db.active_slot(), SLOT_REAL);
+        let real_records = collect_space(&db, 3);
+        assert_eq!(real_records.len(), 40, "真库记录一条不少");
+        assert!(
+            !real_records
+                .iter()
+                .any(|(key, _)| key.as_slice() == b"history:msg:decoy:1"),
+            "真库不得看见假库的记录"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            decoy_len,
+            "真库会话同样是只读打开：文件长度不变"
+        );
+        db.close();
+    }
+
+    /// 验收里的「写入真库大量数据后，假库区的页仍不变」：两个库共用一条页日志，
+    /// 真库追加的页只追加在物理末尾，假库已经存在的页字节一个也不变；文件长度
+    /// 只按页增长，不随「哪个库在用」而变化（写一页就一页）。
+    #[test]
+    fn heavy_real_writes_leave_the_decoy_pages_byte_identical() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONTAINER_FILE_NAME);
+        let real_key = sample_base_key();
+        let duress_key = [0x51u8; 32];
+        {
+            let db = OptimisticTxDatabase::open(&path).unwrap();
+            let device_secret = [0x52u8; 32];
+            db.attach_device_factor(&device_secret, &sealed_device(&device_secret))
+                .unwrap();
+            db.attach_passphrase(&[0x53u8; SALT_LEN], &sample_verifier(&real_key), &real_key)
+                .unwrap();
+            db.attach_duress_passphrase(&[0x54u8; SALT_LEN], &sample_verifier(&duress_key))
+                .unwrap();
+            db.close();
+        }
+        // 假库先写一条，把它的页落在日志里。
+        {
+            let db = OptimisticTxDatabase::open(&path).unwrap();
+            assert!(db.unlock(SLOT_DURESS, &duress_key).unwrap());
+            write_sample(&db, 3, b"history:msg:decoy:seed", b"decoy-seed");
+            db.persist(PersistMode::SyncAll).unwrap();
+            db.close();
+        }
+        let after_decoy = std::fs::read(&path).unwrap();
+        assert_eq!((after_decoy.len() - HEADER_LEN) % PAGE_SIZE, 0);
+
+        // 真库大批写入。
+        {
+            let db = OptimisticTxDatabase::open(&path).unwrap();
+            assert!(db.unlock(SLOT_REAL, &real_key).unwrap());
+            for index in 0..80u8 {
+                write_sample(
+                    &db,
+                    3,
+                    format!("history:msg:real:{index}").as_bytes(),
+                    &[index; 2000],
+                );
+            }
+            db.persist(PersistMode::SyncAll).unwrap();
+            db.close();
+        }
+        let after_real = std::fs::read(&path).unwrap();
+        assert!(
+            after_real.len() > after_decoy.len(),
+            "真库写入应真的长出页"
+        );
+        assert_eq!(
+            (after_real.len() - HEADER_LEN) % PAGE_SIZE,
+            0,
+            "页区长度始终是整页的整数倍"
+        );
+        assert_eq!(
+            &after_real[..after_decoy.len()],
+            &after_decoy[..],
+            "真库写入不得动假库那一页及其之前的任何字节"
+        );
+        // 一页一条记录：80 条记录就恰好长 80 页——没有为另一个库预留、也没有为谁多占。
+        assert_eq!(
+            after_real.len() - after_decoy.len(),
+            80 * PAGE_SIZE,
+            "80 条记录 = 80 页：没有预分配、也没有额外开销"
+        );
+
+        // 用假口令再打开：仍然只有那一条，且看不见真库的任何记录。
+        let db = OptimisticTxDatabase::open(&path).unwrap();
+        assert!(db.unlock(SLOT_DURESS, &duress_key).unwrap());
+        assert_eq!(
+            collect_space(&db, 3),
+            vec![(
+                b"history:msg:decoy:seed".to_vec(),
+                b"decoy-seed".to_vec()
+            )]
+        );
+        db.close();
+        assert_eq!(
+            std::fs::read(&path).unwrap().len(),
+            after_real.len(),
+            "假库会话只读打开：文件长度不变"
+        );
+    }
+
+    /// `/duress set` 的落盘形态：只重写头部槽 B 的 48 字节，其余字节一个不动。
+    #[test]
+    fn setting_the_duress_slot_rewrites_only_that_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONTAINER_FILE_NAME);
+        let real_key = sample_base_key();
+        let duress_key = [0x71u8; 32];
+        {
+            let db = OptimisticTxDatabase::open(&path).unwrap();
+            let device_secret = [0x72u8; 32];
+            db.attach_device_factor(&device_secret, &sealed_device(&device_secret))
+                .unwrap();
+            db.attach_passphrase(&[0x73u8; SALT_LEN], &sample_verifier(&real_key), &real_key)
+                .unwrap();
+            for index in 0..20u8 {
+                write_sample(
+                    &db,
+                    3,
+                    format!("history:msg:{index}").as_bytes(),
+                    &[index; 1500],
+                );
+            }
+            db.persist(PersistMode::SyncAll).unwrap();
+        }
+
+        let before = std::fs::read(&path).unwrap();
+        let db = OptimisticTxDatabase::open(&path).unwrap();
+        assert!(db.unlock(SLOT_REAL, &real_key).unwrap());
+        db.attach_duress_passphrase(&[0x74u8; SALT_LEN], &sample_verifier(&duress_key))
+            .unwrap();
+        let after = std::fs::read(&path).unwrap();
+
+        assert_eq!(before.len(), after.len(), "设置假口令不改变文件长度");
+        assert_eq!(
+            before[..SLOT_B_START],
+            after[..SLOT_B_START],
+            "槽 B 之前的头部字节不得变动"
+        );
+        assert_eq!(
+            before[SLOT_B_END..],
+            after[SLOT_B_END..],
+            "槽 B 之后的头部与全部页字节不得变动"
+        );
+        assert_ne!(
+            before[SLOT_B_START..SLOT_B_END],
+            after[SLOT_B_START..SLOT_B_END],
+            "假库槽必须真的换成新 salt + 新 verifier"
+        );
+        assert!(
+            after[HEADER_LEN..]
+                .windows(32)
+                .all(|window| window.iter().any(|byte| *byte != 0)),
+            "页区里不得出现 32 字节零区"
+        );
+        drop(db);
+    }
+
+    /// `/duress clear`：槽 B 抹成新随机，旧假库从此没有任何可推的密钥。
+    #[test]
+    fn clearing_the_duress_slot_makes_the_old_decoy_vault_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONTAINER_FILE_NAME);
+        let real_key = sample_base_key();
+        let duress_key = [0x78u8; 32];
+        {
+            let db = OptimisticTxDatabase::open(&path).unwrap();
+            let device_secret = [0x79u8; 32];
+            db.attach_device_factor(&device_secret, &sealed_device(&device_secret))
+                .unwrap();
+            db.attach_passphrase(&[0x7Au8; SALT_LEN], &sample_verifier(&real_key), &real_key)
+                .unwrap();
+            db.attach_duress_passphrase(&[0x7Bu8; SALT_LEN], &sample_verifier(&duress_key))
+                .unwrap();
+            write_sample(&db, 3, b"history:msg:real:1", b"real-only");
+            db.persist(PersistMode::SyncAll).unwrap();
+        }
+        {
+            let db = OptimisticTxDatabase::open(&path).unwrap();
+            assert!(db.unlock(SLOT_DURESS, &duress_key).unwrap());
+            write_sample(&db, 3, b"history:msg:decoy:1", b"decoy-only");
+            db.persist(PersistMode::SyncAll).unwrap();
+        }
+
+        let before = std::fs::read(&path).unwrap();
+        let db = OptimisticTxDatabase::open(&path).unwrap();
+        assert!(db.unlock(SLOT_REAL, &real_key).unwrap());
+        db.clear_duress_passphrase().unwrap();
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(before.len(), after.len(), "清除假口令不改变文件长度");
+        assert_eq!(before[..SLOT_B_START], after[..SLOT_B_START]);
+        assert_eq!(before[SLOT_B_END..], after[SLOT_B_END..], "旧假库的页字节保留不动");
+        assert_ne!(
+            before[SLOT_B_START..SLOT_B_END],
+            after[SLOT_B_START..SLOT_B_END],
+            "清除动作必须把槽 B 换成新随机"
+        );
+        assert!(!db.verify_slot(SLOT_DURESS, &duress_key).unwrap());
+        drop(db);
+
+        // 新句柄：旧假口令不再解锁，旧假库内容完全读不到。
+        let db = OptimisticTxDatabase::open(&path).unwrap();
+        assert!(!db.unlock(SLOT_DURESS, &duress_key).unwrap(), "清除后旧假口令必须失效");
+        assert_eq!(collect_space(&db, 3).len(), 0, "旧假库内容读不到了");
+        assert!(db.unlock(SLOT_REAL, &real_key).unwrap());
+        assert_eq!(
+            collect_space(&db, 3),
+            vec![(
+                b"history:msg:real:1".to_vec(),
+                b"real-only".to_vec()
+            )],
+            "真库不受影响"
+        );
+    }
+
+    /// 旧版（320 字节单槽头部）容器打开时升级：页字节只平移，记录一条不少。
+    #[test]
+    fn legacy_single_slot_header_is_upgraded_without_losing_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("modern.dat");
+        let real_key = sample_base_key();
+        {
+            let db = OptimisticTxDatabase::open(&current).unwrap();
+            let device_secret = [0x7Cu8; 32];
+            db.attach_device_factor(&device_secret, &sealed_device(&device_secret))
+                .unwrap();
+            db.attach_passphrase(&[0x7Du8; SALT_LEN], &sample_verifier(&real_key), &real_key)
+                .unwrap();
+            for index in 0..12u8 {
+                write_sample(
+                    &db,
+                    3,
+                    format!("history:msg:{index}").as_bytes(),
+                    &[index; 900],
+                );
+            }
+            db.persist(PersistMode::SyncAll).unwrap();
+        }
+
+        // 按旧布局重拼头部：flags + 单槽 + 长度字段 + 前 269 字节设备区，页原样跟上。
+        let modern = std::fs::read(&current).unwrap();
+        let v1_area_len = HEADER_LEN_V1 - (1 + SLOT_LEN + 2);
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(&modern[..1]);
+        legacy.extend_from_slice(&modern[1..SLOT_B_START]);
+        legacy.extend_from_slice(&modern[DEVICE_LEN_OFFSET..DEVICE_LEN_OFFSET + 2]);
+        legacy.extend_from_slice(&modern[DEVICE_LEN_OFFSET + 2..DEVICE_LEN_OFFSET + 2 + v1_area_len]);
+        legacy.extend_from_slice(&modern[HEADER_LEN..]);
+        assert_eq!((legacy.len() - HEADER_LEN_V1) % PAGE_SIZE, 0);
+        let legacy_path = dir.path().join("legacy.dat");
+        std::fs::write(&legacy_path, &legacy).unwrap();
+
+        let db = OptimisticTxDatabase::open(&legacy_path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&legacy_path).unwrap().len(),
+            (legacy.len() + HEADER_LEN - HEADER_LEN_V1) as u64,
+            "升级只加头部相差的 192 字节"
+        );
+        let upgraded = std::fs::read(&legacy_path).unwrap();
+        assert_eq!(
+            &upgraded[HEADER_LEN..],
+            &legacy[HEADER_LEN_V1..],
+            "页字节原样平移，密文与页号都不变"
+        );
+        // 设备因子越过迁移仍然有效：设备区写得进读得出。
+        write_sample(&db, 0, b"auth:after-upgrade", b"device-factor-intact");
+        let auth = collect_space(&db, 0);
+        assert_eq!(
+            auth,
+            vec![(
+                b"auth:after-upgrade".to_vec(),
+                b"device-factor-intact".to_vec()
+            )],
+            "旧头部里的设备因子密封块必须仍然解得开"
+        );
+        assert!(db.unlock(SLOT_REAL, &real_key).unwrap(), "旧口令仍然有效");
+        let records = collect_space(&db, 3);
+        assert_eq!(records.len(), 12, "升级后旧库记录一条不少");
+        // 旧版没有假库槽：升级后它是一枚随机槽，不会凭空放行任何口令。
+        assert!(!db.verify_slot(SLOT_DURESS, &[0x7Eu8; 32]).unwrap());
+        assert!(!db
+            .verify_slot(SLOT_DURESS, &sample_base_key())
+            .unwrap());
+        db.close();
     }
 }

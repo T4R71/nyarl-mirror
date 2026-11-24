@@ -63,58 +63,7 @@ pub fn run() -> Result<(), String> {
         .build()
         .map_err(|e| format!("create tokio runtime: {e}"))?;
 
-    let (mut app, ipc_storage) = rt.block_on(init_app(port, &data_dir))?;
-
-    // 聊天子窗口 IPC 服务端（沿用原 main.rs 的行为）
-    {
-        let room_names: Vec<(String, String)> = app
-            .room
-            .rooms
-            .iter()
-            .map(|(rid, name)| (hex::encode(rid), name.clone()))
-            .collect();
-        match rt.block_on(crate::ipc::server::IpcServer::start_with_handler(
-            move |target: &str| -> (String, Vec<crate::app::Message>) {
-                let title = room_names
-                    .iter()
-                    .find(|(rid_hex, _)| rid_hex == target)
-                    .map_or_else(
-                        || {
-                            let short = if target.len() > 12 {
-                                &target[..12]
-                            } else {
-                                target
-                            };
-                            format!("Nyarl - {short}")
-                        },
-                        |(_, name)| format!("Nyarl - {name}"),
-                    );
-                let msgs = if target.len() == 64 {
-                    if let Ok(bytes) = hex::decode(target) {
-                        if bytes.len() == 32 {
-                            let mut arr = [0u8; 32];
-                            arr.copy_from_slice(&bytes);
-                            crate::store::history::load_room_messages(&ipc_storage, &arr)
-                                .unwrap_or_default()
-                        } else {
-                            vec![]
-                        }
-                    } else {
-                        vec![]
-                    }
-                } else {
-                    vec![]
-                };
-                (title, msgs)
-            },
-        )) {
-            Ok(server) => {
-                crate::dlog!("[daemon] 聊天子窗口 IPC 端口: {}", server.port);
-                app.ipc_server = Some(server);
-            }
-            Err(e) => crate::dlog!("[daemon] 聊天子窗口 IPC 启动失败: {e}"),
-        }
-    }
+    let mut app = rt.block_on(init_app(port, &data_dir))?;
 
     let mut tui = TuiState::new();
     init_ui_state(&mut app, &mut tui);
@@ -165,7 +114,7 @@ pub fn run() -> Result<(), String> {
 }
 
 /// 建 App：存储、Tor 后台上线、配置库（顺序与旧 `main.rs` 一致）
-async fn init_app(port: u16, data_dir: &str) -> Result<(App, Arc<AppStorage>), String> {
+async fn init_app(port: u16, data_dir: &str) -> Result<App, String> {
     let config = AppConfig::load();
     let tor_data_dir = std::path::Path::new(data_dir).join("tor");
     {
@@ -187,7 +136,6 @@ async fn init_app(port: u16, data_dir: &str) -> Result<(App, Arc<AppStorage>), S
 
     let storage = AppStorage::open(data_dir).map_err(|_| "无法打开存储".to_owned())?;
     let storage_arc = Arc::new(storage);
-    let ipc_storage = storage_arc.clone();
     crate::store::config::init_db(storage_arc.clone());
 
     let (dummy_tx, _dummy_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -199,7 +147,7 @@ async fn init_app(port: u16, data_dir: &str) -> Result<(App, Arc<AppStorage>), S
         dummy_tx,
         rt_handle,
     );
-    Ok((app, ipc_storage))
+    Ok(app)
 }
 
 /// 初始界面状态：首用时进入引导，其余按登录策略进入登录页（与旧 `main.rs` 一致）
@@ -356,7 +304,6 @@ fn event_loop(
             tui.dialogs.show_tor_fallback_popup = true;
         }
         term_ui::sync_file_list(app, tui);
-        term_ui::poll_chat_ipc(app, tui);
         if let Some(rx) = app.net.event_rx.as_mut() {
             let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
             for event in events {
@@ -414,24 +361,7 @@ fn handle_loop_msg(
                 }
                 true
             }
-            ClientMsg::Mouse {
-                kind,
-                column,
-                row,
-                width,
-                height,
-            } => {
-                crate::ui::term::mouse::handle_mouse_event(
-                    app,
-                    tui,
-                    kind.to_kind(),
-                    column,
-                    row,
-                    width,
-                    height,
-                );
-                true
-            }
+            ClientMsg::Mouse { .. } => false,
             ClientMsg::Paste { text } => {
                 term_ui::handle_terminal_paste(app, tui, &text);
                 true

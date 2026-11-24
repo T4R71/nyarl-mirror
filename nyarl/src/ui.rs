@@ -1,8 +1,6 @@
 pub mod chat;
 pub mod chat_window;
-pub mod clickable_list;
 pub mod dialogs;
-pub mod fake_log;
 pub mod l10n;
 pub mod login;
 pub mod onboarding;

@@ -223,6 +223,46 @@ pub fn exec_input(app: &mut App, tui: &mut TuiState) {
                     app.add_msg(MsgDir::System, "", "Usage: /roomconfig <json>");
                 }
             }
+
+            // 假库口令：只动容器头部的假库密钥槽。/duress 故意不进 /help，两个库
+            // 看到的帮助文本因此完全一致。
+            "duress" => {
+                let Some(storage) = app.storage.clone() else {
+                    app.add_msg(MsgDir::System, "", l10n::tr("msg_storage_unavailable"));
+                    return;
+                };
+                match parts.get(1).copied() {
+                    Some("set") => {
+                        let passphrase = parts.get(2..).unwrap_or(&[]).join(" ");
+                        if passphrase.trim().is_empty() {
+                            app.add_msg(MsgDir::System, "", l10n::tr("cmd_usage_duress"));
+                            return;
+                        }
+                        match crate::auth::passphrase::set_duress_passphrase(&storage, &passphrase) {
+                            Ok(()) => app.add_msg(MsgDir::System, "", l10n::tr("msg_duress_set")),
+                            Err(error) => app.add_msg(
+                                MsgDir::System,
+                                "",
+                                &l10n::tr_fmt1("msg_duress_failed", &format!("{error:?}")),
+                            ),
+                        }
+                    }
+                    Some("clear") => {
+                        match crate::auth::passphrase::clear_duress_passphrase(&storage) {
+                            Ok(()) => {
+                                app.add_msg(MsgDir::System, "", l10n::tr("msg_duress_cleared"));
+                            }
+                            Err(error) => app.add_msg(
+                                MsgDir::System,
+                                "",
+                                &l10n::tr_fmt1("msg_duress_failed", &format!("{error:?}")),
+                            ),
+                        }
+                    }
+                    _ => app.add_msg(MsgDir::System, "", l10n::tr("cmd_usage_duress")),
+                }
+            }
+
             _ => app.add_msg(MsgDir::System, "", &format!("Unknown command: /{cmd}")),
         }
     } else if let Some(ref tx) = app.net.user_tx {

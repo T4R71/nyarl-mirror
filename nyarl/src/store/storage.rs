@@ -12,7 +12,7 @@
 use crate::error::PqcError;
 use crate::store::container::{
     OptimisticTxDatabase, OptimisticTxKeyspace, OptimisticWriteTx, PersistMode, Snapshot,
-    CONTAINER_FILE_NAME,
+    CONTAINER_FILE_NAME, SLOT_REAL,
 };
 use std::path::{Path, PathBuf};
 
@@ -156,14 +156,19 @@ impl AppStorage {
         Ok(())
     }
 
-    /// 登录成功后解锁口令区，并补完可能待办的旧库导入。
+    /// 登录成功后解锁当前口令命中的密钥槽，并补完可能待办的旧库导入。
     ///
     /// # Errors
     ///
     /// 容器头部缺档、重扫失败或旧库导入失败时返回 `PqcError`。
-    pub(crate) fn unlock_container(&self, base_key: &[u8; 32]) -> Result<bool, PqcError> {
-        let unlocked = self.db.unlock(base_key)?;
-        if unlocked {
+    pub(crate) fn unlock_container(
+        &self,
+        slot: usize,
+        base_key: &[u8; 32],
+    ) -> Result<bool, PqcError> {
+        let unlocked = self.db.unlock(slot, base_key)?;
+        // 待办的旧库导入只发生在真库：不能把真库的条目写进假库。
+        if unlocked && slot == SLOT_REAL {
             self.finish_pending_legacy_import()?;
         }
         Ok(unlocked)
@@ -506,7 +511,7 @@ mod tests {
         // 口令区未解锁时不能出现任何数据
         assert!(read_space(&storage, &storage.history_ks).is_empty());
 
-        assert!(storage.unlock_container(&base_key).unwrap());
+        assert!(storage.unlock_container(SLOT_REAL, &base_key).unwrap());
         assert_eq!(
             find(&read_space(&storage, &storage.config_ks), b"config:main").as_deref(),
             Some(&b"{\"theme\":\"dark\"}"[..])
@@ -550,7 +555,7 @@ mod tests {
         // 再次启动：不重复导入，数据仍在
         drop(storage);
         let reopened = AppStorage::open(&root.to_string_lossy()).unwrap();
-        assert!(reopened.unlock_container(&base_key).unwrap());
+        assert!(reopened.unlock_container(SLOT_REAL, &base_key).unwrap());
         assert_eq!(read_space(&reopened, &reopened.history_ks).len(), 2);
         assert!(take_migration_notice().is_none(), "第二次启动不再提示");
     }

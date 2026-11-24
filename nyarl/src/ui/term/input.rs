@@ -326,29 +326,7 @@ pub fn handle_key_event(app: &mut App, tui: &mut TuiState, key: KeyEvent) -> boo
                 tui.dialogs.show_room_settings = false;
             } else {
                 match tui.focused_panel {
-                    PanelFocus::Rooms => {
-                        if !app.room.rooms.is_empty() {
-                            let idx = tui.rooms_list_selected;
-                            if let Some((rid, _name)) = app.room.rooms.get(idx) {
-                                let rid_hex = hex::encode(rid);
-                                crate::dlog!(
-                                    "[TUI] Enter on room idx={} rid_hex={}",
-                                    idx,
-                                    &rid_hex[..16.min(rid_hex.len())]
-                                );
-                                if let Some(ref ipc) = app.ipc_server {
-                                    let ok = ipc.spawn_child(&rid_hex);
-                                    crate::dlog!(
-                                        "[TUI] spawn_child({}) = {}",
-                                        &rid_hex[..16.min(rid_hex.len())],
-                                        ok
-                                    );
-                                } else {
-                                    crate::dlog!("[TUI] ipc_server is None!");
-                                }
-                            }
-                        }
-                    }
+                    PanelFocus::Rooms => {}
                     PanelFocus::Toolbar => {
                         crate::dlog!("[TUI] Enter key: focused_panel=Toolbar, about to call handle_toolbar_enter");
                         crate::ui::chat::handle_toolbar_enter(app, tui);

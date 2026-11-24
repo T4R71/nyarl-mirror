@@ -9,7 +9,10 @@ use async_trait::async_trait;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-type RelayIoConn = (Box<dyn crate::network::node::AsyncStream>, [u8; 32]);
+type RelayIoConn = (
+    Box<dyn crate::network::node::AsyncStream>,
+    crate::network::transport::Channel,
+);
 
 /// 统一文件传输 trait
 /// 注意：使用原生 async fn in trait（需要 Rust 1.75+）
@@ -199,7 +202,7 @@ impl FileTransfer for RelayFileTransfer {
         let mut stream =
             crate::network::relay::connect_relay_tls(host, port, false, self.tls_fingerprint)
                 .await?;
-        let tk = crate::network::relay::relay_ecd_h(&mut stream).await?;
+        let tk = crate::network::transport::Channel::client(&crate::network::relay::relay_ecd_h(&mut stream).await?);
 
         // 发送 0x13 (upload init)
         let sig_payload = {
@@ -321,7 +324,7 @@ impl FileTransfer for RelayFileTransfer {
             let mut stream =
                 crate::network::relay::connect_relay_tls(host, port, false, self.tls_fingerprint)
                     .await?;
-            let tk = crate::network::relay::relay_ecd_h(&mut stream).await?;
+            let tk = crate::network::transport::Channel::client(&crate::network::relay::relay_ecd_h(&mut stream).await?);
             *guard = Some((stream, tk));
         }
         let (ref mut stream, tk) = guard.as_mut().ok_or("connection lost")?;
@@ -367,7 +370,7 @@ impl FileTransfer for RelayFileTransfer {
             let mut stream =
                 crate::network::relay::connect_relay_tls(host, port, false, self.tls_fingerprint)
                     .await?;
-            let tk = crate::network::relay::relay_ecd_h(&mut stream).await?;
+            let tk = crate::network::transport::Channel::client(&crate::network::relay::relay_ecd_h(&mut stream).await?);
             *guard = Some((stream, tk));
         }
         let (ref mut stream, tk) = guard.as_mut().ok_or("connection lost")?;
@@ -407,7 +410,7 @@ impl FileTransfer for RelayFileTransfer {
             let mut stream =
                 crate::network::relay::connect_relay_tls(host, port, false, self.tls_fingerprint)
                     .await?;
-            let tk = crate::network::relay::relay_ecd_h(&mut stream).await?;
+            let tk = crate::network::transport::Channel::client(&crate::network::relay::relay_ecd_h(&mut stream).await?);
             *guard = Some((stream, tk));
         }
         let (ref mut stream, tk) = guard.as_mut().ok_or("connection lost")?;

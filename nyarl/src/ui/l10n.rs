@@ -436,6 +436,11 @@ static TRANSLATIONS_ZH: phf::Map<&'static str, &'static str> = phf::phf_map! {
 
     // ── 命令用法 ──
     "cmd_usage_connect" => "用法: /connect <邀请码>",
+    "cmd_usage_duress" => "用法: /duress set <口令> | /duress clear",
+    "msg_duress_set" => "已设置假口令（只改了容器头部的密钥槽，文件长度不变）",
+    "msg_duress_cleared" => "已清除假口令槽（旧假库内容随之永久不可读）",
+    "msg_duress_failed" => "假口令操作失败: {:?}",
+    "msg_storage_unavailable" => "存储不可用",
     "cmd_usage_sendfile" => "用法: /sendfile <路径>",
     "cmd_usage_createroom" => "用法: /createroom <名称>",
     "msg_peer_id" => "标识: {}",
@@ -888,6 +893,11 @@ static TRANSLATIONS_EN: phf::Map<&'static str, &'static str> = phf::phf_map! {
 
     // ── 命令用法 ──
     "cmd_usage_connect" => "Usage: /connect <invite-code>",
+    "cmd_usage_duress" => "Usage: /duress set <passphrase> | /duress clear",
+    "msg_duress_set" => "Duress passphrase set (only the header key slot changed; file length unchanged)",
+    "msg_duress_cleared" => "Duress key slot cleared (the old decoy vault is now permanently unreadable)",
+    "msg_duress_failed" => "Duress passphrase operation failed: {:?}",
+    "msg_storage_unavailable" => "Storage unavailable",
     "cmd_usage_sendfile" => "Usage: /sendfile <path>",
     "cmd_usage_createroom" => "Usage: /createroom <name>",
     "msg_peer_id" => "PeerId: {}",

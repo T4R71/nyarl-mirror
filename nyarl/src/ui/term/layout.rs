@@ -87,9 +87,6 @@ pub fn render_ui(f: &mut Frame, app: &mut App, tui: &mut TuiState) {
         dialogs::render_room_file_list_inline(f, rooms_area, app, tui, rooms_focused);
     } else if tui.show_rooms_view {
         rooms::render_rooms(f, rooms_area, app, tui, rooms_focused);
-    } else {
-        tui.fake_log.update();
-        tui.fake_log.render(f, rooms_area);
     }
 
     // ── 仪表面板 ──
@@ -117,17 +114,6 @@ pub fn render_ui(f: &mut Frame, app: &mut App, tui: &mut TuiState) {
         .block(dash_block)
         .style(Style::default().bg(theme::BG_SURFACE));
     f.render_widget(dash_p, dash_area);
-
-    // 存储面板矩形
-    tui.panel_toolbar_rect = (nav_area.x, nav_area.y, nav_area.width, nav_area.height);
-    tui.panel_rooms_rect = (
-        rooms_area.x,
-        rooms_area.y,
-        rooms_area.width,
-        rooms_area.height,
-    );
-    tui.panel_messages_rect = (0, 0, 0, 0);
-    tui.panel_input_rect = (0, 0, 0, 0);
 
     // PIN 弹窗覆盖层
     if tui.dialogs.show_pin {

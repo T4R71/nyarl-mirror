@@ -56,7 +56,7 @@ pub fn render_messages(
     // 构建消息行
     let mut lines: Vec<Line> = Vec::new();
 
-    for (i, msg) in app.ui.messages.iter().enumerate() {
+    for msg in &app.ui.messages {
         let is_system = msg.dir == "System";
 
         if is_system {
@@ -70,28 +70,7 @@ pub fn render_messages(
         } else {
             let sender = &msg.sender;
 
-            // 反 OCR：检查该行是否在鼠标拖选范围内
-            let row = area
-                .y
-                .saturating_add(1)
-                .saturating_add(u16::try_from(i).unwrap_or(u16::MAX));
-            let is_revealed = if tui.mouse_down {
-                if let (Some(start), Some(cur)) = (tui.mouse_start, tui.mouse_current) {
-                    let min_row = start.1.min(cur.1);
-                    let max_row = start.1.max(cur.1);
-                    row >= min_row && row <= max_row
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-
-            let text_display = if is_revealed {
-                msg.text.clone()
-            } else {
-                theme::obfuscate_message(&msg.text)
-            };
+            let text_display = theme::obfuscate_message(&msg.text);
 
             let is_me = msg.dir == "Sent";
             let sender_color = if is_me {
@@ -187,7 +166,6 @@ pub fn render_toolbar(
         .border_style(Style::default().fg(border_color))
         .title(format!(" {} ", crate::ui::l10n::tr("nav_title")));
 
-    let inner = block.inner(area);
     let button_keys: &[&str] = &[
         "toolbar_rooms",
         "toolbar_connect",
@@ -196,7 +174,6 @@ pub fn render_toolbar(
     ];
     let mut lines: Vec<Line> = Vec::new();
 
-    tui.toolbar_button_rects.clear();
     for (i, key) in button_keys.iter().enumerate() {
         let is_active = match i {
             0 => tui.show_rooms_view,
@@ -224,11 +201,6 @@ pub fn render_toolbar(
             Style::default().fg(theme::TEXT_MUTED)
         };
         lines.push(Line::from(Span::styled(label, style)));
-
-        // 存储每个按钮的 Y 坐标 (行)
-        let btn_y = inner.y.saturating_add(u16::try_from(i).unwrap_or(u16::MAX));
-        tui.toolbar_button_rects
-            .push((btn_y, btn_y.saturating_add(1)));
     }
 
     let p = Paragraph::new(lines)

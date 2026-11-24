@@ -99,7 +99,6 @@ impl App {
                 cfg_download_dir: cfg.download_dir.clone(),
                 cfg_storage_dir: cfg.storage_dir.clone(),
             },
-            ipc_server: None,
             mirror: AppMirror::default(),
         }
     }
@@ -179,7 +178,6 @@ impl App {
                 cfg_download_dir: cfg.download_dir.clone(),
                 cfg_storage_dir: cfg.storage_dir.clone(),
             },
-            ipc_server: None,
             mirror: AppMirror {
                 remote: true,
                 ..AppMirror::default()

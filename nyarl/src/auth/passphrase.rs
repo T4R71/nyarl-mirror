@@ -11,6 +11,7 @@ use crate::crypto::kdf;
 use crate::crypto::sealed_box;
 use crate::error::PqcError;
 use crate::network::secure::SecureBuf;
+use crate::store::container::{SLOT_DURESS, SLOT_REAL};
 use crate::store::storage::AppStorage;
 use argon2::{Algorithm, Argon2, Params, Version};
 use parking_lot::Mutex;
@@ -38,8 +39,9 @@ const LOGIN_HASH_LEN: usize = 32;
 const LOGIN_ARGON2_MEM_KIB: u32 = 64 * 1024;
 const LOGIN_ARGON2_ITERS: u32 = 6;
 const LOGIN_ARGON2_LANES: u32 = 1;
+/// 假库身份种子的派生标签：只从口令因子 + 设备因子的种子密钥推出，不落盘。
+const DURESS_IDENTITY_SEED_INFO: &[u8] = b"nyarl-duress-identity-seed-v1";
 
-type ParsedLoginVerifier = ([u8; LOGIN_SALT_LEN], [u8; LOGIN_HASH_LEN]);
 type LockoutPlainRecords = (Option<Vec<u8>>, Option<Vec<u8>>);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -129,66 +131,49 @@ fn login_base_key(
     Ok(out)
 }
 
-fn read_login_verifier(storage: &AppStorage) -> Result<Option<ParsedLoginVerifier>, PqcError> {
-    let stored: Option<Vec<u8>> =
-        AppStorage::ks_read(&storage.db, &storage.auth_ks, |snap, ks| {
-            Ok(snap
-                .get(ks, LOGIN_VERIFIER_KEY)
-                .map_err(|e| PqcError::Storage(format!("get login verifier: {e}")))?
-                .map(|value| value.as_ref().to_vec()))
-        })?;
-    let Some(stored) = stored else {
-        return Ok(None);
-    };
-    if !stored.starts_with(LOGIN_VERIFIER_PREFIX) {
-        return Err(PqcError::Crypto(
-            "unsupported login verifier version".into(),
-        ));
-    }
-    let salt_start = LOGIN_VERIFIER_PREFIX.len();
-    let salt_end = salt_start
-        .checked_add(LOGIN_SALT_LEN)
-        .ok_or_else(|| PqcError::Crypto("login verifier overflow".into()))?;
-    let verifier_end = salt_end
-        .checked_add(LOGIN_HASH_LEN)
-        .ok_or_else(|| PqcError::Crypto("login verifier overflow".into()))?;
-    if stored.len() != verifier_end {
-        return Err(PqcError::Crypto("invalid login verifier record".into()));
-    }
-    let salt = <[u8; LOGIN_SALT_LEN]>::try_from(
-        stored
-            .get(salt_start..salt_end)
-            .ok_or_else(|| PqcError::Crypto("login verifier salt missing".into()))?,
-    )
-    .map_err(|_| PqcError::Crypto("invalid login verifier salt".into()))?;
-    let verifier = <[u8; LOGIN_HASH_LEN]>::try_from(
-        stored
-            .get(salt_end..verifier_end)
-            .ok_or_else(|| PqcError::Crypto("login verifier value missing".into()))?,
-    )
-    .map_err(|_| PqcError::Crypto("invalid login verifier value".into()))?;
-    Ok(Some((salt, verifier)))
+/// 一次口令命中：命中的是哪个密钥槽，以及由该槽 salt 派生出的密钥材料。
+///
+/// `slot` 只在内存里用来区分真假库，不落盘、不参与任何持久化结构。
+struct PassphraseMatch {
+    slot: usize,
+    base_key: Zeroizing<[u8; 32]>,
+    passphrase_factor: Zeroizing<[u8; 32]>,
 }
 
-fn matching_passphrase_factor(
+/// 口令分发：两个密钥槽各做一次完整派生与恒定时间校验，顺序固定、不短路。
+///
+/// 未使用的槽是 48 字节随机（salt + verifier），跟已使用的槽流程完全一样：
+/// 错口令与「这个槽从来没被设置过」都是两次 Argon2id 加两次恒定时间比较，
+/// 没有任何分支能区别“该区存在但口令错”与“该区不存在”。
+fn match_passphrase(
+    storage: &AppStorage,
     passphrase: &str,
-    salt: &[u8; LOGIN_SALT_LEN],
-    expected_verifier: &[u8; LOGIN_HASH_LEN],
-) -> Result<Option<(Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>)>, PqcError> {
-    use subtle::ConstantTimeEq as _;
+) -> Result<Option<PassphraseMatch>, PqcError> {
+    let [real_salt, duress_salt] = storage.db.key_slot_salts();
+    let real_base = login_base_key(passphrase, &real_salt)?;
+    let duress_base = login_base_key(passphrase, &duress_salt)?;
+    let (_real_verifier, real_factor) = kdf::derive_login_subkeys(&real_base)?;
+    let (_duress_verifier, duress_factor) = kdf::derive_login_subkeys(&duress_base)?;
 
-    let base_key = login_base_key(passphrase, salt)?;
-    let (computed_verifier, passphrase_factor) = kdf::derive_login_subkeys(&base_key)?;
-    if computed_verifier
-        .as_ref()
-        .ct_eq(expected_verifier)
-        .unwrap_u8()
-        == 1
-    {
-        Ok(Some((base_key, passphrase_factor)))
-    } else {
-        Ok(None)
+    let real_hit = storage.db.verify_slot(SLOT_REAL, &real_base)?;
+    let duress_hit = storage.db.verify_slot(SLOT_DURESS, &duress_base)?;
+
+    // 真库优先：真口令与假口令被强制不同，两个槽同时命中在构造上不可能。
+    if real_hit {
+        return Ok(Some(PassphraseMatch {
+            slot: SLOT_REAL,
+            base_key: real_base,
+            passphrase_factor: real_factor,
+        }));
     }
+    if duress_hit {
+        return Ok(Some(PassphraseMatch {
+            slot: SLOT_DURESS,
+            base_key: duress_base,
+            passphrase_factor: duress_factor,
+        }));
+    }
+    Ok(None)
 }
 
 /// 解封容器头部保存的设备因子（供存储容器派生设备区密钥）。
@@ -424,11 +409,66 @@ pub fn verify_login_passphrase(storage: &AppStorage, passphrase: &str) -> Result
             "profile does not use the supported device-bound login format".into(),
         ));
     }
-    let Some((salt, expected_verifier)) = read_login_verifier(storage)? else {
-        return Err(PqcError::Crypto("login verifier is missing".into()));
-    };
-    Ok(matching_passphrase_factor(passphrase, &salt, &expected_verifier)?.is_some())
+    Ok(match_passphrase(storage, passphrase)?.is_some())
 }
+
+/// 设置（或更换）假库口令。
+///
+/// 只改容器头部假库密钥槽的 48 字节（新随机 salt + 新 verifier）：文件长度、
+/// 页日志、其余任何字节不变，所以从文件看不出这个槽从哪一刻开始存在。换口令
+/// 等于换掉旧假库的全部密钥，旧假库内容随之永久不可读。
+///
+/// 不要求当前会话是真库：从假库会话调用时抹掉的就是它自己的口令，写盘字节与
+/// 真库会话完全一致——否则「该命令在假库会话里报错」本身就是一个指认假库的
+/// 预言机。
+///
+/// # Errors
+///
+/// 口令不合规、档案不是当前登录格式、没有已解锁的库会话、新口令等于真口令，
+/// 或头部写盘失败时返回 `PqcError`。
+pub fn set_duress_passphrase(storage: &AppStorage, passphrase: &str) -> Result<(), PqcError> {
+    validate_login_passphrase(passphrase)?;
+    if login_mode(storage)? != LoginMode::Passphrase {
+        return Err(PqcError::Crypto(
+            "profile does not use the supported device-bound login format".into(),
+        ));
+    }
+    let [real_salt, _duress_salt] = storage.db.key_slot_salts();
+    let real_base = login_base_key(passphrase, &real_salt)?;
+    // 假口令必须与真口令不同：否则同一个口令同时命中两个槽，假库就失去意义。
+    if storage.db.verify_slot(SLOT_REAL, &real_base)? {
+        return Err(PqcError::Crypto(
+            "the duress passphrase must differ from the real passphrase".into(),
+        ));
+    }
+
+    let mut salt = [0u8; LOGIN_SALT_LEN];
+    rand::RngCore::fill_bytes(&mut rand::rng(), &mut salt);
+    let base_key = login_base_key(passphrase, &salt)?;
+    let (verifier, _passphrase_factor) = kdf::derive_login_subkeys(&base_key)?;
+    storage.db.attach_duress_passphrase(&salt, &verifier)?;
+    Ok(())
+}
+
+/// 清掉假库口令槽（抹成新的 CSPRNG 随机字节）。
+///
+/// 旧假库的 salt 与 verifier 一起消失，旧假库的页从此没有任何可推的密钥，
+/// 等价于被密码学抹除；文件长度与页字节不变。同样不区分当前会话是真库还是
+/// 假库——从假库会话清掉的就是自己的口令，写盘字节一致。
+///
+/// # Errors
+///
+/// 档案不是当前登录格式、没有已解锁的库会话或头部写盘失败时返回 `PqcError`。
+pub fn clear_duress_passphrase(storage: &AppStorage) -> Result<(), PqcError> {
+    if login_mode(storage)? != LoginMode::Passphrase {
+        return Err(PqcError::Crypto(
+            "profile does not use the supported device-bound login format".into(),
+        ));
+    }
+    storage.db.clear_duress_passphrase()?;
+    Ok(())
+}
+
 pub fn unlock_login_identity_seed(
     storage: &AppStorage,
     passphrase: &str,
@@ -438,16 +478,11 @@ pub fn unlock_login_identity_seed(
             "profile does not use the supported device-bound login format".into(),
         ));
     }
-    let Some((salt, expected_verifier)) = read_login_verifier(storage)? else {
-        return Err(PqcError::Crypto("login verifier is missing".into()));
-    };
-    let Some((base_key, passphrase_factor)) =
-        matching_passphrase_factor(passphrase, &salt, &expected_verifier)?
-    else {
+    let Some(hit) = match_passphrase(storage, passphrase)? else {
         return Ok(None);
     };
-    // 口令与容器头部的校验值一致：解锁口令区并补完待办的旧库导入。
-    storage.unlock_container(&base_key)?;
+    // 口令与容器头部的校验值一致：解锁命中槽对应的区并补完待办的旧库导入。
+    storage.unlock_container(hit.slot, &hit.base_key)?;
 
     let (wrapped_record, device_binding_record): (Option<Vec<u8>>, Option<Vec<u8>>) =
         AppStorage::ks_read(&storage.db, &storage.auth_ks, |snap, ks| {
@@ -471,18 +506,27 @@ pub fn unlock_login_identity_seed(
     let sealed_device_secret = device_binding_record
         .strip_prefix(LOGIN_DEVICE_BINDING_PREFIX)
         .ok_or_else(|| PqcError::Crypto("unsupported login TPM binding version".into()))?;
+    // 两条路径做完全同样的工作：读记录 → 解封设备因子 → 派生种子密钥 → 对同
+    // 一份密文做一次 AEAD 尝试。真库命中时取回种子；假库命中时那次尝试必然
+    // 不成功，改用同一枚种子密钥派生出假库自己的身份种子。
     let device_secret = unseal_login_device_secret(sealed_device_secret)?;
     let seed_wrap_key =
-        kdf::derive_device_bound_login_seed_key(&passphrase_factor, &device_secret)?;
-    let plaintext = Zeroizing::new(sealed_box::open(&seed_wrap_key, ciphertext)?);
-    if plaintext.len() != 32 {
-        return Err(PqcError::Crypto(
-            "wrapped identity seed has invalid length".into(),
-        ));
+        kdf::derive_device_bound_login_seed_key(&hit.passphrase_factor, &device_secret)?;
+    let opened = sealed_box::open(&seed_wrap_key, ciphertext);
+    // 假库种子无论命中与否都先算出来：两条路径的 HKDF 次数一样，不受命中影响。
+    let duress_seed = Zeroizing::new(kdf::hkdf_expand_32(&*seed_wrap_key, DURESS_IDENTITY_SEED_INFO)?);
+    if hit.slot == SLOT_REAL {
+        let plaintext = Zeroizing::new(opened?);
+        if plaintext.len() != 32 {
+            return Err(PqcError::Crypto(
+                "wrapped identity seed has invalid length".into(),
+            ));
+        }
+        let mut identity_seed = Zeroizing::new([0u8; 32]);
+        identity_seed.copy_from_slice(plaintext.as_slice());
+        return Ok(Some(identity_seed));
     }
-    let mut identity_seed = Zeroizing::new([0u8; 32]);
-    identity_seed.copy_from_slice(plaintext.as_slice());
-    Ok(Some(identity_seed))
+    Ok(Some(duress_seed))
 }
 
 /// 锁定 —— 从内存擦除缓存的派生密钥
@@ -1162,5 +1206,128 @@ mod tests {
         assert_eq!(login_mode(&storage).unwrap(), LoginMode::UnsupportedLegacy);
         assert!(verify_login_passphrase(&storage, "ArbitraryPass9").is_err());
         assert!(set_login_passphrase(&storage, "ReplacementPass9", &[0x33; 32]).is_err());
+    }
+
+    /// 按 app 启动时的同一套调用建一个房间：MLS 群组 + 房间密钥加密 + 写 rooms 键空间。
+    fn seed_room(storage: &AppStorage, room_id: [u8; 32], peer: &str) {
+        let state = crate::crypto::mls_group::MlsGroupState::create(room_id.to_vec(), peer, 0, false)
+            .expect("创建 MLS 群组");
+        let enc_key = crate::crypto::mls_group::derive_room_key(&room_id).expect("派生房间密钥");
+        let data = state.serialize_encrypted(&enc_key).expect("加密群组状态");
+        let db_key = format!("room:state:{}", hex::encode(room_id));
+        AppStorage::ks_write(&storage.db, &storage.rooms_ks, |tx, ks| {
+            tx.insert(ks, db_key.as_bytes(), &data);
+            Ok(())
+        })
+        .expect("写入房间状态");
+    }
+
+    fn stored_room_ids(storage: &AppStorage) -> Vec<String> {
+        let mut ids: Vec<String> = crate::app::helpers::load_rooms_from_disk_raw(storage)
+            .into_iter()
+            .map(|(room_id, _)| hex::encode(room_id))
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// 假口令登录：打开的是独立且初始为空的库；按启动时同一条路径建默认房间后
+    /// 切回真口令，两边互相看不见对方的房间。
+    #[test]
+    fn duress_passphrase_opens_an_independent_empty_vault() {
+        let _guard = cached_key_test_lock();
+        let storage = temp_storage();
+        let real_seed = [0x11u8; 32];
+        set_login_passphrase(&storage, "CorrectHorse9", &real_seed).unwrap();
+        set_cached_key_for_test([0x7Au8; 32]);
+
+        // 真库：一个自有房间。
+        let real_room = [0x01u8; 32];
+        seed_room(&storage, real_room, "real-peer");
+        assert_eq!(stored_room_ids(&storage), vec![hex::encode(real_room)]);
+
+        set_duress_passphrase(&storage, "DecoyHorse77").unwrap();
+        assert!(verify_login_passphrase(&storage, "DecoyHorse77").unwrap());
+
+        // 假口令登录：身份种子不同，库是空的。
+        let decoy_seed = unlock_login_identity_seed(&storage, "DecoyHorse77")
+            .unwrap()
+            .expect("假口令应能登录");
+        assert_ne!(*decoy_seed, real_seed, "假库不得拿到真库的身份种子");
+        assert!(stored_room_ids(&storage).is_empty(), "假库初始应空白");
+        assert_eq!(
+            AppStorage::ks_read(&storage.db, &storage.history_ks, |snap, ks| Ok(snap
+                .iter(ks)
+                .count()))
+            .unwrap(),
+            0,
+            "假库初始无历史"
+        );
+
+        // 首次打开生成最小可用状态：一个默认房间（与真库同一条代码路径）。
+        let default_room = crate::app::helpers::default_room_id();
+        seed_room(&storage, default_room, "decoy-peer");
+        assert_eq!(stored_room_ids(&storage), vec![hex::encode(default_room)]);
+
+        // 切回真口令：只看得到真库那个房间，看不到假库刚建的默认房间。
+        let back = unlock_login_identity_seed(&storage, "CorrectHorse9")
+            .unwrap()
+            .expect("真口令仍可登录");
+        assert_eq!(*back, real_seed);
+        assert_eq!(stored_room_ids(&storage), vec![hex::encode(real_room)]);
+    }
+
+    /// 假口令不得等于真口令；/duress 在两个会话里行为完全一致（否则就是预言机）。
+    #[test]
+    fn duress_passphrase_must_differ_and_the_command_behaves_the_same_in_both_vaults() {
+        let storage = temp_storage();
+        set_login_passphrase(&storage, "CorrectHorse9", &[0x22u8; 32]).unwrap();
+        set_duress_passphrase(&storage, "DecoyHorse77").unwrap();
+
+        // 与真口令相同：拒绝（否则一个口令同时命中两个槽）。
+        assert!(set_duress_passphrase(&storage, "CorrectHorse9").is_err());
+        // 不合规的口令同样拒绝。
+        assert!(set_duress_passphrase(&storage, "short").is_err());
+
+        // 假库会话里 /duress 不报错：照常改/清的就是槽 B（它自己）。否则
+        // 「这个命令在假库会话里失败」就是一条指认假库的预言机。
+        let duress_seed = unlock_login_identity_seed(&storage, "DecoyHorse77")
+            .unwrap()
+            .expect("假口令登录");
+        set_duress_passphrase(&storage, "AnotherHorse5").expect("假库会话里也应能设置");
+        // 新口令接管槽 B，旧口令失效，真口令不受影响。
+        assert!(!verify_login_passphrase(&storage, "DecoyHorse77").unwrap());
+        assert!(verify_login_passphrase(&storage, "AnotherHorse5").unwrap());
+        let real_seed = unlock_login_identity_seed(&storage, "CorrectHorse9")
+            .unwrap()
+            .expect("真口令仍登录真库");
+        assert_ne!(real_seed.as_ref(), duress_seed.as_ref());
+
+        // 从假库会话再清一次：同样成功，清掉的是槽 B。
+        unlock_login_identity_seed(&storage, "AnotherHorse5")
+            .unwrap()
+            .expect("新假口令登录");
+        clear_duress_passphrase(&storage).expect("假库会话里也应能清除");
+        assert!(!verify_login_passphrase(&storage, "AnotherHorse5").unwrap());
+        assert!(verify_login_passphrase(&storage, "CorrectHorse9").unwrap());
+    }
+
+    /// 错口令登录失败不得写盘：文件一个字节都不变，也不释放任何会话密钥。
+    #[test]
+    fn failed_login_leaves_the_container_bytes_untouched() {
+        let storage = temp_storage();
+        set_login_passphrase(&storage, "CorrectHorse9", &[0x33u8; 32]).unwrap();
+        set_duress_passphrase(&storage, "DecoyHorse77").unwrap();
+        let path = storage.db.path();
+        let before = std::fs::read(&path).unwrap();
+
+        assert_eq!("WrongHorse99".len(), "DecoyHorse77".len());
+        assert!(!verify_login_passphrase(&storage, "WrongHorse99").unwrap());
+        assert!(unlock_login_identity_seed(&storage, "WrongHorse99")
+            .unwrap()
+            .is_none());
+
+        let after = std::fs::read(&path).unwrap();
+        assert_eq!(before, after, "失败的登录尝试不得留下任何字节痕迹");
     }
 }

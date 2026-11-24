@@ -143,16 +143,16 @@ fn try_issue_mls_welcome(app: &mut App, room_id: [u8; 32], from: &str) -> bool {
         if !state.is_creator() || state.is_pending_join() {
             return None;
         }
-        let pq_room_key = state.pq_room_key_bytes()?;
+        let pq_room_key_handoff = state.pq_room_key_handoff().ok()?.encode();
         Some(
             state
                 .produce_welcome(&key_package)
-                .map(|(welcome, ratchet_tree)| (welcome, ratchet_tree, pq_room_key)),
+                .map(|(welcome, ratchet_tree)| (welcome, ratchet_tree, pq_room_key_handoff)),
         )
     });
     let short = &from[..12.min(from.len())];
     match result {
-        Some(Ok((welcome, ratchet_tree, pq_room_key))) => {
+        Some(Ok((welcome, ratchet_tree, pq_room_key_handoff))) => {
             if let Err(e) = persist_room_state(app, &room_id) {
                 app.add_msg(MsgDir::System, "", &format!("保存 MLS 状态失败: {e}"));
                 return true;
@@ -164,7 +164,7 @@ fn try_issue_mls_welcome(app: &mut App, room_id: [u8; 32], from: &str) -> bool {
                     room_id,
                     welcome,
                     ratchet_tree,
-                    pq_room_key,
+                    pq_room_key_handoff,
                 },
             );
             app.room.authorized_mls_peers.remove(&authorization_key);
@@ -295,10 +295,6 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
             app.net.has_1v1 = true;
             app.net.status_text = crate::ui::l10n::tr_fmt1("session_with", &&peer_id_hex[..12]);
             app.add_msg(MsgDir::System, "", crate::ui::l10n::tr("e2e_established"));
-            // 弹出聊天窗口
-            if let Some(ref ipc) = app.ipc_server {
-                ipc.spawn_child(&peer_id_hex);
-            }
             let real_pk = match ed25519_dalek::VerifyingKey::from_bytes(&peer_pk) {
                 Ok(k) => k,
                 Err(_) => return,
@@ -375,20 +371,8 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
             }
         }
         NetEvent::Message { from, text } => {
-            let routed = app.ipc_server.as_ref().is_some_and(|ipc| {
-                ipc.send_to_child(
-                    &from,
-                    crate::ipc::IpcToChild::Msg {
-                        sender: from.chars().take(12).collect(),
-                        text: text.clone(),
-                        time: now_time(),
-                    },
-                )
-            });
-            if !routed {
-                let sender: String = from.chars().take(16).collect();
-                app.add_msg(MsgDir::Received, &sender, &text);
-            }
+            let sender: String = from.chars().take(16).collect();
+            app.add_msg(MsgDir::Received, &sender, &text);
         }
         NetEvent::FileStartRx {
             from,
@@ -675,7 +659,7 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
             room_id,
             welcome,
             ratchet_tree,
-            pq_room_key,
+            pq_room_key_handoff,
         } => {
             let authorization_key = (room_id, from.clone());
             if !app
@@ -702,7 +686,13 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
                     state
                         .join_from_welcome(&welcome, &ratchet_tree)
                         .map_err(|e| e.to_string())?;
-                    state.install_initial_pq_room_key(pq_room_key);
+                    let handoff = crate::crypto::mls_group::PqRoomKeyHandoff::decode(
+                        &pq_room_key_handoff,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    state
+                        .install_pq_room_key_handoff(&handoff)
+                        .map_err(|e| e.to_string())?;
                     Ok(())
                 });
             match joined {
@@ -805,9 +795,6 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
             peer_id_hex: peer,
             session_id,
         } => {
-            if let Some(ref ipc) = app.ipc_server {
-                ipc.kill_child(&peer);
-            }
             app.add_msg(
                 MsgDir::System,
                 "",
@@ -980,19 +967,8 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
                     );
                     msg.room_id = Some(hex::encode(room_id));
 
-                    let room_hex = hex::encode(room_id);
-                    let routed = app.ipc_server.as_ref().is_some_and(|ipc| {
-                        ipc.send_to_child(
-                            &room_hex,
-                            crate::ipc::IpcToChild::Msg {
-                                sender: short.to_owned(),
-                                text: format!("[Room] {}", String::from_utf8_lossy(&plaintext)),
-                                time: msg.time.clone(),
-                            },
-                        )
-                    });
                     // 只进内存（未固定房间重启即消失）；固定过的房间才写加密历史
-                    crate::service::room::record_room_message(app, &room_id, &msg, !routed);
+                    crate::service::room::record_room_message(app, &room_id, &msg, true);
                     if let Some(ref storage) = app.storage {
                         if let Some(state) = app.room.room_keys.get(&room_id) {
                             let rid = room_id;

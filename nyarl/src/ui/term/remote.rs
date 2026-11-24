@@ -5,7 +5,7 @@
 use crate::app::App;
 use crate::daemon::client::DaemonClient;
 use crate::ipc::mirror;
-use crate::ipc::proto::{ClientMsg, DaemonMsg, MouseKindMsg};
+use crate::ipc::proto::{ClientMsg, DaemonMsg};
 use crate::ui::term::{layout, TuiState};
 use crossterm::{
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
@@ -28,12 +28,7 @@ pub fn run_tui_remote(
 ) -> Result<(), String> {
     enable_raw_mode().map_err(|e| format!("终端原始模式失败: {e}"))?;
     let mut stdout = io::stdout();
-    execute!(
-        stdout,
-        EnterAlternateScreen,
-        crossterm::event::EnableMouseCapture
-    )
-    .map_err(|e| format!("进入备用屏幕失败: {e}"))?;
+    execute!(stdout, EnterAlternateScreen).map_err(|e| format!("进入备用屏幕失败: {e}"))?;
     execute!(stdout, crossterm::event::EnableBracketedPaste)
         .map_err(|e| format!("开启粘贴模式失败: {e}"))?;
     let backend = CrosstermBackend::new(stdout);
@@ -46,8 +41,7 @@ pub fn run_tui_remote(
     let _ = execute!(
         terminal.backend_mut(),
         crossterm::event::DisableBracketedPaste,
-        LeaveAlternateScreen,
-        crossterm::event::DisableMouseCapture
+        LeaveAlternateScreen
     );
     let _ = terminal.show_cursor();
     result
@@ -99,19 +93,6 @@ fn event_loop(
                         return Ok(());
                     }
                     client.send(&ClientMsg::key(key))?;
-                }
-                Event::Mouse(mouse) => {
-                    tui.needs_redraw = true;
-                    let size = terminal
-                        .size()
-                        .map_err(|e| format!("读取终端尺寸失败: {e}"))?;
-                    client.send(&ClientMsg::Mouse {
-                        kind: MouseKindMsg::from_kind(mouse.kind),
-                        column: mouse.column,
-                        row: mouse.row,
-                        width: size.width,
-                        height: size.height,
-                    })?;
                 }
                 Event::Paste(text) => {
                     tui.needs_redraw = true;

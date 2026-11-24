@@ -293,7 +293,6 @@ pub struct App {
     pub auth: AppAuth,
     pub room: AppRoom,
     pub cfg: AppCfg,
-    pub ipc_server: Option<crate::ipc::server::IpcServer>,
     /// 远程（daemon 驱动）模式下的镜像字段
     pub mirror: AppMirror,
 }

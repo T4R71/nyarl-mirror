@@ -28,6 +28,135 @@ const ROOM_RATCHET_INTERVAL: u32 = 10;
 /// 保留最近 K 代 pq_key 用于解密延迟消息
 const ROOM_RATCHET_HISTORY: usize = 5;
 
+/// 房间密钥交接负载的线格式版本
+pub const PQ_HANDOFF_VERSION: u8 = 1;
+/// 交接负载里最多携带的接收计数器条数（防止对端塞入超大负载）
+pub const PQ_HANDOFF_MAX_RECV_COUNTERS: usize = 256;
+
+/// 房间层密钥交接负载（H1）
+///
+/// 创建者把 `PqRoomKey` 交给新成员时，必须同时交出内层棘轮状态。
+/// 只给密钥会让加入者的 `pq_gen`/计数器从 0 开始，与创建者已推进的代次错位，
+/// 之后创建者发出的消息加入者永远解不开（反向也永远对不上）。
+#[derive(Clone)]
+pub struct PqRoomKeyHandoff {
+    /// 房间密钥轮换代次
+    pub generation: u32,
+    /// 内层 pq 棘轮代次
+    pub pq_gen: u16,
+    /// 发送计数器（接收方从同一计数继续，避免落代/跳代）
+    pub encrypt_counter: u32,
+    /// 历史 pq_key（旧代次，用于解密仍在途的延迟消息）
+    pub pq_key_history: Vec<(u16, [u8; 32])>,
+    /// 接收计数器（发送者 key → 最后 counter）
+    pub recv_counters: Vec<([u8; 32], u32)>,
+    /// 密钥本体
+    pub key: [u8; 32],
+}
+
+fn handoff_field<const N: usize>(data: &[u8], offset: usize) -> Result<[u8; N], PqcError> {
+    data.get(offset..offset + N)
+        .ok_or_else(|| PqcError::Format("交接负载截断".into()))?
+        .try_into()
+        .map_err(|_e| PqcError::Format("交接负载字段长度不符".into()))
+}
+
+impl PqRoomKeyHandoff {
+    /// 序列化：[ver:1][gen:4][pq_gen:2][counter:4][hist_len:1][hist(gen:2,key:32)*][recv_len:2][recv(key:32,counter:4)*][key:32]
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let skip = self.pq_key_history.len().saturating_sub(ROOM_RATCHET_HISTORY);
+        let history: Vec<&(u16, [u8; 32])> = self.pq_key_history.iter().skip(skip).collect();
+        let recv: Vec<&([u8; 32], u32)> = self
+            .recv_counters
+            .iter()
+            .take(PQ_HANDOFF_MAX_RECV_COUNTERS)
+            .collect();
+        let mut out = Vec::with_capacity(12 + history.len() * 34 + 2 + recv.len() * 36 + 32);
+        out.push(PQ_HANDOFF_VERSION);
+        out.extend_from_slice(&self.generation.to_le_bytes());
+        out.extend_from_slice(&self.pq_gen.to_le_bytes());
+        out.extend_from_slice(&self.encrypt_counter.to_le_bytes());
+        out.push(u8::try_from(history.len()).unwrap_or(0));
+        for (generation, key) in &history {
+            out.extend_from_slice(&generation.to_le_bytes());
+            out.extend_from_slice(key.as_slice());
+        }
+        out.extend_from_slice(&u16::try_from(recv.len()).unwrap_or(0).to_le_bytes());
+        for (sender_key, counter) in &recv {
+            out.extend_from_slice(sender_key.as_slice());
+            out.extend_from_slice(&counter.to_le_bytes());
+        }
+        out.extend_from_slice(&self.key);
+        out
+    }
+
+    /// 解析并校验交接负载
+    ///
+    /// # Errors
+    ///
+    /// 版本不符、长度不符、历史条数超限或历史代次不早于当前代次时返回错误。
+    pub fn decode(data: &[u8]) -> Result<Self, PqcError> {
+        let version = *data
+            .first()
+            .ok_or_else(|| PqcError::Format("交接负载为空".into()))?;
+        if version != PQ_HANDOFF_VERSION {
+            return Err(PqcError::Format(format!(
+                "交接负载版本 {version} 不受支持（只认 {PQ_HANDOFF_VERSION}）"
+            )));
+        }
+        let generation = u32::from_le_bytes(handoff_field::<4>(data, 1)?);
+        let pq_gen = u16::from_le_bytes(handoff_field::<2>(data, 5)?);
+        let encrypt_counter = u32::from_le_bytes(handoff_field::<4>(data, 7)?);
+        let hist_len = usize::from(*data.get(11).ok_or_else(|| PqcError::Format("交接负载截断".into()))?);
+        if hist_len > ROOM_RATCHET_HISTORY {
+            return Err(PqcError::Format(format!(
+                "交接负载历史条数 {hist_len} 超过上限 {ROOM_RATCHET_HISTORY}"
+            )));
+        }
+        let mut offset = 12usize;
+        let mut pq_key_history = Vec::with_capacity(hist_len);
+        for _ in 0..hist_len {
+            let generation = u16::from_le_bytes(handoff_field::<2>(data, offset)?);
+            let key = handoff_field::<32>(data, offset + 2)?;
+            pq_key_history.push((generation, key));
+            offset += 34;
+        }
+        let recv_len = usize::from(u16::from_le_bytes(handoff_field::<2>(data, offset)?));
+        offset += 2;
+        if recv_len > PQ_HANDOFF_MAX_RECV_COUNTERS {
+            return Err(PqcError::Format(format!(
+                "交接负载接收计数器 {recv_len} 条超过上限 {PQ_HANDOFF_MAX_RECV_COUNTERS}"
+            )));
+        }
+        let mut recv_counters = Vec::with_capacity(recv_len);
+        for _ in 0..recv_len {
+            let sender_key = handoff_field::<32>(data, offset)?;
+            let counter = u32::from_le_bytes(handoff_field::<4>(data, offset + 32)?);
+            recv_counters.push((sender_key, counter));
+            offset += 36;
+        }
+        let key = handoff_field::<32>(data, offset)?;
+        offset += 32;
+        if offset != data.len() {
+            return Err(PqcError::Format("交接负载长度不符".into()));
+        }
+        if let Some((generation, _)) = pq_key_history.iter().find(|(g, _)| *g >= pq_gen) {
+            return Err(PqcError::Format(format!(
+                "交接负载历史代次 {generation} 不早于当前代次 {pq_gen}"
+            )));
+        }
+        Ok(Self {
+            generation,
+            pq_gen,
+            encrypt_counter,
+            pq_key_history,
+            recv_counters,
+            key,
+        })
+    }
+}
+
 pub struct MlsGroupState {
     group: Option<MlsGroup>,
     backend: OpenMlsRustCrypto,
@@ -49,6 +178,8 @@ pub struct MlsGroupState {
     pub pq_gen: u16,
     /// 方案B：历史 pq_key（用于解密使用旧代次的延迟消息）
     pub pq_key_history: VecDeque<(u16, Zeroizing<[u8; 32]>)>,
+    /// 被拒绝的越界 pq_gen 次数（H2：发送方自称代次不得越过本地代次+1）
+    pub pq_gen_rejects: u64,
     room_auth_signing_seed: Zeroizing<[u8; 32]>,
     development_room_genesis: Option<SignedDevelopmentRoomGenesis>,
 }
@@ -167,6 +298,7 @@ impl MlsGroupState {
             pq_room_key_gen: 0,
             pq_gen: 0,
             pq_key_history: VecDeque::with_capacity(ROOM_RATCHET_HISTORY),
+            pq_gen_rejects: 0,
             room_auth_signing_seed: generate_room_auth_signing_seed(),
             development_room_genesis: None,
         })
@@ -218,6 +350,7 @@ impl MlsGroupState {
             pq_room_key_gen: 0,
             pq_gen: 0,
             pq_key_history: VecDeque::with_capacity(ROOM_RATCHET_HISTORY),
+            pq_gen_rejects: 0,
             room_auth_signing_seed: generate_room_auth_signing_seed(),
             development_room_genesis: None,
         })
@@ -1033,6 +1166,7 @@ impl MlsGroupState {
             pq_room_key_gen,
             pq_gen,
             pq_key_history,
+            pq_gen_rejects: 0,
             room_auth_signing_seed,
             development_room_genesis,
         })
@@ -1082,8 +1216,10 @@ impl MlsGroupState {
 
             outer_plain
         } else {
-            // 无 pq_key 时直接发送明文
-            plaintext.to_vec()
+            // H3: 没有房间层密钥时必须失败，不得降级为明文
+            return Err(PqcError::Crypto(
+                "房间未安装 PqRoomKey，拒绝以明文发送（fail-closed）".into(),
+            ));
         };
 
         // 外层: MLS 加密
@@ -1181,23 +1317,28 @@ impl MlsGroupState {
                 .map(|(generation, key)| (*generation, Zeroizing::new(**key)))
                 .collect();
 
-            // 方案B: 如果对方代次更先进，在候选状态中追赶
-            if msg_pq_gen > candidate_pq_gen {
-                let steps = msg_pq_gen.wrapping_sub(candidate_pq_gen);
-                if steps > 100 {
-                    return Err(PqcError::Crypto("pq_gen 差距过大".into()));
+            // H2: pq_gen 由发送方在密文头自称。本地只允许「当前代」或「当前代+1」：
+            // 一步以上的跳跃等于让发送方自行推进棘轮并让其他成员状态错位，直接拒绝并计数。
+            // 落后于当前的代次不是越界：它只能用保留的历史密钥解，且不推进本地状态。
+            let next_gen = candidate_pq_gen.wrapping_add(1);
+            if msg_pq_gen > next_gen {
+                self.pq_gen_rejects = self.pq_gen_rejects.saturating_add(1);
+                return Err(PqcError::Crypto(format!(
+                    "pq_gen {msg_pq_gen} 越界（本地 {candidate_pq_gen}，只接受当前或当前+1），已拒绝并计数 {}",
+                    self.pq_gen_rejects
+                )));
+            }
+            // 方案B: 只前进一代（若对方恰好是下一代）
+            if msg_pq_gen == next_gen {
+                let old_pqk = std::mem::take(&mut *candidate_pqk);
+                let old_gen = candidate_pq_gen;
+                candidate_pq_gen = next_gen;
+                let new_pq_key = kdf::derive_room_ratchet_key(&old_pqk)?;
+                *candidate_pqk = *new_pq_key;
+                if candidate_history.len() >= ROOM_RATCHET_HISTORY {
+                    candidate_history.pop_front();
                 }
-                for _ in 0..steps {
-                    let old_pqk = std::mem::take(&mut *candidate_pqk);
-                    let old_gen = candidate_pq_gen;
-                    candidate_pq_gen = candidate_pq_gen.wrapping_add(1);
-                    let new_pq_key = kdf::derive_room_ratchet_key(&old_pqk)?;
-                    *candidate_pqk = *new_pq_key;
-                    if candidate_history.len() >= ROOM_RATCHET_HISTORY {
-                        candidate_history.pop_front();
-                    }
-                    candidate_history.push_back((old_gen, Zeroizing::new(old_pqk)));
-                }
+                candidate_history.push_back((old_gen, Zeroizing::new(old_pqk)));
             }
 
             // 方案A: 查找正确的 pq_key（可能来自历史）
@@ -1236,7 +1377,10 @@ impl MlsGroupState {
 
             Ok(payload)
         } else {
-            Ok(plaintext)
+            // H3: 没有房间层密钥时必须失败，不得把 MLS 明文当成用户消息交付
+            return Err(PqcError::Crypto(
+                "房间未安装 PqRoomKey，拒绝解密（fail-closed）".into(),
+            ));
         }
     }
 
@@ -1320,12 +1464,94 @@ impl MlsGroupState {
 
     /// 安装初始 PqRoomKey（加入者从 Welcome 收到群主分发的密钥后调用）
     /// 新密钥开启新的内层棘轮支线，因此代号与历史一并归零。
+    ///
+    /// 仅适用于「全新密钥支线」（轮换、全新房间）。从已有房间交接密钥时必须用
+    /// `install_pq_room_key_handoff`，否则会丢掉对端的内层棘轮状态。
     pub fn install_initial_pq_room_key(&mut self, key: [u8; 32]) {
         self.pq_room_key = Some(Zeroizing::new(key));
         self.pq_room_key_gen = 0;
         self.pq_gen = 0;
         self.pq_key_history.clear();
         self.recv_counters.clear();
+    }
+
+    /// 构建房间密钥交接负载（创建者调用，H1）
+    ///
+    /// # Errors
+    ///
+    /// 本地尚未安装 `PqRoomKey` 时返回错误。
+    pub fn pq_room_key_handoff(&self) -> Result<PqRoomKeyHandoff, PqcError> {
+        let key = self.pq_room_key.as_ref().ok_or_else(|| {
+            PqcError::Crypto("房间尚未安装 PqRoomKey，无法交接给新成员".into())
+        })?;
+        Ok(PqRoomKeyHandoff {
+            generation: self.pq_room_key_gen,
+            pq_gen: self.pq_gen,
+            encrypt_counter: self.encrypt_counter,
+            pq_key_history: self
+                .pq_key_history
+                .iter()
+                .map(|(generation, key)| (*generation, **key))
+                .collect(),
+            recv_counters: self
+                .recv_counters
+                .iter()
+                .map(|(sender_key, counter)| (*sender_key, *counter))
+                .collect(),
+            key: **key,
+        })
+    }
+
+    /// 安装交接来的房间密钥与其内层棘轮状态（加入者调用，H1）
+    ///
+    /// 与 `install_initial_pq_room_key` 的区别：代次、发送计数器、历史密钥与
+    /// 接收计数器全部同步安装，加入者从创建者的当前位置继续，而不是从 0 重来。
+    ///
+    /// # Errors
+    ///
+    /// 历史代次不早于当前代次或历史条数超限时返回错误（拒绝被构造的负载）。
+    pub fn install_pq_room_key_handoff(
+        &mut self,
+        handoff: &PqRoomKeyHandoff,
+    ) -> Result<(), PqcError> {
+        if handoff.pq_key_history.len() > ROOM_RATCHET_HISTORY {
+            return Err(PqcError::Format(format!(
+                "交接历史 {} 条超过上限 {ROOM_RATCHET_HISTORY}",
+                handoff.pq_key_history.len()
+            )));
+        }
+        if let Some((generation, _)) = handoff
+            .pq_key_history
+            .iter()
+            .find(|(generation, _)| *generation >= handoff.pq_gen)
+        {
+            return Err(PqcError::Format(format!(
+                "交接历史代次 {generation} 不早于当前代次 {}",
+                handoff.pq_gen
+            )));
+        }
+        self.pq_room_key = Some(Zeroizing::new(handoff.key));
+        self.pq_room_key_gen = handoff.generation;
+        self.pq_gen = handoff.pq_gen;
+        self.encrypt_counter = handoff.encrypt_counter;
+        self.pq_key_history.clear();
+        for (generation, key) in &handoff.pq_key_history {
+            self.pq_key_history
+                .push_back((*generation, Zeroizing::new(*key)));
+        }
+        self.recv_counters = handoff
+            .recv_counters
+            .iter()
+            .take(PQ_HANDOFF_MAX_RECV_COUNTERS)
+            .map(|(sender_key, counter)| (*sender_key, *counter))
+            .collect();
+        Ok(())
+    }
+
+    /// 被拒绝的越界 pq_gen 次数（H2）
+    #[must_use]
+    pub const fn pq_gen_reject_count(&self) -> u64 {
+        self.pq_gen_rejects
     }
 
     /// 当前房间密钥轮换代次
@@ -1931,5 +2157,198 @@ mod tests {
             .expect("deserialize state");
         assert_eq!(restored.pq_room_key_gen(), 1);
         assert_eq!(restored.pq_room_key_bytes(), creator.pq_room_key_bytes());
+    }
+
+    #[test]
+    fn handoff_payload_roundtrips_and_rejects_malformed_state() {
+        let handoff = PqRoomKeyHandoff {
+            generation: 3,
+            pq_gen: 2,
+            encrypt_counter: 27,
+            pq_key_history: vec![(0, [0x01; 32]), (1, [0x02; 32])],
+            recv_counters: vec![([0x0A; 32], 5), ([0x0B; 32], 9)],
+            key: [0x42; 32],
+        };
+        let encoded = handoff.encode();
+        let decoded = PqRoomKeyHandoff::decode(&encoded).expect("decode handoff");
+        assert_eq!(decoded.generation, 3);
+        assert_eq!(decoded.pq_gen, 2);
+        assert_eq!(decoded.encrypt_counter, 27);
+        assert_eq!(
+            decoded.pq_key_history,
+            vec![(0, [0x01; 32]), (1, [0x02; 32])]
+        );
+        assert_eq!(decoded.recv_counters, vec![([0x0A; 32], 5), ([0x0B; 32], 9)]);
+        assert_eq!(decoded.key, [0x42; 32]);
+
+        // 截断、版本不符、历史代次不早于当前代次都必须拒绝
+        assert!(PqRoomKeyHandoff::decode(&encoded[..encoded.len() - 1]).is_err());
+        let mut wrong_version = encoded.clone();
+        wrong_version[0] = 0x7F;
+        assert!(PqRoomKeyHandoff::decode(&wrong_version).is_err());
+        let mut forged = handoff.clone();
+        forged.pq_key_history = vec![(5, [0x33; 32])];
+        assert!(PqRoomKeyHandoff::decode(&forged.encode()).is_err());
+    }
+
+    #[test]
+    fn creator_handoff_keeps_new_member_in_sync_after_a_full_ratchet_interval() {
+        let group_id = vec![0x77u8; 32];
+        let mut creator = MlsGroupState::create(group_id, "creator", 0, false).unwrap();
+        // 创建者在欢迎新人之前已经发满一个棘轮周期：内层 pq_gen 与发送计数器都已推进
+        for i in 0..12 {
+            let _ = creator
+                .encrypt_message(format!("pre-join {i}").as_bytes())
+                .expect("pre-join encrypt");
+        }
+        assert_eq!(creator.pq_gen, 1, "pre-join traffic must advance the ratchet");
+        assert_eq!(creator.encrypt_counter, 12);
+
+        let mut joiner = MlsGroupState::prepare_joiner("joiner").unwrap();
+        let joiner_kp = joiner.export_key_package().unwrap();
+        // 交接负载走线格式（与 MlsWelcome 一致：encode → 线 → decode）
+        let handoff_bytes = creator.pq_room_key_handoff().expect("handoff").encode();
+        let (welcome, tree) = creator.produce_welcome(&joiner_kp).unwrap();
+        joiner.join_from_welcome(&welcome, &tree).unwrap();
+        let handoff = PqRoomKeyHandoff::decode(&handoff_bytes).expect("decode handoff");
+        joiner
+            .install_pq_room_key_handoff(&handoff)
+            .expect("install handoff");
+        assert_eq!(joiner.pq_gen, creator.pq_gen);
+        assert_eq!(joiner.encrypt_counter, 12);
+        assert_eq!(joiner.pq_room_key_gen(), creator.pq_room_key_gen());
+
+        // 创建者 → 加入者：跨过两个棘轮周期仍能解开
+        for i in 0..12 {
+            let ct = creator
+                .encrypt_message(format!("post-join {i}").as_bytes())
+                .expect("post-join encrypt");
+            assert_eq!(
+                joiner.decrypt_message(&ct).expect("joiner decrypt"),
+                format!("post-join {i}").into_bytes()
+            );
+        }
+        // 加入者 → 创建者
+        for i in 0..12 {
+            let ct = joiner
+                .encrypt_message(format!("reply {i}").as_bytes())
+                .expect("joiner encrypt");
+            assert_eq!(
+                creator.decrypt_message(&ct).expect("creator decrypt"),
+                format!("reply {i}").into_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn raw_key_only_install_desyncs_a_new_member() {
+        // 回归反证：旧的「只交接 32 字节密钥」路径在创建者已推进代次后必然解不开，
+        // 这正是 H1 要修的缺陷；本用例证明上面那条测试确实能抓到这个错误。
+        let group_id = vec![0x7Au8; 32];
+        let mut creator = MlsGroupState::create(group_id, "creator", 0, false).unwrap();
+        for i in 0..12 {
+            let _ = creator
+                .encrypt_message(format!("pre-join {i}").as_bytes())
+                .expect("pre-join encrypt");
+        }
+        assert_eq!(creator.pq_gen, 1);
+
+        let mut joiner = MlsGroupState::prepare_joiner("joiner").unwrap();
+        let joiner_kp = joiner.export_key_package().unwrap();
+        let raw_key = creator.pq_room_key_bytes().expect("room key");
+        let (welcome, tree) = creator.produce_welcome(&joiner_kp).unwrap();
+        joiner.join_from_welcome(&welcome, &tree).unwrap();
+        joiner.install_initial_pq_room_key(raw_key);
+        assert_eq!(joiner.pq_gen, 0);
+
+        let ct = creator.encrypt_message(b"after join").expect("encrypt");
+        assert!(
+            joiner.decrypt_message(&ct).is_err(),
+            "只交接原始密钥时加入者必然解不开（H1）"
+        );
+    }
+
+    #[test]
+    fn forged_large_pq_gen_is_rejected_and_leaves_pq_state_untouched() {
+        // 三人房间：攻击者（成员，拿得到密钥链）、受害者（创建者）、
+        // 无辜成员（代次仍为 0）。
+        let (mut victim, mut attacker, mut innocent) = setup_three_member_group();
+        let original_key = victim.pq_room_key_bytes();
+        let original_gen = victim.pq_gen;
+        let original_history = pq_history_snapshot(&victim);
+        let original_counters = victim.recv_counters.clone();
+        assert_eq!(original_gen, 0);
+
+        // 攻击者自己把密钥链推到第 100 代（对成员来说只是 100 次哈希），
+        // 然后用第 100 代的密钥封一条真正的消息，在密文头里自称 pq_gen=100。
+        let mut key = Zeroizing::new(attacker.pq_room_key_bytes().expect("attacker key"));
+        for _ in 0..100 {
+            key = kdf::derive_room_ratchet_key(&*key).expect("derive ratchet key");
+        }
+        use openmls::prelude::tls_codec::Serialize as _;
+        let epoch_id = attacker
+            .group
+            .as_ref()
+            .expect("attacker group")
+            .epoch()
+            .tls_serialize_detached()
+            .expect("epoch serialize");
+        let counter = 0u32;
+        let msg_key = kdf::derive_room_message_key(&*key, &epoch_id, counter).expect("msg key");
+        let inner = sealed_box::seal(&msg_key, b"forged high generation payload");
+        let mut malicious_plaintext = Vec::with_capacity(6 + inner.len());
+        malicious_plaintext.extend_from_slice(&counter.to_le_bytes());
+        malicious_plaintext.extend_from_slice(&100u16.to_le_bytes());
+        malicious_plaintext.extend_from_slice(&inner);
+        let malicious = encrypt_raw_application(&mut attacker, &malicious_plaintext);
+
+        let err = victim
+            .decrypt_message(&malicious)
+            .expect_err("forged pq_gen must be rejected");
+        assert!(err.to_string().contains("越界"), "unexpected: {err}");
+        assert_eq!(victim.pq_gen_reject_count(), 1);
+        // 状态完全不变：密钥、代次、历史、接收计数器
+        assert_eq!(victim.pq_gen, original_gen);
+        assert_eq!(victim.pq_room_key_bytes(), original_key);
+        assert_eq!(pq_history_snapshot(&victim), original_history);
+        assert_eq!(victim.recv_counters, original_counters);
+
+        // 关键回归：被拒后，仍待在 0 代的无辜成员发来的消息必须还能解开。
+        // 旧实现会在这里已经把本地代次推到 100（历史只留 5 代），两边永久错位。
+        let innocent_ct = innocent
+            .encrypt_message(b"innocent still at generation zero")
+            .expect("innocent encrypt");
+        assert_eq!(
+            victim.decrypt_message(&innocent_ct).expect("innocent decrypt"),
+            b"innocent still at generation zero"
+        );
+        assert_eq!(victim.pq_gen_reject_count(), 1);
+    }
+
+    #[test]
+    fn missing_room_key_fails_closed_for_encrypt_and_decrypt() {
+        let (mut sender, mut receiver) = setup_group_pair();
+        receiver.pq_room_key = None;
+
+        // 加密侧：无密钥直接报错，不产生任何输出
+        let err = receiver
+            .encrypt_message(b"must not leave in the clear")
+            .expect_err("encrypt without room key must fail");
+        assert!(err.to_string().contains("PqRoomKey"), "unexpected: {err}");
+        assert!(!err.to_string().contains("must not leave"));
+
+        // 解密侧：对端发来的裸明文（没有内层包裹）不得被当成用户消息交付
+        let raw_plain = encrypt_raw_application(&mut sender, b"bare plaintext from peer");
+        let err = receiver
+            .decrypt_message(&raw_plain)
+            .expect_err("decrypt without room key must fail");
+        assert!(err.to_string().contains("PqRoomKey"), "unexpected: {err}");
+
+        // 正常包裹的消息同样拒绝
+        let wrapped = sender.encrypt_message(b"wrapped message").expect("encrypt");
+        let err = receiver
+            .decrypt_message(&wrapped)
+            .expect_err("wrapped must fail too");
+        assert!(err.to_string().contains("PqRoomKey"), "unexpected: {err}");
     }
 }
