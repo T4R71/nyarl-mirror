@@ -20,6 +20,10 @@ path = "src/bin/nyarl-relay.rs"
 name = "nyarl-daemon"
 path = "src/bin/nyarl-daemon.rs"
 
+[[bin]]
+name = "nyarl-gui"
+path = "src/bin/nyarl-gui.rs"
+
 [dependencies]
 # 加密
 dryoc = "0.8"                                    # XChaCha20-Poly1305 + BLAKE2b
@@ -46,6 +50,13 @@ fast-socks5 = "1.0.0"
 
 # 存储
 fjall = "3.1.6"
+
+# GUI
+# egui 前端（nyarl-gui）：只用 eframe/egui 两个依赖
+#
+# 版本与本机验证过的用法一致（scratch/egui-probe）：App::ui、Panel::left/bottom。
+eframe = "0.37"
+egui = "0.37"
 
 # TUI
 ratatui = "0.30.2"

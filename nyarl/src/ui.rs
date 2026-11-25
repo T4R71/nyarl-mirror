@@ -1,5 +1,6 @@
 pub mod chat;
 pub mod dialogs;
+pub mod gui;
 pub mod l10n;
 pub mod login;
 pub mod onboarding;
