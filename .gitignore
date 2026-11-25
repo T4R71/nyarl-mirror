@@ -10,3 +10,4 @@
 
 # 子代理临时工作目录
 /nyarl/scratch/
+!/.plan/

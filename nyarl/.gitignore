@@ -19,3 +19,5 @@ tests/driver/target/
 tests/driver/tmp_*/
 tests/driver/test-results.json
 tests/driver/nyarl*.conf
+archive-data-*/
+tmp_r*/
