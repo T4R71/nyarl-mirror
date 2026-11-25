@@ -8,6 +8,7 @@ pub mod crypto;
 pub mod daemon;
 pub mod debug;
 pub mod error;
+pub mod ffi;
 pub mod format;
 pub mod ipc;
 pub mod network;

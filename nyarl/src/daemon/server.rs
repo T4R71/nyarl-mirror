@@ -570,9 +570,11 @@ fn send_exit(
     }
 }
 
-/// 单测之间复位停止位（进程级静态量，别的测试不该继承上一次的停止请求）。
-#[cfg(test)]
-fn reset_shutdown_state_for_test() {
+/// 复位停止位与停止原因（进程级静态量）。
+///
+/// 两处用处：同一进程内第二次启动 daemon（C ABI 的 `nl_start` 重启路径）之前，
+/// 以及单测之间——都不能继承上一次的停止请求。
+pub fn reset_shutdown_state() {
     SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
     *SHUTDOWN_REASON.lock() = None;
 }
@@ -587,7 +589,7 @@ mod tests {
     /// 状态文件删除，重开容器后数据仍在。
     #[test]
     fn shutdown_command_exits_event_loop_and_flushes_container() {
-        reset_shutdown_state_for_test();
+        reset_shutdown_state();
         let temp = tempfile::tempdir().unwrap();
         let data_dir = temp.path().to_path_buf();
 
@@ -649,6 +651,6 @@ mod tests {
             "停止流程之后的容器必须还能打开：flush 真的落盘了"
         );
 
-        reset_shutdown_state_for_test();
+        reset_shutdown_state();
     }
 }

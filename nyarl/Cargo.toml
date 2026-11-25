@@ -6,7 +6,7 @@ rust-version = "1.96"
 
 [lib]
 name = "nyarl"
-crate-type = ["rlib"]
+crate-type = ["lib", "cdylib"]
 
 [[bin]]
 name = "nyarl"
