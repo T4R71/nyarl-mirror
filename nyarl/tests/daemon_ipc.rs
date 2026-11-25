@@ -160,8 +160,13 @@ fn daemon_accepts_token_round_trips_input_and_reports_disconnect() {
         }
     }
     assert!(
-        disconnect_error.contains(&format!("{} 守护进程已退出", nyarl::brand::DISPLAY_NAME)),
+        disconnect_error.contains("守护进程已退出"),
         "daemon 退出时应给出明确提示，实际: {disconnect_error:?}"
+    );
+    let lowered = disconnect_error.to_ascii_lowercase();
+    assert!(
+        !lowered.contains("nyarl") && !lowered.contains("archive"),
+        "断连提示不该出现产品名，实际: {disconnect_error:?}"
     );
 }
 

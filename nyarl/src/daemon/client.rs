@@ -9,10 +9,7 @@ use std::time::{Duration, Instant};
 
 /// daemon 进程没了：给用户看的提示（前端据此退出并说明原因）
 fn daemon_gone() -> String {
-    format!(
-        "{} 守护进程已退出（连接断开），重新启动会自动拉起",
-        crate::brand::DISPLAY_NAME
-    )
+    "守护进程已退出（连接断开），重新启动会自动拉起".to_owned()
 }
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -164,7 +161,7 @@ impl DaemonClient {
         }
 
         spawn_daemon(port)?;
-        eprintln!("正在等待 {} 守护进程就绪…", crate::brand::DISPLAY_NAME);
+        eprintln!("正在等待守护进程就绪…");
 
         let deadline = Instant::now() + SPAWN_TIMEOUT;
         let mut last_error = String::from("状态文件未出现");
@@ -178,10 +175,7 @@ impl DaemonClient {
                 Err(e) => last_error = e,
             }
         }
-        Err(format!(
-            "{} 守护进程未在 {SPAWN_TIMEOUT:?} 内就绪: {last_error}",
-            crate::brand::DISPLAY_NAME
-        ))
+        Err(format!("守护进程未在 {SPAWN_TIMEOUT:?} 内就绪: {last_error}"))
     }
 }
 

@@ -62,16 +62,10 @@ fn event_loop(
             match frame {
                 DaemonMsg::Snapshot(snapshot) => mirror::apply(&snapshot, app, tui),
                 DaemonMsg::Exit { message } => {
-                    return Err(format!(
-                        "{} 守护进程结束了会话：{message}",
-                        crate::brand::DISPLAY_NAME
-                    ));
+                    return Err(format!("守护进程结束了会话：{message}"));
                 }
                 DaemonMsg::Error { message } => {
-                    return Err(format!(
-                        "{} 守护进程报错：{message}",
-                        crate::brand::DISPLAY_NAME
-                    ))
+                    return Err(format!("守护进程报错：{message}"))
                 }
                 DaemonMsg::Ready => {}
             }

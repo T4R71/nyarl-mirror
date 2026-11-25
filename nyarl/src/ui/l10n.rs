@@ -138,7 +138,7 @@ static TRANSLATIONS_ZH: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "create_room_title" => "创建群组",
     "join_room_title" => "加入群组",
     "relay_setup" => "中继设置",
-    "welcome" => crate::brand::DISPLAY_NAME,
+    "welcome" => "",
 
     // ── 设置标签 ──
     "direct" => "直连",
@@ -339,6 +339,7 @@ static TRANSLATIONS_ZH: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "settings_tor_na" => "(Tor 未就绪)",
     "settings_save_hint" => "[F5] 保存  [Esc] 取消",
     "msg_settings_saved" => "设置已保存。重启后网络更改生效。",
+    "msg_ready" => "准备就绪，可以开始聊天。",
     "settings_yes" => "是",
     "settings_no" => "否",
 
@@ -609,7 +610,7 @@ static TRANSLATIONS_EN: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "create_room_title" => "Create Room",
     "join_room_title" => "Join Room",
     "relay_setup" => "Relay Setup",
-    "welcome" => crate::brand::DISPLAY_NAME,
+    "welcome" => "",
 
     // ── 设置标签 ──
     "direct" => "Direct",
@@ -810,6 +811,7 @@ static TRANSLATIONS_EN: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "settings_tor_na" => "(Tor not ready)",
     "settings_save_hint" => "[F5] Save  [Esc] Cancel",
     "msg_settings_saved" => "Settings saved. Restart to apply network changes.",
+    "msg_ready" => "Ready to chat.",
     "settings_yes" => "Yes",
     "settings_no" => "No",
 

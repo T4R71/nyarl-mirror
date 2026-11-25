@@ -62,16 +62,15 @@ fn main() {
 
     // 聊天窗口子进程模式：daemon 派生的子窗口复用同一个二进制
     log!(
-        "=== {} started (pid {}), data root {} ===",
-        nyarl::brand::DISPLAY_NAME,
+        "=== started (pid {}), data root {} ===",
         std::process::id(),
         root.display()
     );
     match nyarl::daemon::server::run() {
-        Ok(()) => log!("=== {} stopped ===", nyarl::brand::DISPLAY_NAME),
+        Ok(()) => log!("=== stopped ==="),
         Err(e) => {
-            log!("=== {} failed: {e} ===", nyarl::brand::DISPLAY_NAME);
-            eprintln!("{}: {e}", nyarl::brand::DISPLAY_NAME);
+            log!("=== failed: {e} ===");
+            eprintln!("守护进程失败: {e}");
             std::process::exit(1);
         }
     }

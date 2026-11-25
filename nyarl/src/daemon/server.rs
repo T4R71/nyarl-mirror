@@ -115,15 +115,14 @@ pub fn run() -> Result<(), String> {
         anchor_status.detail
     );
     if let Some(notice) = anchor_status.degraded_notice() {
-        eprintln!("{}: {notice}", crate::brand::DISPLAY_NAME);
+        eprintln!("{notice}");
         crate::dlog!("[daemon] {notice}");
     }
 
     if let Some(state) = token::read_state(&data_path) {
         if crate::daemon::client::DaemonClient::probe(&state) {
             return Err(format!(
-                "另一个 {} 守护进程已在运行（端口 {}）；先结束它再启动",
-                crate::brand::DISPLAY_NAME,
+                "另一个守护进程已在运行（端口 {}）；先结束它再启动",
                 state.port
             ));
         }

@@ -1,7 +1,11 @@
 //! 对外观名字的唯一来源。
 //!
-//! 会落到磁盘、日志、进程名或界面标题里、能被旁人看见的产品名都从这里取，
+//! 会落到磁盘、日志、进程名或界面标题里、能被旁人看见的名字都从这里取，
 //! 改名只改这一处。
+//!
+//! 对外不显示任何名字：窗口标题是空串，引导文案与磁盘上的目录名、文件名都是纯
+//! 功能名。旧数据靠 [`migrate_legacy_layout`] / [`migrate_legacy_log`] 按名字链
+//! 迁到当前名，因此旧名常量（`LEGACY_*` / `ORIGINAL_*`）必须保留。
 //!
 //! 不在这里的东西：`b"nyarl-*"` 密码学域标签与 `default_room_id` 的域串。它们参与
 //! 密钥派生与房间标识，改名会让已加密数据解不开、旧房间对不上。
@@ -19,45 +23,61 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// 中性的对外显示名：界面标题、提示与日志里的产品名。
-pub const DISPLAY_NAME: &str = "Archive";
-/// 窗口标题。
-pub const WINDOW_TITLE: &str = DISPLAY_NAME;
+/// 对外名称：空串，表示不显示任何名字。
+///
+/// 日志与提示都写成不含名字的整句（`src/main.rs`、`src/bin/nyarl-daemon.rs`、
+/// `src/daemon/`、`src/ui/term/` 各自写死整句），不再把本值拼进句子里：空串拼进
+/// 「{} 守护进程」这类模板会留下双空格与空冒号。
+pub const DISPLAY_NAME: &str = "";
+/// 窗口标题：对外不显示任何名字。
+pub const WINDOW_TITLE: &str = "";
 
-/// 首次引导标题（中/英），标题里的产品名同样只在这一处出现。
-pub const ONBOARDING_TITLE_ZH: &str = "欢迎使用 Archive";
-pub const ONBOARDING_TITLE_EN: &str = "Welcome to Archive";
+/// 首次引导标题（中/英）。
+pub const ONBOARDING_TITLE_ZH: &str = "欢迎";
+pub const ONBOARDING_TITLE_EN: &str = "Welcome";
 /// 首次引导完成按钮（中/英）。
-pub const ONBOARDING_FINISH_ZH: &str = "开始使用 Archive";
-pub const ONBOARDING_FINISH_EN: &str = "Start Using Archive";
+pub const ONBOARDING_FINISH_ZH: &str = "开始";
+pub const ONBOARDING_FINISH_EN: &str = "Start";
 
 /// 前端二进制名（发布产物名，保留原值：自动拉起与自升级按此名查找同伴文件）。
 pub const BINARY_NAME: &str = "nyarl";
 /// daemon 二进制名（同上，保留）。
 pub const DAEMON_BINARY_NAME: &str = "nyarl-daemon";
 
+// 落盘名字只用功能名。每个名字有两代旧名：`LEGACY_*` 是上一代，`ORIGINAL_*` 是
+// 最初那一代；`migrate_legacy_layout` / `migrate_legacy_log` 按这条链把旧数据搬到
+// 当前名（见 [`migrate_name_chain`]）。
+
 /// 数据目录名前缀，目录为 `./<前缀>-<端口>`。
-pub const DATA_DIR_PREFIX: &str = "archive-data";
-/// 迁移前的数据目录前缀。
-pub const LEGACY_DATA_DIR_PREFIX: &str = "nyarl-data";
+pub const DATA_DIR_PREFIX: &str = "data";
+/// 上一代数据目录名前缀（`archive-data-<端口>`）。
+pub const LEGACY_DATA_DIR_PREFIX: &str = "archive-data";
+/// 最初的数据目录名前缀（`nyarl-data-<端口>`）。
+pub const ORIGINAL_DATA_DIR_PREFIX: &str = "nyarl-data";
 
 /// 数据目录里的单文件加密容器名。
-pub const CONTAINER_FILE_NAME: &str = "archive.dat";
-/// 迁移前的容器名。
-pub const LEGACY_CONTAINER_FILE_NAME: &str = "vault.dat";
+pub const CONTAINER_FILE_NAME: &str = "store.dat";
+/// 上一代容器名。
+pub const LEGACY_CONTAINER_FILE_NAME: &str = "archive.dat";
+/// 最初的容器名。
+pub const ORIGINAL_CONTAINER_FILE_NAME: &str = "vault.dat";
 
 /// daemon 状态文件名（IPC 端口 + 一次性 auth token + pid）。
-pub const STATE_FILE_NAME: &str = "session.json";
-/// 迁移前的状态文件名。
-pub const LEGACY_STATE_FILE_NAME: &str = "daemon.json";
+pub const STATE_FILE_NAME: &str = "state.json";
+/// 上一代状态文件名。
+pub const LEGACY_STATE_FILE_NAME: &str = "session.json";
+/// 最初的状态文件名。
+pub const ORIGINAL_STATE_FILE_NAME: &str = "daemon.json";
 
 /// 调试日志文件名（放在工作目录）。
-pub const LOG_FILE_NAME: &str = "archive.log";
-/// 迁移前的日志文件名。
-pub const LEGACY_LOG_FILE_NAME: &str = "nyarl.log";
+pub const LOG_FILE_NAME: &str = "app.log";
+/// 上一代日志文件名。
+pub const LEGACY_LOG_FILE_NAME: &str = "archive.log";
+/// 最初的日志文件名。
+pub const ORIGINAL_LOG_FILE_NAME: &str = "nyarl.log";
 
-/// 临时文件名前缀。当前没有生产代码创建临时文件，留给后续需要落盘的临时产物。
-pub const TEMP_PREFIX: &str = "archive-";
+/// 临时文件名前缀：复制搬迁的中转文件与后续需要落盘的临时产物都用它。
+pub const TEMP_PREFIX: &str = "tmp-";
 
 /// 软件设备锚的密钥文件名（放在数据目录里，仅当前用户可读）。
 pub const SOFTWARE_ANCHOR_FILE_NAME: &str = "device-anchor.key";
@@ -127,10 +147,16 @@ pub fn data_dir_name_for_port(port: u16) -> String {
     format!("{DATA_DIR_PREFIX}-{port}")
 }
 
-/// 迁移前使用的数据目录名（不含父目录）。
+/// 上一代使用的数据目录名（不含父目录）。
 #[must_use]
 pub fn legacy_data_dir_name_for_port(port: u16) -> String {
     format!("{LEGACY_DATA_DIR_PREFIX}-{port}")
+}
+
+/// 最初那代使用的数据目录名（不含父目录）。
+#[must_use]
+pub fn original_data_dir_name_for_port(port: u16) -> String {
+    format!("{ORIGINAL_DATA_DIR_PREFIX}-{port}")
 }
 
 /// 指定端口的数据目录（拼在当前数据根下）。
@@ -199,103 +225,168 @@ pub fn relay_files_dir_at(root: &Path, room_id_hex: &str) -> PathBuf {
 /// 只记数量，不记旧名：这个值会被直接写进日志。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct MigrationReport {
-    /// 实际重命名的项数。
+    /// 实际搬过去的项数。
     pub migrated: usize,
-    /// 因为目标已存在而跳过的项数。
+    /// 当前名已在位、旧名原样留下的项数。
     pub skipped: usize,
 }
 
-/// 把 `root` 下的数据目录、容器名与状态文件名从旧布局迁到新布局。
+/// 把 `root` 下的数据目录、容器名与状态文件名从两代旧布局迁到当前布局。
 ///
-/// 幂等：目标已存在就跳过，重复调用只在第一次真正落地。迁移只用重命名，
-/// 不复制、不删除、不覆盖：任何一步失败都立刻返回错误，旧文件原地保留。
+/// 名字链（由当前名到最初名）：数据目录 `data-<端口>` ← `archive-data-<端口>` ←
+/// `nyarl-data-<端口>`；容器 `store.dat` ← `archive.dat` ← `vault.dat`；状态文件
+/// `state.json` ← `session.json` ← `daemon.json`。每一条链都从新到旧找第一个存在的
+/// 旧名，一行搬到位，不落中间名。
+///
+/// 幂等：当前名已存在就跳过，重复调用只在第一次真正落地。新旧都在时以新为准，
+/// 旧名原地留着（不合并、不覆盖）并记一条日志。搬迁先试原子 rename，失败再退回
+/// 「复制 → 逐字节校验 → 删旧」；任何一步失败都保留原文件并返回错误。
 /// 唯一会失败并阻断启动的情形是目标路径被占成了非目录（旧数据不能就地改名）。
 ///
 /// # Errors
 ///
-/// 目标路径存在但不是目录，或重命名失败时返回错误描述（不含旧文件内容）。
+/// 目标路径存在但不是目录，或搬迁失败时返回错误描述（不含旧文件内容）。
 pub fn migrate_legacy_layout(root: &Path, port: u16) -> Result<MigrationReport, String> {
     let mut report = MigrationReport::default();
-    let legacy_dir = root.join(legacy_data_dir_name_for_port(port));
+    migrate_name_chain(root, &data_dir_names(port), &mut report)?;
+
     let data_dir = root.join(data_dir_name_for_port(port));
-
-    if legacy_dir.exists() {
-        if data_dir.is_dir() {
-            report.skipped += 1;
-        } else if data_dir.exists() {
-            return Err(format!(
-                "legacy data dir is still in place but {} is not a directory",
-                data_dir.display()
-            ));
-        } else {
-            match std::fs::rename(&legacy_dir, &data_dir) {
-                Ok(()) => report.migrated += 1,
-                // 并发启动时另一个进程可能刚搬走，搬走就当跳过。
-                Err(_vanished) if !legacy_dir.exists() => report.skipped += 1,
-                Err(error) => {
-                    return Err(format!(
-                        "cannot migrate data dir {}: {error}",
-                        legacy_dir.display()
-                    ))
-                }
-            }
-        }
-    }
-
     if data_dir.is_dir() {
-        rename_inside(
-            &data_dir,
-            LEGACY_CONTAINER_FILE_NAME,
-            CONTAINER_FILE_NAME,
-            &mut report,
-        )?;
-        rename_inside(
-            &data_dir,
-            LEGACY_STATE_FILE_NAME,
-            STATE_FILE_NAME,
-            &mut report,
-        )?;
+        migrate_name_chain(&data_dir, &CONTAINER_FILE_NAMES, &mut report)?;
+        migrate_name_chain(&data_dir, &STATE_FILE_NAMES, &mut report)?;
     }
     Ok(report)
 }
 
 /// 把工作目录里的旧日志文件名改成新名（内容不动）。
 ///
+/// `nyarl.log` → `archive.log` → `app.log`，与数据布局走同一条迁移链。
 /// 失败不该阻断启动：调用方拿错误去写日志即可，旧文件原地保留。
 ///
 /// # Errors
 ///
-/// 重命名失败时返回错误描述。
+/// 搬迁失败时返回错误描述。
 pub fn migrate_legacy_log(root: &Path) -> Result<(), String> {
     let mut report = MigrationReport::default();
-    rename_inside(root, LEGACY_LOG_FILE_NAME, LOG_FILE_NAME, &mut report)
+    migrate_name_chain(root, &LOG_FILE_NAMES, &mut report)
 }
 
-fn rename_inside(
+/// 一条名字链：`[当前名, 上一代旧名, 最初旧名]`。
+const CONTAINER_FILE_NAMES: [&str; 3] = [
+    CONTAINER_FILE_NAME,
+    LEGACY_CONTAINER_FILE_NAME,
+    ORIGINAL_CONTAINER_FILE_NAME,
+];
+const STATE_FILE_NAMES: [&str; 3] = [
+    STATE_FILE_NAME,
+    LEGACY_STATE_FILE_NAME,
+    ORIGINAL_STATE_FILE_NAME,
+];
+const LOG_FILE_NAMES: [&str; 3] = [
+    LOG_FILE_NAME,
+    LEGACY_LOG_FILE_NAME,
+    ORIGINAL_LOG_FILE_NAME,
+];
+
+/// 指定端口的数据目录三代完整目录名：当前、上一代、最初。
+fn data_dir_names(port: u16) -> [String; 3] {
+    [
+        data_dir_name_for_port(port),
+        legacy_data_dir_name_for_port(port),
+        original_data_dir_name_for_port(port),
+    ]
+}
+
+/// 在 `dir` 里按 `chain` 把最先找到的旧名搬到当前名（`chain[0]`）。
+///
+/// 旧名按新到旧依次尝试：第一个存在的就直接搬到当前名；之后的旧名如果也在，
+/// 计入 `skipped` 并记日志（以新为准，不合并）。
+fn migrate_name_chain<S: AsRef<str>>(
     dir: &Path,
-    legacy_name: &str,
-    new_name: &str,
+    chain: &[S],
     report: &mut MigrationReport,
 ) -> Result<(), String> {
-    let legacy = dir.join(legacy_name);
-    if !legacy.exists() {
+    let Some((current, older)) = chain.split_first() else {
         return Ok(());
-    }
-    let target = dir.join(new_name);
-    if target.exists() {
-        report.skipped += 1;
-        return Ok(());
-    }
-    match std::fs::rename(&legacy, &target) {
-        Ok(()) => {
-            report.migrated += 1;
-            Ok(())
+    };
+    let target = dir.join(current.as_ref());
+    for old_name in older {
+        let old = dir.join(old_name.as_ref());
+        if !old.exists() {
+            continue;
         }
-        Err(_vanished) if !legacy.exists() => {
+        if target.exists() {
+            if old.is_dir() && !target.is_dir() {
+                return Err(format!(
+                    "legacy data dir is still in place but {} is not a directory",
+                    target.display()
+                ));
+            }
             report.skipped += 1;
-            Ok(())
+            crate::debug::debug_log(&format!(
+                "[migrate] 旧名字 {} 原样保留：{} 已经在位",
+                old.display(),
+                target.display()
+            ));
+            continue;
         }
-        Err(error) => Err(format!("cannot migrate {}: {error}", target.display())),
+        match move_verified(&old, &target) {
+            Ok(()) => report.migrated += 1,
+            // 并发启动时另一个进程可能刚搬走，搬走就当跳过。
+            Err(_vanished) if !old.exists() => report.skipped += 1,
+            Err(error) => return Err(format!("cannot migrate {}: {error}", old.display())),
+        }
+    }
+    Ok(())
+}
+
+/// 把 `source` 搬到 `target`：先试原子 rename，失败再退回复制后删旧。
+fn move_verified(source: &Path, target: &Path) -> Result<(), String> {
+    match std::fs::rename(source, target) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if source.is_dir() {
+                // 目录不做复制搬迁：数据目录和它的目标总在同一个父目录里，rename 失败
+                // 说明现场本身有问题（权限、被占用），报错比复制更安全。
+                return Err(error.to_string());
+            }
+            move_file_by_copy(source, target)
+                .map_err(|copy_error| format!("{error}; copy fallback failed: {copy_error}"))
+        }
+    }
+}
+
+/// 复制 → 逐字节校验 → 删旧。任何一步失败都清掉半成品并保留源文件。
+fn move_file_by_copy(source: &Path, target: &Path) -> Result<(), String> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let staging = target.with_file_name(format!(
+        "{TEMP_PREFIX}move-{}-{nanos}",
+        std::process::id()
+    ));
+
+    let copied = std::fs::copy(source, &staging).map_err(|e| e.to_string());
+    if let Err(error) = copied.and_then(|_| same_bytes(source, &staging)) {
+        _ = std::fs::remove_file(&staging);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&staging, target) {
+        _ = std::fs::remove_file(&staging);
+        return Err(error.to_string());
+    }
+    std::fs::remove_file(source).map_err(|e| e.to_string())
+}
+
+/// 两个文件逐字节相同才算搬迁成功。
+fn same_bytes(left: &Path, right: &Path) -> Result<(), String> {
+    let a = std::fs::read(left).map_err(|e| e.to_string())?;
+    let b = std::fs::read(right).map_err(|e| e.to_string())?;
+    if a == b {
+        Ok(())
+    } else {
+        Err("copied bytes differ".to_owned())
     }
 }
 
@@ -310,56 +401,118 @@ mod tests {
         std::fs::write(path, body).unwrap();
     }
 
-    fn legacy_layout(root: &Path, port: u16) {
-        write(
-            &root
-                .join(legacy_data_dir_name_for_port(port))
-                .join(LEGACY_CONTAINER_FILE_NAME),
-            b"container-body",
-        );
-        write(
-            &root
-                .join(legacy_data_dir_name_for_port(port))
-                .join(LEGACY_STATE_FILE_NAME),
-            b"state-body",
-        );
+    /// 最初一代布局：`nyarl-data-<端口>` 里放 `vault.dat` 与 `daemon.json`。
+    fn first_generation_layout(root: &Path, port: u16) {
+        let dir = root.join(original_data_dir_name_for_port(port));
+        write(&dir.join(ORIGINAL_CONTAINER_FILE_NAME), b"container-body");
+        write(&dir.join(ORIGINAL_STATE_FILE_NAME), b"state-body");
+    }
+
+    /// 上一代布局：`archive-data-<端口>` 里放 `archive.dat` 与 `session.json`。
+    fn second_generation_layout(root: &Path, port: u16) {
+        let dir = root.join(legacy_data_dir_name_for_port(port));
+        write(&dir.join(LEGACY_CONTAINER_FILE_NAME), b"container-body");
+        write(&dir.join(LEGACY_STATE_FILE_NAME), b"state-body");
+    }
+
+    fn read(path: &Path) -> Vec<u8> {
+        std::fs::read(path).unwrap()
     }
 
     #[test]
-    fn migration_moves_legacy_layout_once() {
-        let temp = tempfile::tempdir().unwrap();
-        legacy_layout(temp.path(), 9000);
+    fn external_names_are_functional() {
+        assert_eq!(WINDOW_TITLE, "", "窗口标题不显示任何名字");
+        assert_eq!(DATA_DIR_PREFIX, "data");
+        assert_eq!(CONTAINER_FILE_NAME, "store.dat");
+        assert_eq!(STATE_FILE_NAME, "state.json");
+        assert_eq!(LOG_FILE_NAME, "app.log");
+        assert_eq!(TEMP_PREFIX, "tmp-");
+        assert_eq!(ONBOARDING_TITLE_ZH, "欢迎");
+        assert_eq!(ONBOARDING_TITLE_EN, "Welcome");
+        assert_eq!(ONBOARDING_FINISH_ZH, "开始");
+        assert_eq!(ONBOARDING_FINISH_EN, "Start");
+        assert_eq!(data_dir_name_for_port(9000), "data-9000");
+        // 两代旧名各就各位：迁移链靠它们找回旧数据。
+        assert_eq!(legacy_data_dir_name_for_port(9000), "archive-data-9000");
+        assert_eq!(original_data_dir_name_for_port(9000), "nyarl-data-9000");
+        assert_eq!(LEGACY_CONTAINER_FILE_NAME, "archive.dat");
+        assert_eq!(ORIGINAL_CONTAINER_FILE_NAME, "vault.dat");
+        assert_eq!(LEGACY_STATE_FILE_NAME, "session.json");
+        assert_eq!(ORIGINAL_STATE_FILE_NAME, "daemon.json");
+        assert_eq!(LEGACY_LOG_FILE_NAME, "archive.log");
+        assert_eq!(ORIGINAL_LOG_FILE_NAME, "nyarl.log");
+    }
 
-        let first = migrate_legacy_layout(temp.path(), 9000).unwrap();
-        assert_eq!(first.migrated, 3, "目录 + 容器 + 状态文件各一次");
-        assert_eq!(first.skipped, 0);
+    #[test]
+    fn migration_from_first_generation_layout() {
+        let temp = tempfile::tempdir().unwrap();
+        first_generation_layout(temp.path(), 9000);
+
+        let report = migrate_legacy_layout(temp.path(), 9000).unwrap();
+        assert_eq!(report.migrated, 3, "目录 + 容器 + 状态文件各一次");
+        assert_eq!(report.skipped, 0);
+
+        let data_dir = temp.path().join(data_dir_name_for_port(9000));
+        assert!(
+            !temp
+                .path()
+                .join(original_data_dir_name_for_port(9000))
+                .exists(),
+            "最初一代的目录搬走后不该留下"
+        );
+        assert_eq!(read(&data_dir.join(CONTAINER_FILE_NAME)), b"container-body");
+        assert_eq!(read(&data_dir.join(STATE_FILE_NAME)), b"state-body");
+
+        // 第二次启动：当前名都在，什么都不搬。
+        let again = migrate_legacy_layout(temp.path(), 9000).unwrap();
+        assert_eq!(
+            (again.migrated, again.skipped),
+            (0, 0),
+            "重复启动只迁移一次"
+        );
+        assert_eq!(read(&data_dir.join(CONTAINER_FILE_NAME)), b"container-body");
+    }
+
+    #[test]
+    fn migration_from_second_generation_layout() {
+        let temp = tempfile::tempdir().unwrap();
+        second_generation_layout(temp.path(), 9000);
+
+        let report = migrate_legacy_layout(temp.path(), 9000).unwrap();
+        assert_eq!(report.migrated, 3, "目录 + 容器 + 状态文件各一次");
+        assert_eq!(report.skipped, 0);
 
         let data_dir = temp.path().join(data_dir_name_for_port(9000));
         assert!(!temp
             .path()
             .join(legacy_data_dir_name_for_port(9000))
             .exists());
-        assert_eq!(
-            std::fs::read(data_dir.join(CONTAINER_FILE_NAME)).unwrap(),
-            b"container-body"
-        );
-        assert_eq!(
-            std::fs::read(data_dir.join(STATE_FILE_NAME)).unwrap(),
-            b"state-body"
-        );
+        assert_eq!(read(&data_dir.join(CONTAINER_FILE_NAME)), b"container-body");
+        assert_eq!(read(&data_dir.join(STATE_FILE_NAME)), b"state-body");
+    }
 
-        // 第二次启动：目标都在，什么都不搬。
-        let second = migrate_legacy_layout(temp.path(), 9000).unwrap();
-        assert_eq!(second.migrated, 0, "重复启动只迁移一次");
-        assert_eq!(second.skipped, 0);
+    #[test]
+    fn migration_from_both_generations_prefers_the_newer() {
+        let temp = tempfile::tempdir().unwrap();
+        first_generation_layout(temp.path(), 9000);
+        second_generation_layout(temp.path(), 9000);
+
+        let report = migrate_legacy_layout(temp.path(), 9000).unwrap();
+        assert_eq!(report.migrated, 3, "上一代目录连同里面两个文件各一次");
+        assert_eq!(report.skipped, 1, "最初一代的目录原样留着");
+
+        let data_dir = temp.path().join(data_dir_name_for_port(9000));
+        assert_eq!(read(&data_dir.join(CONTAINER_FILE_NAME)), b"container-body");
+        let oldest = temp.path().join(original_data_dir_name_for_port(9000));
         assert_eq!(
-            std::fs::read(data_dir.join(CONTAINER_FILE_NAME)).unwrap(),
-            b"container-body"
+            read(&oldest.join(ORIGINAL_CONTAINER_FILE_NAME)),
+            b"container-body",
+            "两代都在时以较新的旧名为准，最初一代不覆盖"
         );
     }
 
     #[test]
-    fn migration_skips_when_target_names_already_exist() {
+    fn migration_skips_when_current_names_already_exist() {
         let temp = tempfile::tempdir().unwrap();
         let data_dir = temp.path().join(data_dir_name_for_port(9000));
         write(&data_dir.join(CONTAINER_FILE_NAME), b"already-migrated");
@@ -369,41 +522,102 @@ mod tests {
 
         let report = migrate_legacy_layout(temp.path(), 9000).unwrap();
         assert_eq!(report.migrated, 0);
-        assert_eq!(report.skipped, 2, "目标已存在就跳过，不覆盖");
+        assert_eq!(report.skipped, 2, "当前名已存在就跳过，不覆盖");
         assert_eq!(
-            std::fs::read(data_dir.join(CONTAINER_FILE_NAME)).unwrap(),
+            read(&data_dir.join(CONTAINER_FILE_NAME)),
             b"already-migrated"
         );
         assert_eq!(
-            std::fs::read(data_dir.join(LEGACY_CONTAINER_FILE_NAME)).unwrap(),
-            b"left-over"
+            read(&data_dir.join(LEGACY_CONTAINER_FILE_NAME)),
+            b"left-over",
+            "旧名原样留着"
         );
     }
 
     #[test]
     fn failed_migration_keeps_legacy_data() {
         let temp = tempfile::tempdir().unwrap();
-        legacy_layout(temp.path(), 9000);
+        first_generation_layout(temp.path(), 9000);
         // 目标被占成普通文件：旧的整目录不能就地改名。
         write(&temp.path().join(data_dir_name_for_port(9000)), b"occupied");
 
         let error = migrate_legacy_layout(temp.path(), 9000).unwrap_err();
         assert!(error.contains("not a directory"), "报错说明目标不是目录");
 
-        let legacy_dir = temp.path().join(legacy_data_dir_name_for_port(9000));
+        let legacy_dir = temp.path().join(original_data_dir_name_for_port(9000));
         assert_eq!(
-            std::fs::read(legacy_dir.join(LEGACY_CONTAINER_FILE_NAME)).unwrap(),
+            read(&legacy_dir.join(ORIGINAL_CONTAINER_FILE_NAME)),
             b"container-body",
             "失败时旧数据原地保留"
         );
         assert_eq!(
-            std::fs::read(legacy_dir.join(LEGACY_STATE_FILE_NAME)).unwrap(),
+            read(&legacy_dir.join(ORIGINAL_STATE_FILE_NAME)),
             b"state-body"
         );
     }
 
     #[test]
+    fn log_migration_from_first_generation_name() {
+        let temp = tempfile::tempdir().unwrap();
+        write(&temp.path().join(ORIGINAL_LOG_FILE_NAME), b"log-body");
+
+        migrate_legacy_log(temp.path()).unwrap();
+        assert_eq!(read(&temp.path().join(LOG_FILE_NAME)), b"log-body");
+        assert!(!temp.path().join(ORIGINAL_LOG_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn log_migration_from_second_generation_name() {
+        let temp = tempfile::tempdir().unwrap();
+        write(&temp.path().join(LEGACY_LOG_FILE_NAME), b"log-body");
+
+        migrate_legacy_log(temp.path()).unwrap();
+        assert_eq!(read(&temp.path().join(LOG_FILE_NAME)), b"log-body");
+        assert!(!temp.path().join(LEGACY_LOG_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn log_migration_keeps_current_log_when_old_one_also_exists() {
+        let temp = tempfile::tempdir().unwrap();
+        write(&temp.path().join(LOG_FILE_NAME), b"current-log");
+        write(&temp.path().join(LEGACY_LOG_FILE_NAME), b"old-log");
+
+        migrate_legacy_log(temp.path()).unwrap();
+        assert_eq!(
+            read(&temp.path().join(LOG_FILE_NAME)),
+            b"current-log",
+            "新旧都在时以新为准"
+        );
+        assert_eq!(
+            read(&temp.path().join(LEGACY_LOG_FILE_NAME)),
+            b"old-log",
+            "旧文件不删、不覆盖"
+        );
+    }
+
+    #[test]
+    fn copy_fallback_moves_file_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source-file");
+        let target = temp.path().join("target-file");
+        write(&source, b"copy-body");
+
+        move_file_by_copy(&source, &target).unwrap();
+        assert!(!source.exists(), "校验一致后才删旧");
+        assert_eq!(read(&target), b"copy-body");
+
+        let leftovers: Vec<String> = std::fs::read_dir(temp.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(TEMP_PREFIX))
+            .collect();
+        assert!(leftovers.is_empty(), "中转文件要清掉: {leftovers:?}");
+    }
+
+    #[test]
     fn external_names_carry_no_legacy_name() {
+        // 「archive」「nyarl」只该出现在迁移用的旧名常量里。
         for name in [
             DATA_DIR_PREFIX,
             CONTAINER_FILE_NAME,
@@ -412,11 +626,16 @@ mod tests {
             TEMP_PREFIX,
             DISPLAY_NAME,
             WINDOW_TITLE,
+            SOFTWARE_ANCHOR_FILE_NAME,
+            ONBOARDING_TITLE_ZH,
+            ONBOARDING_TITLE_EN,
+            ONBOARDING_FINISH_ZH,
+            ONBOARDING_FINISH_EN,
         ] {
-            assert!(
-                !name.to_ascii_lowercase().contains(LEGACY_DATA_DIR_PREFIX),
-                "{name} 不该带旧名"
-            );
+            let lower = name.to_ascii_lowercase();
+            for banned in ["archive", "nyarl"] {
+                assert!(!lower.contains(banned), "{name} 不该带旧名 {banned}");
+            }
         }
         let data_dir = data_dir_for_port(9000);
         assert!(
@@ -424,6 +643,7 @@ mod tests {
             "数据目录路径不含旧名: {}",
             data_dir.display()
         );
+        assert!(DISPLAY_NAME.is_empty(), "对外名称必须是空串，句子按整句写");
         assert!(!temp_path("probe")
             .to_string_lossy()
             .to_ascii_lowercase()
@@ -485,7 +705,7 @@ mod tests {
     fn installed_data_root_drives_the_path_helpers() {
         // 全局数据根只在本进程装一次：测试用独立前缀，并确认它真的生效。
         let root = std::env::temp_dir().join(format!(
-            "archive-root-probe-{}",
+            "data-root-probe-{}",
             std::process::id()
         ));
         set_data_root(&root);

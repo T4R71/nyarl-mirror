@@ -615,11 +615,8 @@ impl App {
             }
 
             if self.ui.messages.is_empty() {
-                self.add_msg(
-                    MsgDir::System,
-                    "",
-                    &format!("Welcome to {}!", crate::brand::DISPLAY_NAME),
-                );
+                let ready = l10n::tr("msg_ready");
+                self.add_msg(MsgDir::System, "", ready);
             } else {
                 self.add_msg(
                     MsgDir::System,

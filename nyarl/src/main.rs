@@ -32,7 +32,7 @@ fn init_log() {
             ));
         }
     }));
-    log!("=== {} 启动 ===", nyarl::brand::DISPLAY_NAME);
+    log!("=== 启动 ===");
 }
 
 /// 除 `--data-root` 之外还有没有别的参数（前端与 daemon 都只认这一个开关）。
@@ -75,16 +75,16 @@ fn main() {
         std::process::exit(2);
     }
 
-    log!("连接 {} 守护进程（端口 {port}）...", nyarl::brand::DISPLAY_NAME);
+    log!("连接守护进程（端口 {port}）...");
     let (mut client, snapshot) = match DaemonClient::connect_or_spawn(port) {
         Ok(ready) => ready,
         Err(e) => {
-            eprintln!("无法连接 {} 守护进程：{e}", nyarl::brand::DISPLAY_NAME);
-            log!("连接 {} 守护进程失败: {e}", nyarl::brand::DISPLAY_NAME);
+            eprintln!("无法连接守护进程：{e}");
+            log!("连接守护进程失败: {e}");
             std::process::exit(1);
         }
     };
-    log!("{} 守护进程已连接", nyarl::brand::DISPLAY_NAME);
+    log!("守护进程已连接");
 
     let mut app = App::new_remote(port);
     let mut tui = TuiState::new();
