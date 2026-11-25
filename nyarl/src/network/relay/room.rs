@@ -11,6 +11,9 @@ use tokio::sync::{mpsc, Semaphore};
 use crate::network::relay::crypto::{
     room_history_replay, room_history_store, save_relay_rooms, RelayRoom, RoomConfig, RoomRegistry,
 };
+use crate::network::relay::paths::{
+    prepare_files_dir, prepare_relay_next_tls_fingerprint_path, prepare_room_db_dir,
+};
 use crate::network::relay::protocol::*;
 use crate::network::relay::{accept_relay_tls, load_relay_tls_identity};
 use crate::network::transport;
@@ -1007,15 +1010,14 @@ async fn run_room_process_with_identity(
         }
     };
 
-    // 新房间使用完整 room_id 作为目录名，避免 32-bit 前缀碰撞；已有短目录继续兼容读取。
-    let full_db_dir = format!("relay-room-{room_id_hex}");
-    let legacy_db_dir = format!("relay-room-{}", &room_id_hex[..8]);
-    let db_dir = if std::path::Path::new(&full_db_dir).exists() {
-        full_db_dir
-    } else if std::path::Path::new(&legacy_db_dir).exists() {
-        legacy_db_dir
-    } else {
-        full_db_dir
+    // 房间数据库目录拼在数据根下：新名用完整 room_id（避免 32-bit 前缀碰撞），
+    // 数据根下已有的短名目录原地继续用，旧位置（进程当前目录）的目录在这里就位。
+    let db_dir = match prepare_room_db_dir(room_id_hex) {
+        Ok(dir) => dir,
+        Err(error) => {
+            eprintln!("[RoomProcess] 房间数据库目录就位失败: {error}");
+            return;
+        }
     };
     let db = match RelayDb::open(&db_dir) {
         Ok(db) => db,
@@ -1024,6 +1026,11 @@ async fn run_room_process_with_identity(
             return;
         }
     };
+    // 文件目录同样拼在数据根下；旧位置的目录在这里就位（幂等）。
+    if let Err(error) = prepare_files_dir(room_id_hex) {
+        eprintln!("[RoomProcess] 房间文件目录就位失败: {error}");
+        return;
+    }
 
     // 派生中继密钥
     let relay_key = match derive_relay_key() {
@@ -1157,6 +1164,11 @@ async fn run_room_process_with_identity(
             return;
         }
     };
+    // 「下一张证书指纹」跟数据根走；旧位置的文件在这里就位（幂等，不生成新文件）。
+    if let Err(error) = prepare_relay_next_tls_fingerprint_path() {
+        eprintln!("[RoomProcess] 下一张 TLS 证书指纹就位失败: {error}");
+        return;
+    }
     if signal_ready {
         #[cfg(debug_assertions)]
         if let Ok(delay_ms) = std::env::var("NYARL_TEST_ROOM_READY_DELAY_MS") {

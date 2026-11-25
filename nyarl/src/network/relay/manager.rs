@@ -10,6 +10,9 @@ use crate::network::relay::crypto::{
     derive_relay_key, prepare_relay_signing_key_path, relay_auth_handshake, relay_decrypt,
     relay_encrypt, HandshakeRole, RelayChannel, RelayDb, RelaySigningIdentity,
 };
+use crate::network::relay::paths::{
+    prepare_manager_db_dir, prepare_relay_next_tls_fingerprint_path,
+};
 use crate::network::relay::protocol::*;
 use crate::network::relay::room::{RoomProcessAuthorization, ROOM_PROCESS_READY_LINE};
 use crate::network::relay::{accept_relay_tls, load_relay_tls_identity};
@@ -176,8 +179,12 @@ pub async fn run_manager(port: u16) -> Result<(), String> {
         "[Manager] relay signing public key {}",
         hex::encode(signing_identity.public_key())
     );
+    // 「下一张证书指纹」也在数据根下；旧位置的文件在这里就位（幂等，不生成新文件）。
+    prepare_relay_next_tls_fingerprint_path()?;
 
-    let db = Arc::new(RelayDb::open("relay-manager-data/fjall_db")?);
+    // manager 数据库目录同样拼在数据根下；旧位置的目录在这里就位（幂等）。
+    let db_dir = prepare_manager_db_dir()?;
+    let db = Arc::new(RelayDb::open(&db_dir)?);
 
     let rooms: Arc<Mutex<HashMap<[u8; 32], RoomInfo>>> = Arc::new(Mutex::new(HashMap::new()));
     // 创建操作可串行等待子进程 ready，但房间查询仅依赖 `rooms`，不会被该等待阻塞。

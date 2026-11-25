@@ -7,6 +7,7 @@ pub mod crypto;
 pub mod file;
 pub mod mailbox;
 pub mod manager;
+pub(crate) mod paths;
 pub mod protocol;
 pub mod room;
 
@@ -26,6 +27,8 @@ use crate::network::tls::{
 use crate::room_protocol::{
     DevelopmentRoomCreateCapability, DevelopmentRoomInviteCore, SignedDevelopmentRoomGenesis,
 };
+use std::path::PathBuf;
+
 use tokio::io::{AsyncRead, AsyncWrite};
 
 /// 文件上传元数据（用于减少 `relay_file_upload_init` 参数数量）
@@ -46,15 +49,19 @@ pub struct RelayCtx<'a> {
     pub relay_signing_public_key: &'a [u8; 32],
 }
 
-pub(crate) fn relay_tls_cert_paths() -> (&'static str, &'static str) {
-    (
-        "relay-manager-data/tls-cert.der",
-        "relay-manager-data/tls-key.der",
-    )
+/// relay 的 TLS 证书与私钥路径：拼在数据根下。
+///
+/// 旧位置（进程当前目录）的两份文件在这里就位（幂等，见 [`paths`]）。
+///
+/// # Errors
+///
+/// 建数据目录或迁移旧文件失败（旧副本保留）时返回错误。
+pub(crate) fn relay_tls_cert_paths() -> Result<(PathBuf, PathBuf), String> {
+    paths::prepare_relay_tls_identity_paths()
 }
 
 pub(crate) fn load_relay_tls_identity() -> Result<TlsCertIdentity, String> {
-    let (cert_path, key_path) = relay_tls_cert_paths();
+    let (cert_path, key_path) = relay_tls_cert_paths()?;
     TlsCertIdentity::load_or_generate(
         cert_path,
         key_path,

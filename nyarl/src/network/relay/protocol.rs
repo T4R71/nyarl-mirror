@@ -215,9 +215,6 @@ pub(crate) fn bind_authenticated_peer(
 /// 历史消息 TTL（秒）
 pub const HISTORY_TTL_SECS: u64 = 604_800; // 7 days
 
-/// 密钥文件名
-pub const KEY_FILE: &str = "relay-key.bin";
-
 /// Domain-separated message used by relay command signatures.
 ///
 /// Each part is length-prefixed so signatures cannot be replayed across

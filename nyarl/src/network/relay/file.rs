@@ -25,9 +25,10 @@ async fn read_command_payload(
 
 // ── 文件存储辅助函数 ──
 
-/// 文件存储目录: relay-files-{room_id_hex}/{file_id_hex}/
+/// 文件存储目录: <数据根>/relay-files-{room_id_hex}/{file_id_hex}/
 fn file_store_dir(rid: &[u8; 32], fid: &[u8; 16]) -> std::path::PathBuf {
-    std::path::Path::new(&format!("relay-files-{}", hex::encode(rid))).join(hex::encode(fid))
+    crate::network::relay::paths::files_dir_at(&crate::brand::data_root(), &hex::encode(rid))
+        .join(hex::encode(fid))
 }
 
 fn ensure_file_dir(rid: &[u8; 32], fid: &[u8; 16]) -> Result<std::path::PathBuf, String> {

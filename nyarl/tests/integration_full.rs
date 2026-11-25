@@ -260,7 +260,7 @@ async fn manager_uses_pinned_tls_and_authorized_room_creation() {
         consumed: false,
     };
     let db_path = root.join("relay-manager-data/fjall_db");
-    let db = RelayDb::open(&db_path.to_string_lossy()).expect("open relay manager db");
+    let db = RelayDb::open(&db_path).expect("open relay manager db");
     db.insert(
         format!("relay:create_token:{}", hex::encode(create_token)).as_bytes(),
         &record.encode().expect("encode room creation capability"),
