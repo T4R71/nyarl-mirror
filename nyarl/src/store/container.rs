@@ -5,12 +5,42 @@
 //! ```text
 //! [0, 512)       定长头部
 //!   [0]           flags         bit0=真库密钥槽已建立  bit1=设备因子已建立
+//!                             bit2=池头已建立
 //!   [1, 49)       槽 A（真库）  16 字节 salt + 32 字节 verifier
 //!   [49, 97)      槽 B（假库）  同上
 //!   [97, 99)      device_len    设备因子密封块长度
-//!   [99, 512)     device_area   密封块（TPM 输出，不透明）+ 随机填充
-//! [1024, ...)    定长页日志，每页 4096 字节
+//!   [99, 1024)    device_area   密封块（TPM 输出，不透明）+ 池头 + 随机填充
+//! [1024, ...)    定长页日志，每页 4096 字节（末尾不足一页的余量是随机填充）
 //! ```
+//!
+//! ### 桶化容量
+//!
+//! 文件长度只取 `BUCKET_SIZE`（4 MiB）的整数倍，且不少于 `MIN_BUCKETS`（2 桶，
+//! 双库各一区起步所需）：不够就整桶追加，**从不按页增长**。于是同一个桶内无论
+//! 写了一条还是一千条记录，文件长度都一样——观察者只能看出用到了第几个桶。
+//!
+//! 页区是 `[1024, 文件长度)` 里的 `(文件长度 - 1024) / 4096` 个页槽（向下取整，
+//! 桶尾那不足一页的 3072 字节也是随机填充）。桶里还没分配出去的页在建桶时就用
+//! CSPRNG 随机字节填满：随机页解不开、prev 也吃不住任何区链尾，于是它在扫描时
+//! 走的是「未分配空间」那条路——与另一个库的页、与真正的空洞，在字节层面同分布。
+//!
+//! 池里分配到哪里（池头）记在头部的 48 字节里：nonce + 8 字节页数 + 认证标签，
+//! 用区密钥派生出的池头密钥封（有设备因子时用设备区密钥，否则用当前解锁库的
+//! 区密钥），并由头部 MAC 一并认证。拿不到对应钥匙读不出它，也看不出池里用掉
+//! 了多少页。两个库共用同一个池与同一个池头，所以任一库写入只会在「池满」时让
+//! 文件整桶变长，另一个库看到的长度变化幅度完全一样。
+//!
+//! 一把钥匙都拿不到时（口令区未解锁、也没设备因子）不猜：按「整池已分配」保守
+//! 扫描，新增的页只往文件尾追加，绝不覆盖可能属于另一库的尾巴。
+//!
+//! ### 已知泄露与代价
+//!
+//! * 文件长度只让观察者看到「用到了第几个 4 MiB 桶」，但 mtime 会随每次落盘
+//!   变化——写入**频率**仍可从文件系统元数据看出，这是本设计不处理的部分。
+//! * 新建但从未写入的容器 `bit2` 是 0，写过一次就是 1——只能分辨这两者。
+//! * 压实只在关闭时做（且要求垃圾超过一个桶），长会话期间文件只增不减。
+//! * 新建容器要先把最小两个桶用 CSPRNG 填满（8 MiB），首次打开比过去慢几十毫
+//!   秒；之后每长一个桶要填 4 MiB 并 fsync 一次。
 //!
 //! 两个密钥槽等长、建库时都预分配：未使用的槽是 48 字节 CSPRNG 随机，已使用
 //! 的槽是随机 salt 加 HKDF 输出的 verifier，二者在字节层面同分布，也没有任何
@@ -22,7 +52,8 @@
 //!
 //! ```text
 //! [0, 99)         flags + 两个密钥槽 + device_len（同 v2）
-//! [99, 872)       设备因子区（密封块 + 随机填充）
+//! [99, 824)       设备因子密封块（最多 256 字节）+ 随机填充
+//! [824, 872)      池头：nonce + 已分配页数(8) + 认证标签，区密钥下封
 //! [872, 992)      三个区的链锚，每区 40 字节：掩码后的页号(8) || 链尾(32)
 //! [992, 1024)     头部 MAC（认证区密钥的 keyed HMAC-SHA256）
 //! ```
@@ -172,6 +203,13 @@ pub const PAGE_SIZE: usize = 4096;
 /// 头部长度。
 pub const HEADER_LEN: usize = 1024;
 
+/// 桶容量：文件长度只按它的整数倍增长。
+pub const BUCKET_SIZE: u64 = 4 * 1024 * 1024;
+/// 最少的桶数：头部之后至少留得下一区起步的页。
+pub const MIN_BUCKETS: u64 = 2;
+/// 一个桶里有多少页槽。
+const BUCKET_PAGES: u64 = BUCKET_SIZE / PAGE_SIZE as u64;
+
 /// 上一版头部长度（双密钥槽、无链锚与头部 MAC）：仅用于识别旧文件的布局。
 const HEADER_LEN_V2: usize = 512;
 /// 更早版本头部长度（单密钥槽）：同上。
@@ -216,6 +254,8 @@ const ANCHOR_LEN: usize = 8 + CHAIN_LEN;
 const ANCHOR_TAG_LEN: usize = 32;
 /// 头部 MAC 长度。
 const HEADER_MAC_LEN: usize = 32;
+/// 池头（已分配页数）在头部里的长度：nonce + 8 字节页数 + 认证标签，密在区密钥下。
+const POOL_HEAD_LEN: usize = NONCE_LEN + 8 + TAG_LEN;
 /// 头部 MAC 在头部内的偏移（头部最末尾）。
 const HEADER_MAC_OFFSET: usize = HEADER_LEN - HEADER_MAC_LEN;
 /// 头部完整性校验值长度（无密钥，只挡损坏与不会重算的篡改）。
@@ -226,8 +266,13 @@ const INTEGRITY_OFFSET: usize = HEADER_MAC_OFFSET - INTEGRITY_LEN;
 const ANCHOR_OFFSET: usize = INTEGRITY_OFFSET - (ANCHOR_LEN + ANCHOR_TAG_LEN) * REGION_COUNT;
 /// 头部里设备因子占用区（长度字段之后到区锚之前）：密封块占前一段，其余随机。
 const DEVICE_AREA_LEN: usize = ANCHOR_OFFSET - (DEVICE_LEN_OFFSET + 2);
+/// 池头在头部里的偏移：设备因子区的末尾 48 字节（该区其余部分是随机填充，
+/// 密封块最多 256 字节，碰不到这里）。
+const POOL_HEAD_OFFSET: usize = ANCHOR_OFFSET - POOL_HEAD_LEN;
 const FLAG_PROFILE: u8 = 1 << 0;
 const FLAG_DEVICE: u8 = 1 << 1;
+/// 池头已建立：置位后头部里那 48 字节才算「封好的页数」，否则按 0 读。
+const FLAG_POOL_HEAD: u8 = 1 << 2;
 
 /// 区标识：设备区（登录前可读的认证键空间）。
 const REGION_AUTH: u8 = 0;
@@ -241,6 +286,7 @@ const PAGE_CHAIN_INFO: &[u8] = b"nyarl-container-page-chain-v1";
 /// 区链起点的派生信息：链首的 prev 不能是全零，见 [initial_chain_tail]。
 const CHAIN_SEED_INFO: &[u8] = b"nyarl-container-chain-seed-v1";
 const ANCHOR_TAG_INFO: &[u8] = b"nyarl-container-anchor-tag-v1";
+const POOL_HEAD_INFO: &[u8] = b"nyarl-container-pool-head-v1";
 const HEADER_MAC_INFO: &[u8] = b"nyarl-container-header-mac-v1";
 const KEY_INDEX_INFO: &[u8] = b"nyarl-container-key-index-v1";
 const KEY_TAG_INFO: &[u8] = b"nyarl-container-key-tag-v1";
@@ -404,6 +450,9 @@ struct Header {
     anchor_tags: [[u8; ANCHOR_TAG_LEN]; REGION_COUNT],
     /// 头部 MAC：认证区密钥的 keyed HMAC-SHA256。设备因子尚未装填时是随机字节。
     mac: [u8; HEADER_MAC_LEN],
+    /// 池头：区密钥下的 48 字节密文；`has_pool_head` 为假时无意义。
+    pool_head: [u8; POOL_HEAD_LEN],
+    has_pool_head: bool,
     /// 头部完整性校验值（从盘上读到的那个；写盘时由 [Header::encode] 重算）。
     integrity: [u8; INTEGRITY_LEN],
     has_profile: bool,
@@ -423,6 +472,8 @@ impl Header {
             anchors: [RegionAnchor::random(), RegionAnchor::random(), RegionAnchor::random()],
             anchor_tags: random_anchor_tags(),
             mac: random_mac(),
+            pool_head: random_pool_head(),
+            has_pool_head: false,
             integrity: [0u8; INTEGRITY_LEN],
             has_profile: false,
             has_device: false,
@@ -440,6 +491,9 @@ impl Header {
         }
         if self.has_device {
             flags |= FLAG_DEVICE;
+        }
+        if self.has_pool_head {
+            flags |= FLAG_POOL_HEAD;
         }
         if let Some(slot) = out.get_mut(0) {
             *slot = flags;
@@ -463,6 +517,10 @@ impl Header {
                 target.copy_from_slice(source);
             }
         }
+        // 池头盖在设备区末尾 8 字节上（那里其余部分本来就是随机填充）。
+        if let Some(target) = out.get_mut(POOL_HEAD_OFFSET..ANCHOR_OFFSET) {
+            target.copy_from_slice(&self.pool_head);
+        }
         for (index, (anchor, tag)) in self
             .anchors
             .iter()
@@ -477,9 +535,6 @@ impl Header {
             if let Some(target) = out.get_mut(tag_start..tag_start + ANCHOR_TAG_LEN) {
                 target.copy_from_slice(tag);
             }
-        }
-        if let Some(target) = out.get_mut(INTEGRITY_OFFSET..HEADER_MAC_OFFSET) {
-            target.copy_from_slice(&self.integrity);
         }
         if let Some(target) = out.get_mut(INTEGRITY_OFFSET..HEADER_MAC_OFFSET) {
             target.copy_from_slice(&self.integrity);
@@ -572,6 +627,11 @@ impl Header {
             raw.get(INTEGRITY_OFFSET..HEADER_MAC_OFFSET)
                 .ok_or_else(|| KvError::new("container header integrity is truncated"))?,
         );
+        let mut pool_head = [0u8; POOL_HEAD_LEN];
+        pool_head.copy_from_slice(
+            raw.get(POOL_HEAD_OFFSET..ANCHOR_OFFSET)
+                .ok_or_else(|| KvError::new("container header pool head is truncated"))?,
+        );
         let mut mac = [0u8; HEADER_MAC_LEN];
         mac.copy_from_slice(
             raw.get(HEADER_MAC_OFFSET..HEADER_LEN)
@@ -584,6 +644,8 @@ impl Header {
             anchors,
             anchor_tags,
             mac,
+            pool_head,
+            has_pool_head: flags & FLAG_POOL_HEAD != 0,
             integrity,
             has_profile: flags & FLAG_PROFILE != 0,
             has_device: flags & FLAG_DEVICE != 0,
@@ -778,12 +840,55 @@ fn random_mac() -> [u8; HEADER_MAC_LEN] {
     mac
 }
 
+fn random_pool_head() -> [u8; POOL_HEAD_LEN] {
+    let mut blob = [0u8; POOL_HEAD_LEN];
+    rand::RngCore::fill_bytes(&mut rand::rng(), &mut blob);
+    blob
+}
+
 fn random_anchor_tags() -> [[u8; ANCHOR_TAG_LEN]; REGION_COUNT] {
     let mut tags = [[0u8; ANCHOR_TAG_LEN]; REGION_COUNT];
     for tag in &mut tags {
         rand::RngCore::fill_bytes(&mut rand::rng(), tag);
     }
     tags
+}
+
+/// 一个长度为 `len` 的文件里有多少个页槽。桶尾不足一页的余量不算页槽。
+fn pool_pages(len: u64) -> u64 {
+    len.saturating_sub(HEADER_LEN as u64) / PAGE_SIZE as u64
+}
+
+/// 装得下 `pages` 个页槽所需的文件长度：桶的整数倍，且不小于 [MIN_BUCKETS] 桶。
+fn pool_len_for(pages: u64) -> u64 {
+    let needed = HEADER_LEN as u64 + pages.saturating_mul(PAGE_SIZE as u64);
+    needed.div_ceil(BUCKET_SIZE).max(MIN_BUCKETS) * BUCKET_SIZE
+}
+
+/// 用 CSPRNG 字节填满 `file` 的 `[offset, offset + len)`。
+///
+/// 未分配的页靠它取得与真实页同分布的字节：直接 `set_len` 会留下零区，等于把
+/// 「这里没用过」写在文件里。
+fn fill_random(file: &mut File, offset: u64, len: u64) -> Result<(), KvError> {
+    const CHUNK: usize = 64 * 1024;
+    let mut buffer = vec![0u8; CHUNK];
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|error| KvError::new(format!("seek container filler: {error}")))?;
+    let mut left = len;
+    while left > 0 {
+        let want = usize::try_from(left.min(CHUNK as u64)).unwrap_or(CHUNK);
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut buffer[..want]);
+        file.write_all(&buffer[..want])
+            .map_err(|error| KvError::new(format!("write container filler: {error}")))?;
+        left -= want as u64;
+    }
+    Ok(())
+}
+
+/// 池头的密钥：由区密钥派生。只要它不可预测，盘上那 48 字节就是一个不可区分
+/// 的密文——看不出池里已经用掉多少页。
+fn pool_head_key(region_key: &[u8; 32]) -> Result<[u8; 32], KvError> {
+    hkdf32(region_key, POOL_HEAD_INFO)
 }
 
 /// HMAC-SHA256。头部 MAC 与页链值都用它。
@@ -967,15 +1072,19 @@ enum PageOpen {
 
 /// 扫一遍页日志的结果。
 struct ScanOutcome {
-    page_count: u64,
+    /// 池头：页区里已分配出去的页槽数（下一次追加写在这一槽）。
+    pool_head: u64,
+    /// 盘上读到的池头。读不出来（还没有任何可用密钥）是 None，这时 [Self::pool_head]
+    /// 取「整池都已分配」，只用于扫页，不得拿来分配。
+    stored_head: Option<u64>,
+    /// 末尾只剩不完整记录时要回收的槽：把 `[reclaim_to, 盘上池头)` 重写成随机字节。
+    reclaim_to: Option<u64>,
     opaque_pages: u64,
     tails: [[u8; CHAIN_LEN]; REGION_COUNT],
     last_slot: [Option<u64>; REGION_COUNT],
     /// 需要写回头部的新链锚（连同该区的「锚已建立」标签）。
     anchors: [Option<(RegionAnchor, [u8; ANCHOR_TAG_LEN])>; REGION_COUNT],
     next_record_id: u32,
-    /// 需要把文件截到这么多页（末尾只有不完整记录，或扫描期间被改短）。
-    truncate_to: Option<u64>,
 }
 
 /// 容器状态。所有方法都在外层 `Mutex` 之内调用。
@@ -990,7 +1099,9 @@ struct Container {
     active_slot: usize,
     spaces: Vec<BTreeMap<Vec<u8>, Vec<u8>>>,
     alive: Vec<bool>,
-    page_count: u64,
+    /// 池头：页区里已分配出去的页槽数，等于下一次追加写落的那一槽。
+    /// 同时也是压实与扩容的输入：桶盛不下了就整桶追加。
+    pool_head: u64,
     /// 扫描时按未分配空间处理掉的页数（另一个库的页、缺区密钥、或真空洞）。
     /// >0 表示索引可能不完整，且此时绝不压实。
     opaque_pages: u64,
@@ -1023,32 +1134,48 @@ impl Container {
             .map_err(|error| KvError::new(format!("container metadata: {error}")))?
             .len();
 
-        // 布局识别：页区长度必须是页大小的整数倍。三个版本的头部长度
-        // （320 / 512 / 1024）两两之差不可能是页大小的整数倍，所以判据互斥。
-        let current_layout =
-            len >= HEADER_LEN as u64 && (len - HEADER_LEN as u64) % PAGE_SIZE as u64 == 0;
-        let v2_layout = !current_layout
+        // 布局识别：桶化后的文件长度一定是桶的整数倍；旧的按页增长的文件长度一定
+        // 是「头部 + 整页」。两个判据互斥：桶长是 4096 的整数倍，而头部 1024 字节
+        // 使得任何「整页数」文件长度都不可能落在桶边界上。
+        let bucket_layout = len >= MIN_BUCKETS * BUCKET_SIZE && len % BUCKET_SIZE == 0;
+        let page_layout = !bucket_layout
+            && len >= HEADER_LEN as u64
+            && (len - HEADER_LEN as u64) % PAGE_SIZE as u64 == 0;
+        let v2_layout = !bucket_layout
+            && !page_layout
             && len >= HEADER_LEN_V2 as u64
             && (len - HEADER_LEN_V2 as u64) % PAGE_SIZE as u64 == 0;
-        let v1_layout = !current_layout
+        let v1_layout = !bucket_layout
+            && !page_layout
             && !v2_layout
             && len >= HEADER_LEN_V1 as u64
             && (len - HEADER_LEN_V1 as u64) % PAGE_SIZE as u64 == 0;
 
         let (header, migrated) = if len < HEADER_LEN_V1 as u64 {
-            // 新文件，或旧版头部没写完整：按全新容器建头。
+            // 新文件，或旧版头部没写完整：按全新容器建头，并一次就把最小桶数落盘。
             let blank = Header::blank();
             let bytes = blank.encode();
             file.seek(SeekFrom::Start(0))
                 .map_err(|error| KvError::new(format!("seek container header: {error}")))?;
             file.write_all(&bytes)
                 .map_err(|error| KvError::new(format!("write container header: {error}")))?;
-            file.set_len(HEADER_LEN as u64)
-                .map_err(|error| KvError::new(format!("size container header: {error}")))?;
+            // 桶里未分配的页从第一刻起就是 CSPRNG 字节：没有零区、没有"没用过"的痕迹。
+            let target = pool_len_for(0);
+            fill_random(&mut file, HEADER_LEN as u64, target - HEADER_LEN as u64)?;
+            file.set_len(target)
+                .map_err(|error| KvError::new(format!("size container: {error}")))?;
             file.sync_all()
                 .map_err(|error| KvError::new(format!("sync container header: {error}")))?;
             (blank, false)
-        } else if current_layout {
+        } else if bucket_layout {
+            let mut raw = [0u8; HEADER_LEN];
+            file.seek(SeekFrom::Start(0))
+                .map_err(|error| KvError::new(format!("seek container header: {error}")))?;
+            file.read_exact(&mut raw)
+                .map_err(|error| KvError::new(format!("read container header: {error}")))?;
+            (Header::decode(&raw)?, false)
+        } else if page_layout {
+            // 旧的按页文件：头部已经是本版，页区稍后按桶补齐。
             let mut raw = [0u8; HEADER_LEN];
             file.seek(SeekFrom::Start(0))
                 .map_err(|error| KvError::new(format!("seek container header: {error}")))?;
@@ -1077,7 +1204,7 @@ impl Container {
             (upgraded, true)
         } else {
             return Err(KvError::new(format!(
-                "container file has an invalid length: {len} bytes is neither a whole number of pages"
+                "container file has an invalid length: {len} bytes is neither a whole number of pages nor a whole number of buckets"
             )));
         };
 
@@ -1090,7 +1217,7 @@ impl Container {
             active_slot: SLOT_REAL,
             spaces: (0..SPACE_COUNT).map(|_| BTreeMap::new()).collect(),
             alive: vec![true; SPACE_COUNT],
-            page_count: 0,
+            pool_head: 0,
             opaque_pages: 0,
             next_record_id: 1,
             chain_tails: [[0u8; CHAIN_LEN]; REGION_COUNT],
@@ -1104,8 +1231,154 @@ impl Container {
         }
         // 先验头部、再碰页：头部不可信时绝不拿它的锚去解释页。
         container.verify_header()?;
+        // 旧文件（按页增长的）在打开时按桶补齐；已经补齐过的直接跳过。
+        container.pad_to_buckets()?;
         container.rescan()?;
         Ok(container)
+    }
+
+    fn file_len(&self) -> Result<u64, KvError> {
+        let file = self
+            .file
+            .as_ref()
+            .ok_or_else(|| KvError::new("container is closed"))?;
+        file.metadata()
+            .map(|meta| meta.len())
+            .map_err(|error| KvError::new(format!("container metadata: {error}")))
+    }
+
+    /// 池头（已分配页数）能用的钥匙：认证区密钥优先，其次当前解锁库的口令区密钥。
+    ///
+    /// 头部只有一枚池头、两个库共用，所以封它的钥匙必须「能写的时候一定有」：
+    /// 有设备因子时用认证区钥匙（两个库共用同一把，谁都读得出）；没有设备因子的
+    /// 库退回口令区钥匙——另一个库读不出它，只能按「整池已分配」保守扫描，
+    /// 不猜测、不丢页。
+    fn pool_head_keys(&self) -> Vec<Zeroizing<[u8; 32]>> {
+        let mut keys: Vec<Zeroizing<[u8; 32]>> = Vec::with_capacity(2);
+        for region in [REGION_AUTH, self.active_region()] {
+            let Some(region_key) = self.effective_region_key(region) else {
+                continue;
+            };
+            let Ok(key) = pool_head_key(&region_key) else {
+                continue;
+            };
+            if keys.iter().any(|present| **present == key) {
+                continue;
+            }
+            keys.push(Zeroizing::new(key));
+        }
+        keys
+    }
+
+    /// 池头：页区里已经分配出去的页槽数。
+    ///
+    /// 盘上是区密钥下的密文，只有拿得到对应钥匙才解得开；头部还没建立过池头
+    /// （新建容器、焚毁后）时为 0，一把钥匙都拿不到时为 `None`（调用方按整池已
+    /// 分配保守处理，不猜测）。
+    fn pool_head(&self) -> Option<u64> {
+        if !self.header.has_pool_head {
+            return Some(0);
+        }
+        for key in self.pool_head_keys() {
+            let Ok(plain) = sealed_box::open(&key, &self.header.pool_head) else {
+                continue;
+            };
+            let Ok(bytes) = <[u8; 8]>::try_from(plain.as_slice()) else {
+                continue;
+            };
+            return Some(u64::from_le_bytes(bytes));
+        }
+        None
+    }
+
+    /// 把池头封好写进头部（只改内存里的头部，落盘交给 [Container::sync]）。
+    ///
+    /// 一把钥匙都没有就封不了池头，也就分配不了新页——fail closed，不退化成明文。
+    fn store_pool_head(&mut self, head: u64) -> Result<(), KvError> {
+        let key = self.pool_head_keys().into_iter().next().ok_or_else(|| {
+            KvError::new("container pool head cannot be sealed: no region key is available")
+        })?;
+        let sealed = sealed_box::seal(&key, &head.to_le_bytes());
+        let mut bytes = [0u8; POOL_HEAD_LEN];
+        if sealed.len() != POOL_HEAD_LEN {
+            return Err(KvError::new("container pool head sealed to an unexpected length"));
+        }
+        bytes.copy_from_slice(&sealed);
+        if self.header.has_pool_head && self.header.pool_head == bytes {
+            return Ok(());
+        }
+        self.header.pool_head = bytes;
+        self.header.has_pool_head = true;
+        self.header_dirty = true;
+        Ok(())
+    }
+
+    /// 旧文件按桶补齐：长度补成桶的整数倍（新增字节用 CSPRNG 填满），池头记成
+    /// 「原有页数」。
+    ///
+    /// 先写临时文件再原子替换：任何一步失败都报错、并把原文件原样留住。已经是桶
+    /// 整数倍时直接返回，所以重复打开是幂等的。
+    fn pad_to_buckets(&mut self) -> Result<(), KvError> {
+        let len = self.file_len()?;
+        if len >= MIN_BUCKETS * BUCKET_SIZE && len % BUCKET_SIZE == 0 {
+            return Ok(());
+        }
+        let pages = pool_pages(len);
+        let target = pool_len_for(pages);
+        let temp_path = self.path.with_extension("dat.bucket");
+        let result = (|| -> Result<(), KvError> {
+            std::fs::copy(&self.path, &temp_path).map_err(|error| {
+                KvError::new(format!("copy container for bucket padding: {error}"))
+            })?;
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&temp_path)
+                .map_err(|error| KvError::new(format!("open padded container: {error}")))?;
+            fill_random(&mut file, len, target - len)?;
+            file.set_len(target)
+                .map_err(|error| KvError::new(format!("size padded container: {error}")))?;
+            // 原有页在这一刻全部算「已分配」：池头就是它们，一页不多一页不少。
+            if pages > 0 {
+                self.store_pool_head(pages)?;
+            }
+            if let Some(key) = self.header_mac_key() {
+                self.header.seal_mac(&key);
+            }
+            self.header.integrity = self.header.integrity_of();
+            let bytes = self.header.encode();
+            file.seek(SeekFrom::Start(0))
+                .map_err(|error| KvError::new(format!("seek padded header: {error}")))?;
+            file.write_all(&bytes)
+                .map_err(|error| KvError::new(format!("write padded header: {error}")))?;
+            file.sync_all()
+                .map_err(|error| KvError::new(format!("sync padded container: {error}")))?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(error);
+        }
+        self.file = None;
+        if let Err(error) = std::fs::rename(&temp_path, &self.path) {
+            let _ = std::fs::remove_file(&temp_path);
+            self.file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&self.path)
+                .ok();
+            return Err(KvError::new(format!(
+                "replace container with the bucketed layout: {error}"
+            )));
+        }
+        self.file = Some(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&self.path)
+                .map_err(|error| KvError::new(format!("reopen bucketed container: {error}")))?,
+        );
+        Ok(())
     }
 
     /// 头部若已存设备因子，尝试解封并装填设备区密钥。
@@ -1265,37 +1538,46 @@ impl Container {
         }
     }
 
-    /// 顺序扫描页日志重建内存索引，并按区校验页链与头部链锚。
+    /// 顺序扫描页区重建内存索引，并按区校验页链与头部链锚。
     ///
-    /// 需要截断时（末尾只剩不完整记录，或扫描期间文件被改短）先截断再重扫一遍，
-    /// 以便链尾与文件一致；两遍仍不一致说明文件正在被并发改动。
+    /// 池头之前只剩下不完整记录时，先把那些槽重写成随机字节再重扫一遍，以便链尾与
+    /// 池头一致；第二遍仍不一致说明文件正在被并发改动。
     fn rescan(&mut self) -> Result<(), KvError> {
         for _ in 0..2 {
             let outcome = self.scan_pages()?;
-            if let Some(target) = outcome.truncate_to {
-                self.truncate_pages(target)?;
+            if let Some(from) = outcome.reclaim_to {
+                let to = outcome.stored_head.unwrap_or(outcome.pool_head);
+                self.reclaim_slots(from, to)?;
                 continue;
             }
-            self.adopt_scan(&outcome);
+            self.adopt_scan(&outcome)?;
             return Ok(());
         }
         Err(KvError::new("container page log changed while scanning"))
     }
 
-    fn truncate_pages(&mut self, page_count: u64) -> Result<(), KvError> {
-        let wanted = HEADER_LEN as u64 + page_count * PAGE_SIZE as u64;
-        let Some(file) = self.file.as_mut() else {
+    /// 把 `[from, to)` 这些页槽重写成 CSPRNG 随机字节。
+    ///
+    /// 用来收拾末尾那条不完整记录：片段抹掉，槽位也与从未分配过的槽在字节上同分布
+    /// （只把池头改小不够——盘上留下的旧页仍能被数出来）。
+    fn reclaim_slots(&mut self, from: u64, to: u64) -> Result<(), KvError> {
+        if to <= from {
             return Ok(());
-        };
-        file.set_len(wanted)
-            .map_err(|error| KvError::new(format!("truncate torn page: {error}")))?;
+        }
+        let offset = HEADER_LEN as u64 + from * PAGE_SIZE as u64;
+        let len = (to - from) * PAGE_SIZE as u64;
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| KvError::new("container is closed"))?;
+        fill_random(file, offset, len)?;
         file.sync_all()
-            .map_err(|error| KvError::new(format!("sync after truncating torn page: {error}")))
+            .map_err(|error| KvError::new(format!("sync reclaimed pages: {error}")))
     }
 
-    /// 把扫描结果装进内存状态（含需要写回头部的链锚）。
-    fn adopt_scan(&mut self, outcome: &ScanOutcome) {
-        self.page_count = outcome.page_count;
+    /// 把扫描结果装进内存状态（含需要写回头部的链锚与池头）。
+    fn adopt_scan(&mut self, outcome: &ScanOutcome) -> Result<(), KvError> {
+        self.pool_head = outcome.pool_head;
         self.opaque_pages = outcome.opaque_pages;
         self.next_record_id = outcome.next_record_id;
         self.chain_tails = outcome.tails;
@@ -1307,6 +1589,14 @@ impl Container {
                 self.header_dirty = true;
             }
         }
+        // 崩溃窗口里恢复出来的页、刚回收掉的不完整记录都会改变池头，要写回头部。
+        // 盘上那伪就读不出来（还没有任何可用密钥）时不写：那种会话也分配不了新页。
+        if let Some(stored) = outcome.stored_head {
+            if stored != outcome.pool_head {
+                self.store_pool_head(outcome.pool_head)?;
+            }
+        }
+        Ok(())
     }
 
     fn scan_pages(&mut self) -> Result<ScanOutcome, KvError> {
@@ -1320,17 +1610,29 @@ impl Container {
                 .len(),
             None => {
                 return Ok(ScanOutcome {
-                    page_count: 0,
+                    pool_head: 0,
+                    stored_head: Some(0),
+                    reclaim_to: None,
                     opaque_pages: 0,
                     tails: [[0u8; CHAIN_LEN]; REGION_COUNT],
                     last_slot: [None; REGION_COUNT],
                     anchors: [None; REGION_COUNT],
                     next_record_id: 1,
-                    truncate_to: None,
                 })
             }
         };
-        let available = len.saturating_sub(HEADER_LEN as u64) / PAGE_SIZE as u64;
+        let capacity = pool_pages(len);
+        let stored_head = self.pool_head();
+        if let Some(head) = stored_head {
+            if head > capacity {
+                return Err(KvError::new(format!(
+                    "container pool head of {head} pages does not fit a {len} byte file ({capacity} page slots)"
+                )));
+            }
+        }
+        // 池头读不出来（还没有任何可用密钥）时把整池当已分配来扫：那些页一律解不开、
+        // 都算未分配页，与登录前的视角一致——不截断、不猜测。
+        let allocated = stored_head.unwrap_or(capacity);
         let keys = self.available_region_keys()?;
 
         // 拿得到区密钥的区，链从该区派生的起点开始；拿不到钥匙的区留着零，反正
@@ -1348,14 +1650,42 @@ impl Container {
         let mut applied_pages = 0u64;
         let mut next_record_id = 1u32;
         let mut page_no = 0u64;
-        let mut torn = false;
 
-        while page_no < available {
+        // `page_no < allocated` 是本区/本库自己的已分配区：判定严格，解不开又要吃
+        // 链尾就报错。之后的槽（装满本区的桶里剩下的）是未分配空间，宽松看待。
+        while page_no < capacity {
+            let strict = page_no < allocated;
             let Some(raw) = self.read_page(page_no)? else {
-                torn = true;
+                if strict {
+                    return Err(KvError::new(format!(
+                        "container page log is shorter than its pool head: page {page_no} is missing"
+                    )));
+                }
                 break;
             };
-            let opened = self.open_page(&raw, page_no, &tails, &keys)?;
+            let opened = if strict {
+                self.open_page(&raw, page_no, &tails, &keys)?
+            } else {
+                // 崩溃窗口：页已落盘而池头还没写进头部。逐槽试解，只接受「认证通过
+                // 且接得上本区链」的页；随机填充、另一半库的页、写到一半的页一律
+                // 停下（后面全是未分配空间，不报错）。
+                let mut adopted = None;
+                for key in &keys {
+                    if let Ok(Some((header, fragment, value))) =
+                        self.open_chained_page(&raw, page_no, key, &tails)
+                    {
+                        adopted = Some(PageOpen::Chained {
+                            region: key.region,
+                            header,
+                            fragment,
+                            value,
+                        });
+                        break;
+                    }
+                }
+                let Some(opened) = adopted else { break };
+                opened
+            };
             let PageOpen::Chained {
                 region,
                 header,
@@ -1363,8 +1693,8 @@ impl Container {
                 value,
             } = opened
             else {
-                // 未分配空间（另一库的页、缺区密钥、或真空洞）：不报错、不截断、
-                // 不猜测内容；跨页记录因此收不全，不会生效。
+                // 未分配空间（另一库的页、缺区密钥、或真正的空洞）：不报错、不猜测
+                // 内容；跨页记录因此收不全，不会生效。
                 opaque_pages += 1;
                 for slot in &mut pending {
                     *slot = None;
@@ -1460,28 +1790,35 @@ impl Container {
             }
         }
 
-        let page_count = if opaque_pages > 0 { page_no } else { applied_pages };
-        let mut truncate_to = None;
-        if torn {
-            // 只读到半页：open 已保证当前布局的文件长度是整页的整数倍，所以这
-            // 只能是扫描期间文件被截短——收回到最后一个完整页。
-            if len > HEADER_LEN as u64 + page_count * PAGE_SIZE as u64 {
-                truncate_to = Some(page_count);
+        // 池头：扫过的槽全算已分配（含中间解不开的页）。末尾只剩不完整记录时
+        // （池头以内没有未分配页），把这些槽回收掉：池头收回到最后一个完整记录之后，
+        // 但不能越过头部锚指向的页。有未分配页时绝不回收——那些字节可能正是另一个
+        // 库的最后一条记录。
+        let mut pool_head = page_no;
+        let mut reclaim_to = None;
+        if opaque_pages == 0 && applied_pages < pool_head {
+            let mut floor = 0u64;
+            for index in 0..REGION_COUNT {
+                if anchor_hits[index] {
+                    floor = floor.max(self.header.anchors[index].last_slot.saturating_add(1));
+                }
             }
-        } else if opaque_pages == 0 && page_count < available {
-            // 末尾只剩不完整的记录：收回可续写位置。有未分配页时绝不这么做
-            // ——那些字节可能正是另一个库的最后一条记录。
-            truncate_to = Some(page_count);
+            let target = applied_pages.max(floor);
+            if target < pool_head {
+                reclaim_to = Some(target);
+                pool_head = target;
+            }
         }
 
         Ok(ScanOutcome {
-            page_count,
+            pool_head,
+            stored_head,
+            reclaim_to,
             opaque_pages,
             tails,
             last_slot,
             anchors: anchor_targets,
             next_record_id,
-            truncate_to,
         })
     }
 
@@ -1660,8 +1997,15 @@ impl Container {
     /// 把一区内的记录写成页（必要时切页）。
     ///
     /// 每页把本区当前链尾当 prev 写进明文前缀与明文头两份；写盘后按本页字节算
-    /// 出新链尾，并把链锚推进到本页——头部随后由 [Container::sync] 落盘。
+    /// 出新链尾，并把链锚与池头推进到本页——头部随后由 [Container::sync] 落盘。
     fn append_record(&mut self, region: u8, record: &[u8]) -> Result<(), KvError> {
+        // 池头读不出来（拿不到设备因子）就不分配新页：宁可写不进去，也不拿一个
+        // 猜出来的位置去盖别人的页。
+        if self.pool_head().is_none() {
+            return Err(KvError::new(
+                "container pool head is unavailable: the device factor is required to allocate pages",
+            ));
+        }
         let region_key = self.require_region_key(region)?;
         let chain = chain_key(&region_key)?;
         let tag = anchor_tag(&region_key)?;
@@ -1680,6 +2024,9 @@ impl Container {
         };
 
         for frag_index in 0..total {
+            // 桶盛不下就整桶追加：文件长度永远只按桶变。
+            self.ensure_pool_page()?;
+            let page_no = self.pool_head;
             let start = usize::from(frag_index) * PAGE_DATA;
             let end = (start + PAGE_DATA).min(record.len());
             let prev = tail;
@@ -1688,7 +2035,7 @@ impl Container {
                 region,
                 frag_index,
                 frag_total: total,
-                page_no: self.page_count,
+                page_no,
                 record_id,
                 prev,
             }
@@ -1698,7 +2045,7 @@ impl Container {
                     .ok_or_else(|| KvError::new("container page payload overflow"))?
                     .copy_from_slice(chunk);
             }
-            let key = page_key(&region_key, region, self.page_count)?;
+            let key = page_key(&region_key, region, page_no)?;
             let sealed = sealed_box::seal(&key, &plain);
             if sealed.len() != PAGE_SIZE - CHAIN_LEN {
                 return Err(KvError::new("container page sealed to an invalid length"));
@@ -1719,8 +2066,8 @@ impl Container {
             if page.len() != PAGE_SIZE {
                 return Err(KvError::new("container page has an invalid length"));
             }
-            let value = page_chain_value(&chain, region, self.page_count, &prev, &page);
-            let offset = HEADER_LEN as u64 + self.page_count * PAGE_SIZE as u64;
+            let value = page_chain_value(&chain, region, page_no, &prev, &page);
+            let offset = HEADER_LEN as u64 + page_no * PAGE_SIZE as u64;
             let file = self
                 .file
                 .as_mut()
@@ -1731,16 +2078,38 @@ impl Container {
                 .map_err(|error| KvError::new(format!("write container page: {error}")))?;
             tail = value;
             self.chain_tails[index] = value;
-            self.region_last_slot[index] = Some(self.page_count);
+            self.region_last_slot[index] = Some(page_no);
             self.header.anchors[index] = RegionAnchor {
-                last_slot: self.page_count,
+                last_slot: page_no,
                 tail: value,
             };
             self.header.anchor_tags[index] = tag;
             self.header_dirty = true;
-            self.page_count += 1;
+            self.pool_head = page_no + 1;
+            self.store_pool_head(self.pool_head)?;
         }
         Ok(())
+    }
+
+    /// 池里再要一页：够了就什么都不做，不够就整桶追加。
+    ///
+    /// 新桶整段先用 CSPRNG 填满（含桶尾不足一页的余量），已分配的那几页随后被
+    /// 真实页覆盖，剩下的就是与真实页同分布的未分配空间。
+    fn ensure_pool_page(&mut self) -> Result<(), KvError> {
+        let len = self.file_len()?;
+        if self.pool_head < pool_pages(len) {
+            return Ok(());
+        }
+        let target = len + BUCKET_SIZE;
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| KvError::new("container is closed"))?;
+        fill_random(file, len, BUCKET_SIZE)?;
+        file.set_len(target)
+            .map_err(|error| KvError::new(format!("grow container by one bucket: {error}")))?;
+        file.sync_all()
+            .map_err(|error| KvError::new(format!("sync grown container: {error}")))
     }
 
     fn commit(&mut self, ops: &[WriteOp]) -> Result<(), KvError> {
@@ -1857,49 +2226,62 @@ impl Container {
         let Some(data_key) = self.effective_data_key() else {
             return Ok(());
         };
-        let live_bytes: usize = self
-            .spaces
-            .iter()
-            .map(|map| {
-                map.iter()
-                    .map(|(key, value)| key.len() + value.len() + 40)
-                    .sum::<usize>()
-            })
-            .sum();
-        let used_bytes = usize::try_from(self.page_count)
-            .unwrap_or(usize::MAX)
-            .saturating_mul(PAGE_SIZE);
-        if used_bytes <= live_bytes.saturating_mul(2).saturating_add(64 * 1024) {
+        let Some(head) = self.pool_head() else {
+            return Ok(());
+        };
+        let data_region = self.active_region();
+        let live_pages = live_page_count(&self.spaces, data_region);
+        // 只有垃圾超过一个桶才压实：更小的回收量不值得把整个文件重写一遍。
+        if head.saturating_sub(live_pages) <= BUCKET_PAGES {
+            return Ok(());
+        }
+        let target_len = pool_len_for(live_pages);
+        let current_len = self.file_len()?;
+        if target_len >= current_len {
             return Ok(());
         }
 
         let temp_path = self.path.with_extension("dat.compact");
-        let data_region = self.active_region();
-        let chains = match Self::write_compacted(
+        let outcome = Self::write_compacted(
+            &self.path,
             &temp_path,
             &self.spaces,
             &auth_key,
             &data_key,
             data_region,
-        ) {
-            Ok(chains) => chains,
-            Err(_) => {
+            target_len,
+        );
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
                 let _ = std::fs::remove_file(&temp_path);
-                return Ok(());
+                return Err(error);
             }
         };
+        crate::dlog!(
+            "[container] 压实：{} 页重写成 {} 页，{} 页内容没变沿用旧字节",
+            head,
+            outcome.pages,
+            outcome.skipped
+        );
         // 新文件的页链从各区第一条页重新起步：锚换成新链尾，并标记该区锚已
         // 建立。这个文件里只剩本区与设备区的页（有未分配页时根本不会走到这里），
         // 所以换锚不会碰到另一个库的链。
-        for (index, entry) in chains.iter().enumerate() {
+        let saved_anchors = self.header.anchors;
+        let saved_tags = self.header.anchor_tags;
+        let saved_head = (self.header.pool_head, self.header.has_pool_head);
+        for (index, entry) in outcome.chains.iter().enumerate() {
             if let Some((anchor, tag)) = entry {
                 self.header.anchors[index] = *anchor;
                 self.header.anchor_tags[index] = *tag;
             }
         }
+        // 池头收到压实后的页数：新文件长度也是桶的整数倍，桶里剩下的全是随机字节。
+        self.store_pool_head(outcome.pages)?;
         if let Some(key) = header_mac_key(&auth_key).ok() {
             self.header.seal_mac(&key);
         }
+        self.header.integrity = self.header.integrity_of();
         let header_bytes = self.header.encode();
         {
             let mut file = OpenOptions::new()
@@ -1915,9 +2297,21 @@ impl Container {
                 .map_err(|error| KvError::new(format!("sync compaction header: {error}")))?;
         }
         self.file = None;
-        let renamed = std::fs::rename(&temp_path, &self.path);
-        if renamed.is_err() {
+        if std::fs::rename(&temp_path, &self.path).is_err() {
+            // 换名失败：原文件一个字节没动，内存里的头部也退回旧锚与旧池头，
+            // 下次 sync 会按旧值重新封 MAC 落盘。
             let _ = std::fs::remove_file(&temp_path);
+            self.header.anchors = saved_anchors;
+            self.header.anchor_tags = saved_tags;
+            self.header.pool_head = saved_head.0;
+            self.header.has_pool_head = saved_head.1;
+            self.header_dirty = true;
+            self.file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&self.path)
+                .ok();
+            return Err(KvError::new("replace container file during compaction failed"));
         }
         self.file = OpenOptions::new()
             .read(true)
@@ -1929,30 +2323,35 @@ impl Container {
         Ok(())
     }
 
-    /// 把活条目重写成新文件，返回每个区的新链锚。
+    /// 把活条目重写成新文件，返回每个区的新链锚与新页数。
     ///
-    /// 头部由调用方在页写完之后覆盖（占位区先留零），因为锚必须与这里写出的页
-    /// 链一致。
+    /// 先把旧文件整份复制过来，然后逐页走一遍：旧文件同一槽位上那一页解出来的
+    /// 明文与新页要写的完全一样、且页 MAC 也相同时，盘上这 4096 字节已经是它该
+    /// 有的样子，不重写。头部由调用方在页写完之后覆盖（锚与池头必须与这里写出的
+    /// 页链一致）。
     fn write_compacted(
+        source_path: &Path,
         temp_path: &Path,
         spaces: &[BTreeMap<Vec<u8>, Vec<u8>>],
         auth_key: &[u8; 32],
         data_key: &[u8; 32],
         data_region: u8,
-    ) -> Result<[Option<(RegionAnchor, [u8; ANCHOR_TAG_LEN])>; REGION_COUNT], KvError> {
+        target_len: u64,
+    ) -> Result<CompactionOutcome, KvError> {
         let mut chains: [Option<(RegionAnchor, [u8; ANCHOR_TAG_LEN])>; REGION_COUNT] =
             [None; REGION_COUNT];
+        std::fs::copy(source_path, temp_path)
+            .map_err(|error| KvError::new(format!("copy container for compaction: {error}")))?;
+        let mut source = File::open(source_path)
+            .map_err(|error| KvError::new(format!("open container for compaction: {error}")))?;
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
-            .truncate(true)
             .open(temp_path)
-            .map_err(|error| KvError::new(format!("create compaction file: {error}")))?;
-        file.write_all(&[0u8; HEADER_LEN])
-            .map_err(|error| KvError::new(format!("reserve compaction header: {error}")))?;
+            .map_err(|error| KvError::new(format!("open compaction file: {error}")))?;
         let mut page_no = 0u64;
         let mut record_id = 1u32;
+        let mut skipped = 0u64;
         for region in [REGION_AUTH, data_region] {
             let region_key: &[u8; 32] = if region == REGION_AUTH {
                 auth_key
@@ -1962,46 +2361,24 @@ impl Container {
             let chain = chain_key(region_key)?;
             let tag = anchor_tag(region_key)?;
             let mut tail = initial_chain_tail(&chain, region)?;
-            let mut encoded = Vec::new();
-            let mut count = 0u16;
-            for (space, map) in spaces.iter().enumerate() {
-                let space =
-                    u8::try_from(space).map_err(|_| KvError::new("keyspace index overflow"))?;
-                let space_region = if space == SPACE_AUTH {
-                    REGION_AUTH
-                } else {
-                    data_region
-                };
-                if space_region != region {
-                    continue;
-                }
-                let index_key = key_index_key(region_key, space)?;
-                for (key, value) in map {
-                    let tag = key_tag(&index_key, key)?;
-                    let key_len = u16::try_from(key.len())
-                        .map_err(|_| KvError::new("container key is too long"))?;
-                    let value_len = u32::try_from(value.len())
-                        .map_err(|_| KvError::new("container value is too long"))?;
-                    encoded.push(OP_PUT);
-                    encoded.push(space);
-                    encoded.extend_from_slice(&tag);
-                    encoded.extend_from_slice(&key_len.to_le_bytes());
-                    encoded.extend_from_slice(key);
-                    encoded.extend_from_slice(&value_len.to_le_bytes());
-                    encoded.extend_from_slice(value);
-                    count = count
-                        .checked_add(1)
-                        .ok_or_else(|| KvError::new("compaction record has too many ops"))?;
-                }
-            }
-            if count == 0 {
+            let Some(full) = encode_live_record(region_key, region, spaces, data_region)? else {
                 continue;
-            }
-            let mut full = Vec::with_capacity(encoded.len() + 2);
-            full.extend_from_slice(&count.to_le_bytes());
-            full.extend_from_slice(&encoded);
+            };
             let total = u16::try_from(full.len().div_ceil(PAGE_DATA).max(1))
                 .map_err(|_| KvError::new("compaction record needs too many pages"))?;
+            // 旧文件同一槽位上就是这条记录的第一页时，沿用它的 record_id：这样
+            // 内容没变的页可以整页沿用，不会被新编号逼着全部重写。
+            let mut id = record_id;
+            if let Some((old_header, _, _)) =
+                read_page_payload(&mut source, region_key, region, page_no)?
+            {
+                if old_header.frag_index == 0
+                    && old_header.frag_total == total
+                    && old_header.prev == tail
+                {
+                    id = old_header.record_id;
+                }
+            }
             for frag_index in 0..total {
                 let start = usize::from(frag_index) * PAGE_DATA;
                 let end = (start + PAGE_DATA).min(full.len());
@@ -2012,7 +2389,7 @@ impl Container {
                     frag_index,
                     frag_total: total,
                     page_no,
-                    record_id,
+                    record_id: id,
                     prev,
                 }
                 .encode_into(&mut plain);
@@ -2021,6 +2398,26 @@ impl Container {
                     slot.get_mut(..chunk.len())
                         .ok_or_else(|| KvError::new("compaction page payload overflow"))?
                         .copy_from_slice(chunk);
+                }
+                if let Some((old_header, old_plain, old_raw)) =
+                    read_page_payload(&mut source, region_key, region, page_no)?
+                {
+                    // 明文一样（含页头里的片段与 prev）就说明盘上这 4096 字节已经是
+                    // 它该有的样子：页 MAC 只由区、页号、prev 与那 4096 字节决定，
+                    // 三者都没变就不重写，链值照旧从旧页算。
+                    if old_plain == plain {
+                        tail = page_chain_value(&chain, region, page_no, &old_header.prev, &old_raw);
+                        skipped += 1;
+                        chains[usize::from(region)] = Some((
+                            RegionAnchor {
+                                last_slot: page_no,
+                                tail,
+                            },
+                            tag,
+                        ));
+                        page_no += 1;
+                        continue;
+                    }
                 }
                 let key = page_key(region_key, region, page_no)?;
                 let sealed = sealed_box::seal(&key, &plain);
@@ -2059,11 +2456,23 @@ impl Container {
             }
             record_id = record_id.wrapping_add(1);
         }
-        file.set_len(HEADER_LEN as u64 + page_no * PAGE_SIZE as u64)
+        let pages = page_no;
+        // 新文件长度收到桶的整数倍：压实后剩下的槽全部是随机字节（未分配空间与
+        // 真实页同分布）。
+        fill_random(
+            &mut file,
+            HEADER_LEN as u64 + pages * PAGE_SIZE as u64,
+            target_len.saturating_sub(HEADER_LEN as u64 + pages * PAGE_SIZE as u64),
+        )?;
+        file.set_len(target_len)
             .map_err(|error| KvError::new(format!("size compaction file: {error}")))?;
         file.sync_all()
             .map_err(|error| KvError::new(format!("sync compaction file: {error}")))?;
-        Ok(chains)
+        Ok(CompactionOutcome {
+            chains,
+            pages,
+            skipped,
+        })
     }
 
     /// 写头部：先用认证区密钥给它打 MAC（没有设备因子时保持随机字节），再落盘。
@@ -2101,11 +2510,25 @@ impl Container {
         device_secret: &[u8; 32],
         sealed: &[u8],
     ) -> Result<(), KvError> {
+        // 池头是按旧密钥封的（或者根本还没封）：先把明文值取出来，换完密钥再封一回。
+        // 取不出来就不动——否则会把池头改成一个读不回来的值，已分配的页就此丢了。
+        let head = match self.pool_head() {
+            Some(head) => head,
+            None if !self.header.has_pool_head => 0,
+            None => {
+                return Err(KvError::new(
+                    "container pool head is sealed under another key; it cannot be re-sealed for the new device factor",
+                ))
+            }
+        };
         let key = hkdf32(device_secret, AUTH_REGION_INFO)?;
         self.header.device_sealed = sealed.to_vec();
         self.header.has_device = true;
         self.auth_region_key = Some(Zeroizing::new(key));
-        self.write_header()
+        self.store_pool_head(head)?;
+        self.write_header()?;
+        // 认证区密钥换了：之前拿不到钥匙时算出来的页位统计不再可用，重扫一遍。
+        self.rescan()
     }
 
     fn attach_passphrase(
@@ -2228,6 +2651,134 @@ fn read_u32(record: &[u8], cursor: &mut usize) -> Result<u32, KvError> {
         .try_into()
         .map(u32::from_le_bytes)
         .map_err(|_| KvError::new("container record integer is malformed"))
+}
+
+/// 一次压实的结果。
+struct CompactionOutcome {
+    /// 每个区的新链锚（带「锚已建立」标签）。
+    chains: [Option<(RegionAnchor, [u8; ANCHOR_TAG_LEN])>; REGION_COUNT],
+    /// 新文件里的页数（= 压实后的池头）。
+    pages: u64,
+    /// 内容没变、因此没重写的页数。
+    skipped: u64,
+}
+
+/// 把一个区的活条目编成一条记录（`None` 表示这个区一条活条目也没有）。
+///
+/// 键顺序取 `BTreeMap` 的升序：同样的库压实两次，页的切分不会变。
+fn encode_live_record(
+    region_key: &[u8; 32],
+    region: u8,
+    spaces: &[BTreeMap<Vec<u8>, Vec<u8>>],
+    data_region: u8,
+) -> Result<Option<Vec<u8>>, KvError> {
+    let mut encoded = Vec::new();
+    let mut count = 0u16;
+    for (space, map) in spaces.iter().enumerate() {
+        let space = u8::try_from(space).map_err(|_| KvError::new("keyspace index overflow"))?;
+        let space_region = if space == SPACE_AUTH {
+            REGION_AUTH
+        } else {
+            data_region
+        };
+        if space_region != region {
+            continue;
+        }
+        let index_key = key_index_key(region_key, space)?;
+        for (key, value) in map {
+            let tag = key_tag(&index_key, key)?;
+            let key_len =
+                u16::try_from(key.len()).map_err(|_| KvError::new("container key is too long"))?;
+            let value_len = u32::try_from(value.len())
+                .map_err(|_| KvError::new("container value is too long"))?;
+            encoded.push(OP_PUT);
+            encoded.push(space);
+            encoded.extend_from_slice(&tag);
+            encoded.extend_from_slice(&key_len.to_le_bytes());
+            encoded.extend_from_slice(key);
+            encoded.extend_from_slice(&value_len.to_le_bytes());
+            encoded.extend_from_slice(value);
+            count = count
+                .checked_add(1)
+                .ok_or_else(|| KvError::new("compaction record has too many ops"))?;
+        }
+    }
+    if count == 0 {
+        return Ok(None);
+    }
+    let mut full = Vec::with_capacity(encoded.len() + 2);
+    full.extend_from_slice(&count.to_le_bytes());
+    full.extend_from_slice(&encoded);
+    Ok(Some(full))
+}
+
+/// 活条目重写一遍会用掉多少页：设备区与当前库一个区一条记录，按整页向上取。
+fn live_page_count(spaces: &[BTreeMap<Vec<u8>, Vec<u8>>], data_region: u8) -> u64 {
+    let mut pages = 0u64;
+    for region in [REGION_AUTH, data_region] {
+        let mut bytes = 2usize; // op_count
+        let mut ops = 0u64;
+        for (space, map) in spaces.iter().enumerate() {
+            let Ok(space) = u8::try_from(space) else {
+                continue;
+            };
+            let space_region = if space == SPACE_AUTH {
+                REGION_AUTH
+            } else {
+                data_region
+            };
+            if space_region != region {
+                continue;
+            }
+            for (key, value) in map {
+                bytes += 1 + 1 + 32 + 2 + key.len() + 4 + value.len();
+                ops += 1;
+            }
+        }
+        if ops == 0 {
+            continue;
+        }
+        pages += (bytes.div_ceil(PAGE_DATA)).max(1) as u64;
+    }
+    pages
+}
+
+/// 从 `file` 里读一页并解出明文，**不看链**：只要认证通过、页头自洽。
+///
+/// 压实比对「这一页内容变了没有」用它——与 [Container::open_chained_page] 不同，
+/// 它不要求 prev 等于某条链的当前链尾，所以不受旧文件链状态影响。
+fn read_page_payload(
+    file: &mut File,
+    region_key: &[u8; 32],
+    region: u8,
+    page_no: u64,
+) -> Result<Option<(PageHeader, Vec<u8>, Vec<u8>)>, KvError> {
+    let offset = HEADER_LEN as u64 + page_no * PAGE_SIZE as u64;
+    let mut raw = vec![0u8; PAGE_SIZE];
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|error| KvError::new(format!("seek compaction source page: {error}")))?;
+    if file.read_exact(&mut raw).is_err() {
+        return Ok(None);
+    }
+    let key = page_key(region_key, region, page_no)?;
+    let mut sealed = Vec::with_capacity(PAGE_SIZE - CHAIN_LEN);
+    if let (Some(nonce), Some(body)) = (raw.get(..NONCE_LEN), raw.get(PAGE_PREFIX..)) {
+        sealed.extend_from_slice(nonce);
+        sealed.extend_from_slice(body);
+    }
+    let Ok(plain) = sealed_box::open(&key, &sealed) else {
+        return Ok(None);
+    };
+    if plain.len() != PAGE_PLAIN {
+        return Ok(None);
+    }
+    let Some(header) = PageHeader::decode(&plain) else {
+        return Ok(None);
+    };
+    if header.region != region || header.page_no != page_no {
+        return Ok(None);
+    }
+    Ok(Some((header, plain, raw)))
 }
 
 /// 区密钥的兜底来源：调用方显式交出并缓存的数据密钥（`cache_data_key` /
@@ -2651,7 +3202,10 @@ impl OptimisticTxDatabase {
         let header = Header::blank();
         file.write_all(&header.encode())
             .map_err(|error| KvError::new(format!("rewrite container header: {error}")))?;
-        file.set_len(HEADER_LEN as u64)
+        // 焚毁也按最小桶数落盘：文件长度仍是一个桶的整数倍，桶里全是随机字节。
+        let target = pool_len_for(0);
+        fill_random(&mut file, HEADER_LEN as u64, target - HEADER_LEN as u64)?;
+        file.set_len(target)
             .map_err(|error| KvError::new(format!("size container: {error}")))?;
         file.sync_all()
             .map_err(|error| KvError::new(format!("sync container: {error}")))?;
@@ -2662,7 +3216,7 @@ impl OptimisticTxDatabase {
         state.active_slot = SLOT_REAL;
         // 焚毁后不再持有文件句柄：调用方紧接着要删目录。
         state.file = None;
-        state.page_count = 0;
+        state.pool_head = 0;
         state.opaque_pages = 0;
         state.next_record_id = 1;
         state.chain_tails = [[0u8; CHAIN_LEN]; REGION_COUNT];
@@ -2905,6 +3459,20 @@ mod tests {
         crate::auth::passphrase::seal_device_factor(secret).unwrap()
     }
 
+    /// 文件里的页槽总数（池容量）：桶化后它比「用了多少页」大得多。
+    fn pool_capacity(path: &Path) -> u64 {
+        pool_pages(std::fs::metadata(path).unwrap().len())
+    }
+
+    /// 这个会话实际分配到了哪一槽（池头）。
+    fn allocated_slots(db: &OptimisticTxDatabase) -> u64 {
+        db.shared.lock().pool_head
+    }
+
+    fn file_len(path: &Path) -> u64 {
+        std::fs::metadata(path).unwrap().len()
+    }
+
     #[test]
     fn container_bytes_never_contain_plaintext_key_names() {
         let (_dir, db) = temp_container();
@@ -3034,15 +3602,14 @@ mod tests {
         );
     }
 
-    /// 恢复语义（本轮改动后）：解不开的整页一律保留——它可能正是另一个库的
-    /// 最后一条记录；不截断、不猜测，前面的完整记录全部恢复，容器仍可继续写。
-    #[test]
-    fn undecryptable_tail_page_is_kept_opaque_and_previous_records_survive() {
+    /// 池头之后那槽里就算被塞了一页解不开的字节，也不会被采纳成记录、不会报错、
+    /// 不会改变文件长度；容器照旧可写。    #[test]
+    fn undecryptable_page_beyond_the_pool_head_is_not_adopted() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(CONTAINER_FILE_NAME);
         let base_key = sample_base_key();
         let verifier = sample_verifier(&base_key);
-        {
+        let allocated = {
             let db = OptimisticTxDatabase::open(&path).unwrap();
             let device_secret = [0xA1u8; 32];
             db.attach_device_factor(&device_secret, &sealed_device(&device_secret))
@@ -3051,35 +3618,88 @@ mod tests {
                 .unwrap();
             write_sample(&db, 3, b"history:msg:room:1", b"first");
             write_sample(&db, 3, b"history:msg:room:2", b"second");
+            let allocated = allocated_slots(&db);
             db.close();
-        }
+            allocated
+        };
+        assert_eq!(allocated, 2, "两条记录应占两页");
 
+        // 把池头之后的那一槽糊成垃圾页：池头没覆盖它，它就不得被采纳。
+        let len_before = file_len(&path);
         let mut raw = std::fs::read(&path).unwrap();
-        raw.extend_from_slice(&[0x5Au8; PAGE_SIZE]);
+        let next = HEADER_LEN + usize::try_from(allocated).unwrap() * PAGE_SIZE;
+        raw[next..next + PAGE_SIZE].fill(0x5A);
         std::fs::write(&path, &raw).unwrap();
 
-        // 整页垃圾：不截、不猜、不计入记录，但容器仍可写。
         let db = OptimisticTxDatabase::open(&path).unwrap();
         assert!(db.unlock(SLOT_REAL, &base_key).unwrap());
         let ks = db.keyspace(3);
-        assert_eq!(db.read_tx().iter(&ks).count(), 2, "完整页应恢复，解不开的末页不算记录");
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().len(),
-            raw.len() as u64,
-            "整页宁可留着也不截：它可能是另一个库的最后一条记录"
-        );
+        assert_eq!(db.read_tx().iter(&ks).count(), 2, "两条完整记录都在，垃圾页不算记录");
+        assert_eq!(file_len(&path), len_before, "解不开的页不影响文件长度");
+        // 下一笔写入就盖在这一槽上。
         write_sample(&db, 3, b"history:msg:room:3", b"third");
         db.persist(PersistMode::SyncAll).unwrap();
         assert_eq!(db.read_tx().iter(&ks).count(), 3, "垃圾页之后仍可继续写");
         drop(db);
 
-        // 重开：三条记录都在，垃圾页仍然不影响索引。
         let db = OptimisticTxDatabase::open(&path).unwrap();
         assert!(db.unlock(SLOT_REAL, &base_key).unwrap());
         let ks = db.keyspace(3);
-        assert_eq!(db.read_tx().iter(&ks).count(), 3, "垃圾页不会碍住后续记录");
+        assert_eq!(db.read_tx().iter(&ks).count(), 3, "重开后三条记录都在");
     }
 
+    /// 崩溃窗口：页已经落盘而池头还没写回头部。重开时按区链把页接回去、池头推进，
+    /// 数据不丢；恢复后的池头也写回头部，下次不必再恢复。
+    #[test]
+    fn pages_beyond_the_stored_pool_head_are_recovered_from_the_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONTAINER_FILE_NAME);
+        let base_key = sample_base_key();
+        let device_secret = [0xB8u8; 32];
+        {
+            let db = OptimisticTxDatabase::open(&path).unwrap();
+            db.attach_device_factor(&device_secret, &sealed_device(&device_secret))
+                .unwrap();
+            db.attach_passphrase(&[0xB9u8; SALT_LEN], &sample_verifier(&base_key), &base_key)
+                .unwrap();
+            write_sample(&db, 3, b"history:msg:1", b"one");
+            write_sample(&db, 3, b"history:msg:2", b"two");
+            db.persist(PersistMode::SyncAll).unwrap();
+            db.close();
+        }
+
+        // 把头部里的池头退回一页并重算头部 MAC：第二条记录的页还在盘上，池头却没
+        // 跟上——正是崩溃窗口的形态。
+        let mut raw = std::fs::read(&path).unwrap();
+        let auth_key = hkdf32(&device_secret, AUTH_REGION_INFO).unwrap();
+        let mac_key = header_mac_key(&auth_key).unwrap();
+        let mut header = Header::decode(&raw[..HEADER_LEN]).unwrap();
+        let blob = sealed_box::seal(&pool_head_key(&auth_key).unwrap(), &1u64.to_le_bytes());
+        assert_eq!(blob.len(), POOL_HEAD_LEN);
+        header.pool_head.copy_from_slice(&blob);
+        header.seal_mac(&mac_key);
+        header.integrity = header.integrity_of();
+        raw[..HEADER_LEN].copy_from_slice(&header.encode());
+        std::fs::write(&path, &raw).unwrap();
+
+        let db = OptimisticTxDatabase::open(&path).unwrap();
+        assert!(db.unlock(SLOT_REAL, &base_key).unwrap());
+        assert_eq!(
+            allocated_slots(&db),
+            2,
+            "解锁拿到区密钥后，池头按链恢复到最后一条记录之后"
+        );
+        assert_eq!(collect_space(&db, 3).len(), 2, "崩溃窗口里的页不丢");
+        db.close();
+
+        let db = OptimisticTxDatabase::open(&path).unwrap();
+        assert_eq!(allocated_slots(&db), 2, "恢复后的池头已写回头部");
+        assert!(db.unlock(SLOT_REAL, &base_key).unwrap());
+        assert_eq!(collect_space(&db, 3).len(), 2);
+    }
+
+    /// 压实只在垃圾超过一个桶时发生：先写活条目，再反复覆写一个大值制造垃圾页，
+    /// 关闭后文件缩到更少的桶，活条目一条不少。
     #[test]
     fn close_compacts_the_page_log_and_keeps_every_live_record() {
         let dir = tempfile::tempdir().unwrap();
@@ -3087,7 +3707,7 @@ mod tests {
         let base_key = sample_base_key();
         let verifier = sample_verifier(&base_key);
         let mut keys = Vec::new();
-        let before_len = {
+        let (before_len, live_pages) = {
             let db = OptimisticTxDatabase::open(&path).unwrap();
             let device_secret = [0xB1u8; 32];
             db.attach_device_factor(&device_secret, &sealed_device(&device_secret))
@@ -3099,19 +3719,33 @@ mod tests {
                 write_sample(&db, 3, key.as_bytes(), &vec![u8::try_from(index).unwrap(); 400]);
                 keys.push(key);
             }
-            // 反复覆写同一个键，制造大量垃圾页
-            for _ in 0..40 {
-                write_sample(&db, 3, b"history:counter", &[0x11u8; 400]);
+            // 反复覆写同一个 300 KB 的值：每轮约 76 页，很快就超过一个桶的垃圾。
+            let junk = vec![0x4Fu8; 300_000];
+            for _ in 0..45 {
+                write_sample(&db, 3, b"history:junk", &junk);
             }
-            let len = std::fs::metadata(&path).unwrap().len();
+            let len = file_len(&path);
+            let live = live_page_count(&db.shared.lock().spaces, REGION_REAL);
+            assert!(
+                allocated_slots(&db).saturating_sub(live) > BUCKET_PAGES,
+                "这个用例必须先造出超过一个桶的垃圾页"
+            );
             db.close();
-            len
+            (len, live)
         };
 
-        let after_len = std::fs::metadata(&path).unwrap().len();
+        let after_len = file_len(&path);
         assert!(
             after_len < before_len,
             "关闭时应压实页日志: {after_len} 未小于 {before_len}"
+        );
+        assert_eq!(after_len % BUCKET_SIZE, 0, "压实后文件长度仍是桶的整数倍");
+        assert!(after_len >= MIN_BUCKETS * BUCKET_SIZE);
+        assert!(
+            after_len <= pool_len_for(live_pages),
+            "压实后的长度不应超过活条目所需（{} 页 -> {} 字节）",
+            live_pages,
+            pool_len_for(live_pages)
         );
 
         let db = OptimisticTxDatabase::open(&path).unwrap();
@@ -3135,16 +3769,56 @@ mod tests {
                 "压实后 {key} 的值应保持一致"
             );
         }
+        assert_eq!(
+            items
+                .iter()
+                .find(|(stored, _)| stored.as_slice() == b"history:junk")
+                .map(|(_, value)| value.len()),
+            Some(300_000),
+            "压实后那条大值也应在"
+        );
+    }
+
+    /// 压实跳过内容没变的页：设备区的页在新文件里位置与内容都没变，字节一个不动。
+    #[test]
+    fn compaction_skips_pages_whose_content_did_not_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONTAINER_FILE_NAME);
+        let base_key = sample_base_key();
+        let verifier = sample_verifier(&base_key);
+        let (before, auth_pages) = {
+            let db = OptimisticTxDatabase::open(&path).unwrap();
+            let device_secret = [0xB5u8; 32];
+            db.attach_device_factor(&device_secret, &sealed_device(&device_secret))
+                .unwrap();
+            db.attach_passphrase(&[0xB6u8; SALT_LEN], &verifier, &base_key)
+                .unwrap();
+            // 设备区的页（键空间 0）写成一条大记录：几页都是它。
+            write_sample(&db, 0, b"auth:record", &[0x21u8; 9000]);
+            let junk = vec![0x4Fu8; 300_000];
+            for _ in 0..45 {
+                write_sample(&db, 3, b"history:junk", &junk);
+            }
+            let before = std::fs::read(&path).unwrap();
+            db.close();
+            (before, 3)
+        };
+        let after = std::fs::read(&path).unwrap();        assert!(after.len() < before.len(), "应发生压实");
+        let keep = HEADER_LEN + auth_pages * PAGE_SIZE;
+        assert_eq!(
+            &after[HEADER_LEN..keep],
+            &before[HEADER_LEN..keep],
+            "内容没变的设备区页应整页沿用旧字节（不重写、不换 nonce）"
+        );
+
+        let db = OptimisticTxDatabase::open(&path).unwrap();
+        assert!(db.unlock(SLOT_REAL, &base_key).unwrap());
+        assert_eq!(collect_space(&db, 0), vec![(b"auth:record".to_vec(), vec![0x21u8; 9000])]);
     }
 
     // 头部偏移：flags 占 1 字节，槽 A 从 1 开始，槽 B 紧跟其后。
     const SLOT_B_START: usize = 1 + SLOT_LEN;
     const SLOT_B_END: usize = 1 + 2 * SLOT_LEN;
-
-    fn page_count_in(path: &Path) -> u64 {
-        let len = std::fs::metadata(path).unwrap().len();
-        len.saturating_sub(HEADER_LEN as u64) / PAGE_SIZE as u64
-    }
 
     fn collect_space(db: &OptimisticTxDatabase, space: u8) -> Vec<(Vec<u8>, Vec<u8>)> {
         let ks = db.keyspace(space);
@@ -3163,7 +3837,7 @@ mod tests {
         let path = dir.path().join(CONTAINER_FILE_NAME);
         let real_key = sample_base_key();
         let duress_key = [0x6Du8; 32];
-        {
+        let real_allocated = {
             let db = OptimisticTxDatabase::open(&path).unwrap();
             let device_secret = [0x6Eu8; 32];
             db.attach_device_factor(&device_secret, &sealed_device(&device_secret))
@@ -3181,18 +3855,20 @@ mod tests {
                 );
             }
             db.persist(PersistMode::SyncAll).unwrap();
-        }
-        let real_len = std::fs::metadata(&path).unwrap().len();
-        let real_pages = page_count_in(&path);
-        assert!(real_pages >= 40, "真库应真的写出多页: {real_pages}");
+            allocated_slots(&db)
+        };
+        let real_len = file_len(&path);
+        assert!(real_allocated >= 40, "真库应真的写出多页: {real_allocated}");
+        assert_eq!(real_len % BUCKET_SIZE, 0, "文件长度必须是桶的整数倍");
+        assert_eq!(
+            pool_capacity(&path),
+            (real_len - HEADER_LEN as u64) / PAGE_SIZE as u64,
+            "页区覆盖整个文件（桶尾不足一页的余量除外）"
+        );
 
         // 只用假库密钥打开：真库记录一条也看不见，也不报错、不截断。
         let db = OptimisticTxDatabase::open(&path).unwrap();
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().len(),
-            real_len,
-            "打开容器不得改变文件长度"
-        );
+        assert_eq!(file_len(&path), real_len, "打开容器不得改变文件长度");
         assert!(db.unlock(SLOT_DURESS, &duress_key).unwrap(), "假口令解锁假库槽");
         assert_eq!(db.active_slot(), SLOT_DURESS);
         for space in 1..SPACE_COUNT as u8 {
@@ -3203,15 +3879,14 @@ mod tests {
         }
         write_sample(&db, 3, b"history:msg:decoy:1", b"decoy-only");
         db.persist(PersistMode::SyncAll).unwrap();
-        let decoy_len = std::fs::metadata(&path).unwrap().len();
+        let decoy_len = file_len(&path);
         assert_eq!(
-            decoy_len,
-            real_len + PAGE_SIZE as u64,
-            "两个库同价：假库写一条记录也只占一页"
+            decoy_len, real_len,
+            "两个库共用同一个桶池：假库写一条记录也没跨桶，文件长度一点都不变"
         );
         db.close();
         assert_eq!(
-            std::fs::metadata(&path).unwrap().len(),
+            file_len(&path),
             decoy_len,
             "另一个库有不可读页时关闭不得压实（会抹掉它的字节）"
         );
@@ -3247,10 +3922,9 @@ mod tests {
         );
         db.close();
     }
-
     /// 验收里的「写入真库大量数据后，假库区的页仍不变」：两个库共用一条页日志，
-    /// 真库追加的页只追加在物理末尾，假库已经存在的页字节一个也不变；文件长度
-    /// 只按页增长，不随「哪个库在用」而变化（写一页就一页）。
+    /// 真库追加的页只追加在池里后面的槽，假库已经存在的页字节一个也不变；文件
+    /// 长度只按整桶增长，不随「哪个库在用」而变化。
     #[test]
     fn heavy_real_writes_leave_the_decoy_pages_byte_identical() {
         let dir = tempfile::tempdir().unwrap();
@@ -3269,17 +3943,24 @@ mod tests {
             db.close();
         }
         // 假库先写一条，把它的页落在日志里。
-        {
+        let decoy_pages = {
             let db = OptimisticTxDatabase::open(&path).unwrap();
             assert!(db.unlock(SLOT_DURESS, &duress_key).unwrap());
             write_sample(&db, 3, b"history:msg:decoy:seed", b"decoy-seed");
             db.persist(PersistMode::SyncAll).unwrap();
+            let allocated = allocated_slots(&db);
             db.close();
-        }
+            allocated
+        };
         let after_decoy = std::fs::read(&path).unwrap();
-        assert_eq!((after_decoy.len() - HEADER_LEN) % PAGE_SIZE, 0);
+        assert_eq!(
+            (after_decoy.len() as u64) % BUCKET_SIZE,
+            0,
+            "文件长度是桶的整数倍"
+        );
+        assert!(after_decoy.len() as u64 >= MIN_BUCKETS * BUCKET_SIZE);
 
-        // 真库大批写入。
+        // 真库大批写入（80 条 × 2000 字节，跨几十页，仍在同一批桶里）。
         {
             let db = OptimisticTxDatabase::open(&path).unwrap();
             assert!(db.unlock(SLOT_REAL, &real_key).unwrap());
@@ -3295,32 +3976,28 @@ mod tests {
             db.close();
         }
         let after_real = std::fs::read(&path).unwrap();
-        assert!(
-            after_real.len() > after_decoy.len(),
-            "真库写入应真的长出页"
+        assert_eq!(
+            after_real.len(),
+            after_decoy.len(),
+            "80 页仍在同一批桶里：文件长度一点都不变"
         );
         assert_eq!(
-            (after_real.len() - HEADER_LEN) % PAGE_SIZE,
+            (after_real.len() as u64) % BUCKET_SIZE,
             0,
-            "页区长度始终是整页的整数倍"
+            "页区长度始终是桶的整数倍"
         );
-        // 头部里的本区链锚与头部 MAC 会随真库写入推进（这正是链锚的用途）；密钥槽
-        // 与设备因子区不动，页区里假库那一页及其之前的字节一个不动。
+        // 头部里的本区链锚与头部 MAC 会随真库写入推进（这正是链锚的用途）；密钥槽、
+        // 设备因子区与池头不动，页区里假库已分配的那几页字节一个不动。
         assert_eq!(
-            &after_real[..ANCHOR_OFFSET],
-            &after_decoy[..ANCHOR_OFFSET],
+            &after_real[..POOL_HEAD_OFFSET],
+            &after_decoy[..POOL_HEAD_OFFSET],
             "真库写入不得动密钥槽与设备因子区"
         );
+        let keep = HEADER_LEN + usize::try_from(decoy_pages).unwrap() * PAGE_SIZE;
         assert_eq!(
-            &after_real[HEADER_LEN..after_decoy.len()],
-            &after_decoy[HEADER_LEN..],
+            &after_real[HEADER_LEN..keep],
+            &after_decoy[HEADER_LEN..keep],
             "真库写入不得动假库那一页及其之前的任何页字节"
-        );
-        // 一页一条记录：80 条记录就恰好长 80 页——没有为另一个库预留、也没有为谁多占。
-        assert_eq!(
-            after_real.len() - after_decoy.len(),
-            80 * PAGE_SIZE,
-            "80 条记录 = 80 页：没有预分配、也没有额外开销"
         );
 
         // 用假口令再打开：仍然只有那一条，且看不见真库的任何记录。
@@ -3340,7 +4017,6 @@ mod tests {
             "假库会话只读打开：文件长度不变"
         );
     }
-
     /// `/duress set` 的落盘形态：只重写头部槽 B 的 48 字节，其余字节一个不动。
     #[test]
     fn setting_the_duress_slot_rewrites_only_that_slot() {
@@ -3475,7 +4151,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let current = dir.path().join("modern.dat");
         let real_key = sample_base_key();
-        {
+        let pages = {
             let db = OptimisticTxDatabase::open(&current).unwrap();
             let device_secret = [0x7Cu8; 32];
             db.attach_device_factor(&device_secret, &sealed_device(&device_secret))
@@ -3491,32 +4167,45 @@ mod tests {
                 );
             }
             db.persist(PersistMode::SyncAll).unwrap();
-        }
+            let pages = allocated_slots(&db);
+            db.close();
+            pages
+        };
+        assert_eq!(pages, 12, "十二条记录占十二页");
 
         // 按旧布局重拼头部：flags + 单槽 + 长度字段 + 前 269 字节设备区，页原样跟上。
         let modern = std::fs::read(&current).unwrap();
+        let page_bytes = usize::try_from(pages).unwrap() * PAGE_SIZE;
         let v1_area_len = HEADER_LEN_V1 - (1 + SLOT_LEN + 2);
         let mut legacy = Vec::new();
         legacy.extend_from_slice(&modern[..1]);
         legacy.extend_from_slice(&modern[1..SLOT_B_START]);
         legacy.extend_from_slice(&modern[DEVICE_LEN_OFFSET..DEVICE_LEN_OFFSET + 2]);
         legacy.extend_from_slice(&modern[DEVICE_LEN_OFFSET + 2..DEVICE_LEN_OFFSET + 2 + v1_area_len]);
-        legacy.extend_from_slice(&modern[HEADER_LEN..]);
+        legacy.extend_from_slice(&modern[HEADER_LEN..HEADER_LEN + page_bytes]);
         assert_eq!((legacy.len() - HEADER_LEN_V1) % PAGE_SIZE, 0);
         let legacy_path = dir.path().join("legacy.dat");
         std::fs::write(&legacy_path, &legacy).unwrap();
 
         let db = OptimisticTxDatabase::open(&legacy_path).unwrap();
         assert_eq!(
-            std::fs::metadata(&legacy_path).unwrap().len(),
-            (legacy.len() + HEADER_LEN - HEADER_LEN_V1) as u64,
-            "升级只加头部相差的 192 字节"
+            file_len(&legacy_path),
+            pool_len_for(pages),
+            "升级后按桶补齐：长度是桶的整数倍"
         );
+        assert!(file_len(&legacy_path) >= MIN_BUCKETS * BUCKET_SIZE);
         let upgraded = std::fs::read(&legacy_path).unwrap();
         assert_eq!(
-            &upgraded[HEADER_LEN..],
+            &upgraded[HEADER_LEN..HEADER_LEN + page_bytes],
             &legacy[HEADER_LEN_V1..],
             "页字节原样平移，密文与页号都不变"
+        );
+        // 补齐出来的桶里不得是零区：未分配空间与真实页同分布。
+        assert!(
+            !upgraded[HEADER_LEN + page_bytes..]
+                .windows(32)
+                .any(|window| window.iter().all(|byte| *byte == 0)),
+            "补齐的桶里出现了 32 字节零区"
         );
         // 设备因子越过迁移仍然有效：设备区写得进读得出。
         write_sample(&db, 0, b"auth:after-upgrade", b"device-factor-intact");
@@ -3597,9 +4286,9 @@ mod tests {
 
         let db = OptimisticTxDatabase::open(&path).unwrap();
         assert_eq!(
-            usize::try_from(std::fs::metadata(&path).unwrap().len()).unwrap(),
-            HEADER_LEN + 3 * PAGE_SIZE,
-            "升级只加头部相差的字节，页一页不多一页不少"
+            file_len(&path),
+            pool_len_for(3),
+            "旧页文件打开时按桶补齐（三页只需最小桶数）"
         );
         assert!(db.unlock(SLOT_REAL, &real_key).unwrap(), "旧口令仍然有效");
         assert_eq!(collect_space(&db, 3).len(), 3, "旧页里的记录一条不少");
@@ -3703,11 +4392,18 @@ mod tests {
             db.close();
         }
         let later = std::fs::read(&path).unwrap();
-        assert!(later.len() > early.len(), "后写的记录应真的长出页");
+        let early_allocated = 2u64;
+        let later_allocated = {
+            let db = OptimisticTxDatabase::open(&path).unwrap();
+            let allocated = allocated_slots(&db);
+            db.close();
+            allocated
+        };
+        assert!(later_allocated > early_allocated, "后写的记录应真的占到更多页槽");
+        assert_eq!(later.len(), early.len(), "两边的记录都在同一批桶里：长度一样");
 
-        // 头部（含链锚与头部 MAC）留新的，页日志换回早期那一段。
+        // 头部（含链锚、池头与头部 MAC）留新的，页日志换回早期那一段。
         let mut rolled = later.clone();
-        rolled.truncate(early.len());
         rolled[HEADER_LEN..].copy_from_slice(&early[HEADER_LEN..]);
         std::fs::write(&path, rolled).unwrap();
 
@@ -3779,6 +4475,8 @@ mod tests {
             db.close();
         }
         let with_decoy = std::fs::read(&path).unwrap();
+        assert_eq!(with_decoy.len() as u64 % BUCKET_SIZE, 0);
+        let decoy_keep = HEADER_LEN + 3 * PAGE_SIZE;
         {
             let db = OptimisticTxDatabase::open(&path).unwrap();
             assert!(db.unlock(SLOT_REAL, &base_key).unwrap());
@@ -3787,7 +4485,11 @@ mod tests {
             db.close();
         }
         let with_real = std::fs::read(&path).unwrap();
-        assert!(with_real.len() > with_decoy.len(), "真库写入应长出页");
+        assert_eq!(
+            with_real.len(),
+            with_decoy.len(),
+            "真库写一页也没跨桶：文件长度不变"
+        );
 
         // 只拿真库口令打开：假库的页当未分配空间，不报错、不解出内容。
         let db = OptimisticTxDatabase::open(&path).unwrap();
@@ -3806,8 +4508,8 @@ mod tests {
         let after = std::fs::read(&path).unwrap();
         assert_eq!(after.len(), with_real.len(), "打开真库不得改变文件长度");
         assert_eq!(
-            after[HEADER_LEN..with_decoy.len()],
-            with_real[HEADER_LEN..with_decoy.len()],
+            after[HEADER_LEN..decoy_keep],
+            with_real[HEADER_LEN..decoy_keep],
             "假库的页字节必须原样保留"
         );
     }
@@ -3819,11 +4521,16 @@ mod tests {
         let path = dir.path().join(CONTAINER_FILE_NAME);
         vault_with_records(&path, 3, 0x88);
         let before = std::fs::read(&path).unwrap();
-        let pages = (before.len() - HEADER_LEN) / PAGE_SIZE;
-        let last = pages - 1;
+        let last = {
+            let db = OptimisticTxDatabase::open(&path).unwrap();
+            let allocated = allocated_slots(&db);
+            db.close();
+            allocated
+        };
+        assert_eq!(last, 3, "三条记录占三页");
 
         let mut tampered = before.clone();
-        let offset = HEADER_LEN + last * PAGE_SIZE + PAGE_SIZE - 8;
+        let offset = HEADER_LEN + usize::try_from(last - 1).unwrap() * PAGE_SIZE + PAGE_SIZE - 8;
         tampered[offset] ^= 0x01;
         std::fs::write(&path, tampered).unwrap();
 
@@ -3832,5 +4539,179 @@ mod tests {
             error.contains("chain"),
             "改坏本区页应报链/认证问题，实际：{error}"
         );
+    }
+
+    /// 桶化容量：少量写入后文件长度是桶的整数倍、不小于最小桶数；桶里未分配的槽
+    /// 全是随机字节，头部的池头是区密钥下的密文（看不出用掉多少页）。
+    #[test]
+    fn bucket_growth_after_a_small_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONTAINER_FILE_NAME);
+        vault_with_records(&path, 1, 0x11);
+
+        let raw = std::fs::read(&path).unwrap();
+        assert_eq!(
+            raw.len() as u64 % BUCKET_SIZE,
+            0,
+            "文件长度必须是桶的整数倍: {}",
+            raw.len()
+        );
+        assert!(raw.len() as u64 >= MIN_BUCKETS * BUCKET_SIZE, "至少两个桶");
+        assert_eq!(
+            raw.len() as u64,
+            MIN_BUCKETS * BUCKET_SIZE,
+            "一条记录只需要最小桶数"
+        );
+
+        // 池头：区密钥下的密文，不是明文页数；flags 里有「池头已建立」。
+        let head_field = &raw[POOL_HEAD_OFFSET..ANCHOR_OFFSET];
+        assert_eq!(head_field.len(), POOL_HEAD_LEN);
+        assert_ne!(
+            head_field,
+            &1u64.to_le_bytes(),
+            "池头不得以明文页数出现在头部"
+        );
+        assert_eq!(raw[0] & FLAG_POOL_HEAD, FLAG_POOL_HEAD, "池头已建立");
+
+        // 桶内未分配的空间：没有 32 字节零区，与真实页同分布。
+        let used = HEADER_LEN + PAGE_SIZE;
+        assert!(
+            !raw[used..]
+                .windows(32)
+                .any(|window| window.iter().all(|byte| *byte == 0)),
+            "桶里未分配的页出现了 32 字节零区"
+        );
+
+        // 一小笔写入不改变后续可读性。
+        let db = OptimisticTxDatabase::open(&path).unwrap();
+        assert!(db.unlock(SLOT_REAL, &sample_base_key()).unwrap());
+        assert_eq!(collect_space(&db, 3).len(), 1);
+    }
+
+    /// 写得多就整桶追加：长度始终是桶的整数倍，重开后数据全在。
+    #[test]
+    fn bucket_growth_after_large_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONTAINER_FILE_NAME);
+        let base_key = sample_base_key();
+        vault_with_records(&path, 1, 0x12);
+        {
+            let db = OptimisticTxDatabase::open(&path).unwrap();
+            assert!(db.unlock(SLOT_REAL, &base_key).unwrap());
+            for index in 0..30u8 {
+                write_sample(
+                    &db,
+                    3,
+                    format!("history:blob:{index}").as_bytes(),
+                    &vec![index; 300_000],
+                );
+            }
+            db.persist(PersistMode::SyncAll).unwrap();
+            db.close();
+        }
+
+        let len = file_len(&path);
+        assert_eq!(len % BUCKET_SIZE, 0, "大量写入后长度仍是桶的整数倍: {len}");
+        assert!(
+            len > MIN_BUCKETS * BUCKET_SIZE,
+            "应当真的多用了桶: {len}"
+        );
+
+        let db = OptimisticTxDatabase::open(&path).unwrap();
+        assert!(db.unlock(SLOT_REAL, &base_key).unwrap());
+        let items = collect_space(&db, 3);
+        assert_eq!(items.len(), 31, "一条不少");
+        for index in 0..30u8 {
+            let stored = items
+                .iter()
+                .find(|(key, _)| key.as_slice() == format!("history:blob:{index}").as_bytes())
+                .map(|(_, value)| value.clone());
+            assert_eq!(stored, Some(vec![index; 300_000]), "blob {index} 读回来不变");
+        }
+    }
+
+    /// 真库写跨桶之后，假库打开看到的文件长度完全一样；之后的每一次长度变化都是
+    /// 整桶——两个库共用同一个桶池，谁也看不出是哪个库在用。
+    #[test]
+    fn both_vaults_see_the_same_bucket_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONTAINER_FILE_NAME);
+        let real_key = sample_base_key();
+        let duress_key = [0x3Au8; 32];
+        {
+            let db = OptimisticTxDatabase::open(&path).unwrap();
+            let device_secret = [0x3Bu8; 32];
+            db.attach_device_factor(&device_secret, &sealed_device(&device_secret))
+                .unwrap();
+            db.attach_passphrase(&[0x3Cu8; SALT_LEN], &sample_verifier(&real_key), &real_key)
+                .unwrap();
+            db.attach_duress_passphrase(&[0x3Du8; SALT_LEN], &sample_verifier(&duress_key))
+                .unwrap();
+            for index in 0..30u8 {
+                write_sample(
+                    &db,
+                    3,
+                    format!("history:real:{index}").as_bytes(),
+                    &vec![index; 300_000],
+                );
+            }
+            db.persist(PersistMode::SyncAll).unwrap();
+            db.close();
+        }
+        let real_len = file_len(&path);
+        assert_eq!(real_len % BUCKET_SIZE, 0);
+        assert!(real_len > MIN_BUCKETS * BUCKET_SIZE, "真库应真的写到第三个桶");
+
+        // 假库打开：同一个长度，且一条真库记录也看不到。
+        let db = OptimisticTxDatabase::open(&path).unwrap();
+        assert_eq!(file_len(&path), real_len, "假库看到的文件长度与真库完全一样");
+        assert!(db.unlock(SLOT_DURESS, &duress_key).unwrap());
+        assert!(collect_space(&db, 3).is_empty());
+        // 假库再写一条：没跨桶，长度不变。
+        write_sample(&db, 3, b"history:decoy:1", b"decoy");
+        db.persist(PersistMode::SyncAll).unwrap();
+        assert_eq!(file_len(&path), real_len, "跨桶之前，写入不改变可见的文件长度");
+        db.close();
+        assert_eq!(file_len(&path), real_len);
+    }
+
+    /// 旧的非桶整数倍文件（按页增长）打开时补齐；再打开一次长度不变（幂等），
+    /// 原页字节一点不动，数据照旧可读。
+    #[test]
+    fn page_layout_file_is_padded_to_buckets_idempotently() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONTAINER_FILE_NAME);
+        let base_key = sample_base_key();
+        vault_with_records(&path, 3, 0x71);
+        let padded = std::fs::read(&path).unwrap();
+        assert_eq!(padded.len() as u64 % BUCKET_SIZE, 0);
+
+        // 退回按页增长的旧形态：只留头部与前三页。
+        let legacy_len = HEADER_LEN + 3 * PAGE_SIZE;
+        assert_ne!(legacy_len as u64 % BUCKET_SIZE, 0);
+        std::fs::write(&path, &padded[..legacy_len]).unwrap();
+
+        let db = OptimisticTxDatabase::open(&path).unwrap();
+        assert_eq!(
+            file_len(&path),
+            MIN_BUCKETS * BUCKET_SIZE,
+            "打开时补齐到最小桶数"
+        );
+        let repadded = std::fs::read(&path).unwrap();
+        assert_eq!(
+            &repadded[HEADER_LEN..legacy_len],
+            &padded[HEADER_LEN..legacy_len],
+            "原页字节不得变动"
+        );
+        assert!(db.unlock(SLOT_REAL, &base_key).unwrap());
+        assert_eq!(collect_space(&db, 3).len(), 3, "补齐后旧记录仍可读");
+        db.close();
+        let once = file_len(&path);
+        assert_eq!(once, MIN_BUCKETS * BUCKET_SIZE);
+
+        let db = OptimisticTxDatabase::open(&path).unwrap();
+        assert_eq!(file_len(&path), once, "补齐是幂等的：再打开一次长度不变");
+        assert!(db.unlock(SLOT_REAL, &base_key).unwrap());
+        assert_eq!(collect_space(&db, 3).len(), 3);
     }
 }
