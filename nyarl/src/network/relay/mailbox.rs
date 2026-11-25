@@ -129,7 +129,8 @@ pub(crate) fn store(
 
 /// 按标签取回全部仍在存活窗口里的条目（不删除）。
 ///
-/// 单标签与整体都有条数上限，超出部分不返回；调用方 ACK 前重拉即可。
+/// 单标签与整体都有条数上限：单个标签到达 [`MAX_ENTRIES_PER_TAG`] 后只跳过该标签剩下的条目，
+/// 继续下一个标签；整体到达 [`MAX_ENTRIES_PER_FETCH`] 才结束本轮（调用方 ACK 前重拉即可）。
 ///
 /// # Errors
 ///
@@ -142,20 +143,24 @@ pub(crate) fn fetch(
     let mut entries = Vec::new();
     for tag in tags {
         let mut per_tag = 0usize;
-        for bucket in live_buckets(current_bucket) {
+        'buckets: for bucket in live_buckets(current_bucket) {
             for (key, value) in db.scan_prefix(&tag_prefix(bucket, tag))? {
                 let Some((_bucket, _key_tag, nonce)) = parse_storage_key(&key) else {
                     continue;
                 };
+                if per_tag >= MAX_ENTRIES_PER_TAG {
+                    // 该标签已满：剩下的条目本轮不返回，但不能因此丢掉后面的标签
+                    break 'buckets;
+                }
+                if entries.len() >= MAX_ENTRIES_PER_FETCH {
+                    return Ok(entries);
+                }
                 entries.push(Entry {
                     tag: *tag,
                     nonce,
                     ciphertext: value,
                 });
                 per_tag = per_tag.saturating_add(1);
-                if per_tag >= MAX_ENTRIES_PER_TAG || entries.len() >= MAX_ENTRIES_PER_FETCH {
-                    return Ok(entries);
-                }
             }
         }
     }
@@ -536,6 +541,51 @@ mod tests {
         }
         let entries = fetch(db, current, &[tag(1)]).unwrap();
         assert_eq!(entries.len(), MAX_ENTRIES_PER_TAG);
+    }
+
+    #[test]
+    fn fetch_skips_excess_of_one_tag_but_keeps_following_tags() {
+        let temp = TempDb::new("multi-tag-limits");
+        let db = &temp.db;
+        let current = 60u64;
+        for index in 0..(MAX_ENTRIES_PER_TAG + 4) {
+            let mut value = [0u8; NONCE_LEN];
+            value[0] = u8::try_from(index).unwrap();
+            store(db, current, &tag(1), &value, b"x").unwrap();
+        }
+        store(db, current, &tag(2), &nonce(9), b"y").unwrap();
+        let entries = fetch(db, current, &[tag(1), tag(2)]).unwrap();
+        assert_eq!(
+            entries.iter().filter(|entry| entry.tag == tag(1)).count(),
+            MAX_ENTRIES_PER_TAG,
+            "单标签到达上限后只取这么多个"
+        );
+        assert_eq!(
+            entries.iter().filter(|entry| entry.tag == tag(2)).count(),
+            1,
+            "第一个标签满了不能吃掉后面标签的条目"
+        );
+    }
+
+    #[test]
+    fn fetch_stops_at_total_entry_cap_across_tags() {
+        let temp = TempDb::new("total-cap");
+        let db = &temp.db;
+        let current = 70u64;
+        let tags: Vec<[u8; TAG_LEN]> = (1..=8u8).map(tag).collect();
+        for (index, tag_value) in tags.iter().enumerate() {
+            for inner in 0..MAX_ENTRIES_PER_TAG {
+                let mut value = [0u8; NONCE_LEN];
+                value[0] = u8::try_from(inner).unwrap_or(0);
+                value[1] = u8::try_from(index).unwrap_or(0);
+                store(db, current, tag_value, &value, b"z").unwrap();
+            }
+        }
+        assert_eq!(
+            fetch(db, current, &tags).unwrap().len(),
+            MAX_ENTRIES_PER_FETCH,
+            "整轮条目数不得超过总上限"
+        );
     }
 
     #[test]

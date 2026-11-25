@@ -644,9 +644,14 @@ pub fn encode_fetch_response(entries: &[Entry]) -> Vec<u8> {
 
 /// 解析拉取响应
 ///
+/// 条目数上限在**读取任何条目之前**校验：声明数超过 [`MAX_ENTRIES_PER_FETCH`]
+/// 直接整帧拒绝；声明数合法但帧在声明条目之后还有剩余字节（即实际条目多于声明数）
+/// 也整帧拒绝。两条路径都不截断、不做部分接受，也不按声明数预先扩容。
+///
 /// # Errors
 ///
-/// 状态字节不是 `STATUS_OK`、结构不完整时返回错误。
+/// 状态字节不是 `STATUS_OK`、条目数超过 [`MAX_ENTRIES_PER_FETCH`]、
+/// 结构不完整或声明条目之后还有多余字节时返回错误。
 pub fn parse_fetch_response(bytes: &[u8]) -> Result<Vec<Entry>, String> {
     let status = *bytes.first().ok_or("信箱拉取响应为空")?;
     if status != crate::network::relay::protocol::STATUS_OK {
@@ -654,7 +659,13 @@ pub fn parse_fetch_response(bytes: &[u8]) -> Result<Vec<Entry>, String> {
     }
     let mut cursor = Cursor::new(bytes.get(1..).unwrap_or(&[]));
     let count = cursor.u16()?;
-    let mut entries = Vec::with_capacity(usize::from(count).min(MAX_ENTRIES_PER_FETCH));
+    // 先校验数量再扩容：超限时连一条条目都不读、不按声明数分配。
+    if usize::from(count) > MAX_ENTRIES_PER_FETCH {
+        return Err(format!(
+            "信箱拉取响应条目数 {count} 超过上限 {MAX_ENTRIES_PER_FETCH}"
+        ));
+    }
+    let mut entries = Vec::with_capacity(usize::from(count));
     for _ in 0..count {
         let tag = cursor.tag()?;
         let nonce = cursor.nonce()?;
@@ -665,6 +676,12 @@ pub fn parse_fetch_response(bytes: &[u8]) -> Result<Vec<Entry>, String> {
             nonce,
             ciphertext,
         });
+    }
+    let leftover = cursor.remaining();
+    if leftover != 0 {
+        return Err(format!(
+            "信箱拉取响应在声明的 {count} 条之后还有 {leftover} 字节未解析"
+        ));
     }
     Ok(entries)
 }
@@ -722,6 +739,10 @@ impl<'a> Cursor<'a> {
             .ok_or_else(|| "信箱帧被截断".to_owned())?;
         self.offset = end;
         Ok(slice)
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.offset)
     }
 
     fn u16(&mut self) -> Result<u16, String> {
@@ -1295,6 +1316,65 @@ mod tests {
         assert!(parse_count_response(&error).is_err());
         assert!(parse_fetch_response(&[]).is_err());
         assert_eq!(parse_count_response(&encode_count_response(3)).unwrap(), 3);
+    }
+
+    fn response_entry(index: usize) -> Entry {
+        Entry {
+            tag: [u8::try_from(index).unwrap_or(0); TAG_LEN],
+            nonce: [0xEE; NONCE_LEN],
+            ciphertext: vec![0xAA; 1],
+        }
+    }
+
+    #[test]
+    fn fetch_response_enforces_entry_cap() {
+        // 恰好到上限：原样通过。
+        let at_cap: Vec<Entry> = (0..MAX_ENTRIES_PER_FETCH).map(response_entry).collect();
+        let parsed = parse_fetch_response(&encode_fetch_response(&at_cap)).expect("恰好到上限应通过");
+        assert_eq!(parsed, at_cap, "上限内的条目必须原样通过");
+        assert_eq!(parsed.len(), MAX_ENTRIES_PER_FETCH);
+
+        // 多一条：整帧拒绝，不截断、不部分接受。
+        let over_cap: Vec<Entry> = (0..MAX_ENTRIES_PER_FETCH + 1).map(response_entry).collect();
+        let error =
+            parse_fetch_response(&encode_fetch_response(&over_cap)).expect_err("超上限一条必须整帧拒绝");
+        assert!(
+            error.contains("超过上限") && error.contains(&MAX_ENTRIES_PER_FETCH.to_string()),
+            "错误应点名条目上限，实际: {error}"
+        );
+    }
+
+    #[test]
+    fn fetch_response_rejects_declared_count_mismatch() {
+        // 声明 1 条、帧里实际 33 条：不能因为声明数合法就接受多出来的条目。
+        let many: Vec<Entry> = (0..MAX_ENTRIES_PER_FETCH + 1).map(response_entry).collect();
+        let mut frame = encode_fetch_response(&many);
+        frame[1..3].copy_from_slice(&1u16.to_le_bytes());
+        let error = parse_fetch_response(&frame).expect_err("声明数少于实际条目必须整帧拒绝");
+        assert!(
+            error.contains("未解析"),
+            "错误应说明声明条目之后还有未解析字节，实际: {error}"
+        );
+
+        // 声明 33 条、帧里只有 1 条：声明数先被拒，不去看后面的条目。
+        let mut frame = encode_fetch_response(&many[..1]);
+        frame[1..3].copy_from_slice(&u16::try_from(MAX_ENTRIES_PER_FETCH + 1).unwrap().to_le_bytes());
+        let error = parse_fetch_response(&frame).expect_err("声明数超上限必须整帧拒绝");
+        assert!(error.contains("超过上限"), "实际: {error}");
+    }
+
+    #[test]
+    fn fetch_response_rejects_oversized_count_before_reading_entries() {
+        // 只有状态字节与计数：声明 0xFFFF 条、一个条目字节都没有。
+        // 得到「超过上限」说明校验发生在读条目与按声明数扩容之前；
+        // 若实现先扩容或先读条目，这里会是「截断」错误。
+        let frame = vec![crate::network::relay::protocol::STATUS_OK, 0xFF, 0xFF];
+        let error = parse_fetch_response(&frame).expect_err("声明 0xFFFF 条必须被拒");
+        assert!(error.contains("超过上限"), "实际: {error}");
+        assert!(
+            !error.contains("截断"),
+            "超限拒绝不应走到读条目路径，实际: {error}"
+        );
     }
 
     #[test]

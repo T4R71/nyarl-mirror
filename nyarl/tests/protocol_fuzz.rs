@@ -1253,7 +1253,8 @@ fn materials() -> Vec<Material> {
             bytes: fetch_response_frame(),
             parse: fetch_response_ok,
             reject_truncation: true,
-            reject_trailing: false,
+            // 声明条目之后不得再有字节：多出来的条目会让「实际条目数」超过上限
+            reject_trailing: true,
             u32_len_offset: Some(1 + 2 + TAG_LEN + NONCE_LEN),
             u16_len_offset: Some(1),
         },

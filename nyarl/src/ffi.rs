@@ -500,11 +500,11 @@ mod tests {
 
     #[test]
     fn feed_rejects_null_empty_and_oversized_input() {
-        assert_eq!(nl_feed(std::ptr::null(), 4), NL_E_NULL);
-        assert_eq!(nl_feed(FRAME.as_ptr(), 0), NL_E_EMPTY);
+        assert_eq!(unsafe { nl_feed(std::ptr::null(), 4) }, NL_E_NULL);
+        assert_eq!(unsafe { nl_feed(FRAME.as_ptr(), 0) }, NL_E_EMPTY);
         let oversized = vec![b' '; NL_MAX_FRAME_BYTES + 1];
         assert_eq!(
-            nl_feed(oversized.as_ptr(), oversized.len()),
+            unsafe { nl_feed(oversized.as_ptr(), oversized.len()) },
             NL_E_TOO_LARGE,
             "超过 1 MiB 的帧必须在进 daemon 之前被拒"
         );
@@ -513,10 +513,10 @@ mod tests {
     #[test]
     fn feed_rejects_frames_the_daemon_cannot_parse() {
         let garbage = b"not json";
-        assert_eq!(nl_feed(garbage.as_ptr(), garbage.len()), NL_E_BAD_FRAME);
+        assert_eq!(unsafe { nl_feed(garbage.as_ptr(), garbage.len()) }, NL_E_BAD_FRAME);
         let unknown = br#"{"t":"no_such_frame"}"#;
         assert_eq!(
-            nl_feed(unknown.as_ptr(), unknown.len()),
+            unsafe { nl_feed(unknown.as_ptr(), unknown.len()) },
             NL_E_BAD_FRAME,
             "未知的 t 与 daemon 一样解析失败，不能在 C 边界放行"
         );
@@ -525,19 +525,25 @@ mod tests {
     #[test]
     fn frames_are_accepted_without_a_running_daemon() {
         // 校验在查「有没有启动」之前：帧合法就该报到 NOT_STARTED，而不是 BAD_FRAME。
-        assert_eq!(nl_feed(FRAME.as_ptr(), FRAME.len()), NL_E_NOT_STARTED);
+        assert_eq!(unsafe { nl_feed(FRAME.as_ptr(), FRAME.len()) }, NL_E_NOT_STARTED);
     }
 
     #[test]
     fn poll_rejects_null_pointers() {
         let mut buf = [0u8; 32];
         let mut len = 0usize;
-        assert_eq!(nl_poll(std::ptr::null_mut(), buf.len(), &mut len), NL_E_NULL);
         assert_eq!(
-            nl_poll(buf.as_mut_ptr(), buf.len(), std::ptr::null_mut()),
+            unsafe { nl_poll(std::ptr::null_mut(), buf.len(), &mut len) },
             NL_E_NULL
         );
-        assert_eq!(nl_poll(buf.as_mut_ptr(), buf.len(), &mut len), NL_E_NOT_STARTED);
+        assert_eq!(
+            unsafe { nl_poll(buf.as_mut_ptr(), buf.len(), std::ptr::null_mut()) },
+            NL_E_NULL
+        );
+        assert_eq!(
+            unsafe { nl_poll(buf.as_mut_ptr(), buf.len(), &mut len) },
+            NL_E_NOT_STARTED
+        );
     }
 
     #[test]
@@ -583,7 +589,7 @@ mod tests {
         assert_eq!(nl_stop(), NL_OK);
         nl_free();
         nl_free();
-        assert_eq!(nl_start(std::ptr::null()), NL_E_NULL);
+        assert_eq!(unsafe { nl_start(std::ptr::null()) }, NL_E_NULL);
         assert_eq!(nl_stop(), NL_OK);
     }
 
