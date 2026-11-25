@@ -37,6 +37,8 @@ pub static COMPRESSION_ENABLED: AtomicBool = AtomicBool::new(true);
 pub static COMPRESSION_LEVEL: AtomicU8 = AtomicU8::new(7);
 pub static TOR_ENABLED: AtomicBool = AtomicBool::new(false);
 pub static TOR_FAILED: AtomicBool = AtomicBool::new(false);
+/// 是否把公网地址写进地址通告（默认否：出口 IP 不给同房间的人看）
+pub static ALLOW_PUBLIC_ENDPOINT: AtomicBool = AtomicBool::new(false);
 pub static USERNAME: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -79,6 +81,12 @@ pub fn cached_username() -> String {
     USERNAME.read().map(|g| g.clone()).unwrap_or_default()
 }
 
+/// 是否允许把公网地址写进地址通告（默认不允许）。
+#[must_use]
+pub fn allow_public_endpoint() -> bool {
+    ALLOW_PUBLIC_ENDPOINT.load(Ordering::Relaxed)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "default_port")]
@@ -107,6 +115,8 @@ pub struct AppConfig {
     pub tpm_enabled: bool,
     #[serde(default = "default_false")]
     pub use_tor: bool,
+    #[serde(default = "default_false")]
+    pub allow_public_endpoint: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -125,6 +135,8 @@ struct StoredAppConfig {
     device_lock: bool,
     tpm_enabled: bool,
     use_tor: bool,
+    #[serde(default = "default_false")]
+    allow_public_endpoint: bool,
 }
 
 impl From<&AppConfig> for StoredAppConfig {
@@ -143,6 +155,7 @@ impl From<&AppConfig> for StoredAppConfig {
             device_lock: config.device_lock,
             tpm_enabled: config.tpm_enabled,
             use_tor: config.use_tor,
+            allow_public_endpoint: config.allow_public_endpoint,
         }
     }
 }
@@ -163,6 +176,7 @@ impl From<StoredAppConfig> for AppConfig {
             device_lock: config.device_lock,
             tpm_enabled: config.tpm_enabled,
             use_tor: config.use_tor,
+            allow_public_endpoint: config.allow_public_endpoint,
         }
     }
 }
@@ -205,6 +219,7 @@ impl Default for AppConfig {
             device_lock: false,
             tpm_enabled: false,
             use_tor: false,
+            allow_public_endpoint: false,
         }
     }
 }
@@ -390,6 +405,7 @@ impl AppConfig {
         config.username.clone_into(&mut *username);
         COMPRESSION_ENABLED.store(config.compression, Ordering::Relaxed);
         COMPRESSION_LEVEL.store(config.compression_level, Ordering::Relaxed);
+        ALLOW_PUBLIC_ENDPOINT.store(config.allow_public_endpoint, Ordering::Relaxed);
         if config.lang == "en" {
             crate::ui::l10n::set_lang_en();
         } else {
@@ -537,6 +553,7 @@ impl AppConfig {
     fn sync_globals(cfg: &Self) {
         COMPRESSION_ENABLED.store(cfg.compression, Ordering::Relaxed);
         COMPRESSION_LEVEL.store(cfg.compression_level, Ordering::Relaxed);
+        ALLOW_PUBLIC_ENDPOINT.store(cfg.allow_public_endpoint, Ordering::Relaxed);
         if let Ok(mut w) = USERNAME.write() {
             cfg.username.clone_into(&mut *w);
         }
@@ -866,6 +883,47 @@ mod plain_config_tests {
             username: "strict-user".into(),
             ..AppConfig::default()
         }
+    }
+
+    #[test]
+    fn stored_record_without_allow_public_endpoint_reads_as_disabled() {
+        // 本次改动前落盘的记录没有 allow_public_endpoint 键
+        let legacy = r#"{"port":9001,"download_dir":"dl","storage_dir":"st","last_invite_ip":"","compression":true,"compression_level":7,"mode":"direct","tor_bridge":"","username":"n","lang":"zh","device_lock":false,"tpm_enabled":false,"use_tor":false}"#;
+        let stored: StoredAppConfig = serde_json::from_str(legacy).expect("旧记录必须能读");
+        assert!(!AppConfig::from(stored).allow_public_endpoint);
+
+        let enabled = legacy.replace(
+            "\"use_tor\":false",
+            "\"use_tor\":false,\"allow_public_endpoint\":true",
+        );
+        let stored: StoredAppConfig = serde_json::from_str(&enabled).expect("新记录必须能读");
+        assert!(AppConfig::from(stored).allow_public_endpoint);
+    }
+
+    #[test]
+    fn allow_public_endpoint_roundtrips_and_syncs_the_runtime_switch() {
+        let _guard = StrictConfigTestGuard::acquire();
+        let (_dir, storage) = temp_storage();
+        crate::auth::passphrase::set_cached_key_for_test([0x37; 32]);
+
+        let mut config = sample_config();
+        assert!(
+            !config.allow_public_endpoint,
+            "默认必须关闭：不许默认泄露公网出口 IP"
+        );
+        AppConfig::initialize(&storage, config.clone()).unwrap();
+        assert!(!allow_public_endpoint());
+
+        // 打开后立即同步到运行时开关（下一次地址通告即生效）
+        config.allow_public_endpoint = true;
+        config.save_required(&storage).unwrap();
+        assert!(allow_public_endpoint());
+        assert!(AppConfig::load_required(&storage).unwrap().allow_public_endpoint);
+
+        config.allow_public_endpoint = false;
+        config.save_required(&storage).unwrap();
+        assert!(!allow_public_endpoint());
+        assert!(!AppConfig::load_required(&storage).unwrap().allow_public_endpoint);
     }
 
     #[test]

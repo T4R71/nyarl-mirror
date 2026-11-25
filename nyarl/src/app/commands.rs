@@ -3,6 +3,25 @@ use crate::network::node::UserMsg;
 use crate::ui::l10n;
 use crate::ui::term::TuiState;
 
+/// 开关类配置项在界面上的取值文案
+fn on_off_label(enabled: bool) -> &'static str {
+    if enabled {
+        l10n::tr("settings_on")
+    } else {
+        l10n::tr("settings_off_val")
+    }
+}
+
+/// `/allowpublic [on|off]` 的目标值：空参数取反，认不出的参数返回 `None`。
+fn allow_public_target(arg: &str, current: bool) -> Option<bool> {
+    match arg.trim().to_ascii_lowercase().as_str() {
+        "" => Some(!current),
+        "on" | "1" | "true" | "yes" => Some(true),
+        "off" | "0" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
 /// 执行房间输入（已连接房间时使用）
 pub fn exec_room_input(app: &mut App, tui: &mut TuiState) {
     let text = app.ui.room_input_text.trim().to_owned();
@@ -113,6 +132,7 @@ pub fn exec_input(app: &mut App, tui: &mut TuiState) {
                     l10n::tr("help_sendfile"),
                     l10n::tr("help_settings"),
                     l10n::tr("help_status"),
+                    l10n::tr("help_allowpublic"),
                     l10n::tr("help_clear"),
                 ];
                 for h in &help {
@@ -134,6 +154,42 @@ pub fn exec_input(app: &mut App, tui: &mut TuiState) {
                     "",
                     &l10n::tr_fmt1("msg_safety_code", &app.net.safety_code),
                 );
+                app.add_msg(
+                    MsgDir::System,
+                    "",
+                    &l10n::tr_fmt1(
+                        "msg_allow_public_endpoint",
+                        &on_off_label(crate::store::config::allow_public_endpoint()),
+                    ),
+                );
+            }
+            "allowpublic" => {
+                let arg = parts.get(1).copied().unwrap_or("");
+                let current = crate::store::config::allow_public_endpoint();
+                let Some(want) = allow_public_target(arg, current) else {
+                    app.add_msg(
+                        MsgDir::System,
+                        "",
+                        &l10n::tr_fmt1("cmd_usage_allowpublic", &on_off_label(current)),
+                    );
+                    return;
+                };
+                // 写回配置时 `sync_globals` 会同步运行时开关，下一次地址通告即生效。
+                let mut cfg = crate::store::config::AppConfig::load();
+                cfg.allow_public_endpoint = want;
+                cfg.save();
+                let actual = crate::store::config::allow_public_endpoint();
+                let message = if actual == want {
+                    l10n::tr(if want {
+                        "msg_allow_public_endpoint_on"
+                    } else {
+                        "msg_allow_public_endpoint_off"
+                    })
+                    .to_owned()
+                } else {
+                    l10n::tr_fmt1("msg_allow_public_endpoint_failed", &on_off_label(actual))
+                };
+                app.add_msg(MsgDir::System, "", &message);
             }
             "settings" | "set" => {
                 tui.dialogs.show_settings = true;
@@ -274,5 +330,45 @@ pub fn exec_input(app: &mut App, tui: &mut TuiState) {
             "",
             "No active session. Paste an invite code or use /connect.",
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allow_public_argument_parsing() {
+        // 空参数取反
+        assert_eq!(allow_public_target("", false), Some(true));
+        assert_eq!(allow_public_target("  ", true), Some(false));
+        for on in ["on", "ON", "1", "true", "yes", " on "] {
+            assert_eq!(allow_public_target(on, false), Some(true), "{on}");
+            assert_eq!(allow_public_target(on, true), Some(true), "{on}");
+        }
+        for off in ["off", "OFF", "0", "false", "no"] {
+            assert_eq!(allow_public_target(off, false), Some(false), "{off}");
+            assert_eq!(allow_public_target(off, true), Some(false), "{off}");
+        }
+        for rejected in ["maybe", "onoff", "2", "on \u{2013}x"] {
+            assert_eq!(allow_public_target(rejected, false), None, "{rejected}");
+        }
+    }
+
+    #[test]
+    fn allow_public_endpoint_strings_exist_in_both_languages() {
+        for key in [
+            "help_allowpublic",
+            "msg_allow_public_endpoint",
+            "msg_allow_public_endpoint_on",
+            "msg_allow_public_endpoint_off",
+            "msg_allow_public_endpoint_failed",
+            "cmd_usage_allowpublic",
+            "settings_on",
+            "settings_off_val",
+        ] {
+            assert!(l10n::has_key(0, key), "中文缺少 {key}");
+            assert!(l10n::has_key(1, key), "英文缺少 {key}");
+        }
     }
 }

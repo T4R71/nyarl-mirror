@@ -19,6 +19,17 @@ pub fn lang_code() -> u8 {
     CURRENT_LANG.load(Ordering::Relaxed)
 }
 
+/// 测试用：指定语言表里是否有这个键。不读全局语言状态，避免测试间相互干扰。
+#[cfg(test)]
+pub(crate) fn has_key(lang: u8, key: &str) -> bool {
+    let map = if lang == 1 {
+        &TRANSLATIONS_EN
+    } else {
+        &TRANSLATIONS_ZH
+    };
+    map.contains_key(key)
+}
+
 // ── 中文翻译表 ──
 static TRANSLATIONS_ZH: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "app_title" => crate::brand::WINDOW_TITLE,
@@ -247,6 +258,7 @@ static TRANSLATIONS_ZH: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "help_sendfile" => "/sendfile — 发送文件",
     "help_settings" => "/settings — 打开设置",
     "help_status" => "/status — 查看状态",
+    "help_allowpublic" => "/allowpublic [on|off] — 地址通告是否带上本机公网出口地址（默认关）",
     "help_clear" => "/clear — 清空消息",
 
     // ── 执行消息 ──
@@ -453,6 +465,11 @@ static TRANSLATIONS_ZH: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "cmd_usage_createroom" => "用法: /createroom <名称>",
     "msg_peer_id" => "标识: {}",
     "msg_safety_code" => "安全码: {}",
+    "msg_allow_public_endpoint" => "地址通告携带公网地址: {}",
+    "msg_allow_public_endpoint_on" => "已开启: 下一次地址通告会带上公网出口地址",
+    "msg_allow_public_endpoint_off" => "已关闭: 地址通告只带私网/中继/Tor 地址",
+    "msg_allow_public_endpoint_failed" => "未能切换（配置未解锁）: 地址通告携带公网地址仍为 {}",
+    "cmd_usage_allowpublic" => "用法: /allowpublic [on|off] (当前: {})",
 
     // ── 运行时消息 ──
     "status_ready" => "就绪",
@@ -712,6 +729,7 @@ static TRANSLATIONS_EN: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "help_sendfile" => "/sendfile — Send a file",
     "help_settings" => "/settings — Open settings",
     "help_status" => "/status — View status",
+    "help_allowpublic" => "/allowpublic [on|off] — Announce this machine's public IP (off by default)",
     "help_clear" => "/clear — Clear messages",
 
     // ── 执行消息 ──
@@ -918,6 +936,11 @@ static TRANSLATIONS_EN: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "cmd_usage_createroom" => "Usage: /createroom <name>",
     "msg_peer_id" => "PeerId: {}",
     "msg_safety_code" => "Safety: {}",
+    "msg_allow_public_endpoint" => "Public address in announcements: {}",
+    "msg_allow_public_endpoint_on" => "Enabled: the next address announcement includes the public IP",
+    "msg_allow_public_endpoint_off" => "Disabled: announcements carry only private/relay/Tor addresses",
+    "msg_allow_public_endpoint_failed" => "Not changed (configuration is locked): public address in announcements stays {}",
+    "cmd_usage_allowpublic" => "Usage: /allowpublic [on|off] (current: {})",
 
     // ── 运行时消息 ──
     "status_ready" => "Ready",

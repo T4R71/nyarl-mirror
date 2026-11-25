@@ -344,7 +344,7 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
             };
             let list = endpoints
                 .iter()
-                .map(|(addr, _)| addr.as_str())
+                .map(|endpoint| endpoint.addr.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
             app.add_msg(

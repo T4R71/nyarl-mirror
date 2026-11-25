@@ -90,7 +90,7 @@ pub enum UserMsg {
     AddressAnnounce {
         issued_at_ms: u64,
         expires_at_ms: u64,
-        endpoints: Vec<(String, [u8; 32])>,
+        endpoints: Vec<super::announce::AnnouncedEndpoint>,
         signature: [u8; 64],
     },
     /// 带会话内单调序号的文本：接收方按 `MsgTag` 去重，重复投递不二次展示
@@ -311,7 +311,7 @@ pub enum NetEvent {
     /// 已认证会话里收到并校验通过的地址通告（每 peer 最多 3 条）
     AddressAnnounceRx {
         from: String,
-        endpoints: Vec<(String, [u8; 32])>,
+        endpoints: Vec<super::announce::AnnouncedEndpoint>,
     },
     /// 1v1 握手派生出的信箱密钥：由 app 持久化，重启后按 peer 读回。
     PeerMailboxPmk {
