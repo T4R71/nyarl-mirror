@@ -3,6 +3,8 @@
 use crate::app::App;
 use crate::ipc::mirror;
 use crate::ipc::proto::{ClientMsg, DaemonMsg};
+use crate::ipc::semantic::{self, MessageCursor, SemanticCmd, SemanticEvt, SemanticState};
+use crate::network::node::NetEvent;
 use crate::ipc::token::{self, DaemonState};
 use crate::store::config::AppConfig;
 use crate::store::storage::AppStorage;
@@ -22,12 +24,51 @@ use tokio::net::{TcpListener, TcpStream};
 
 /// daemon 事件循环的入向消息
 enum LoopMsg {
-    Joined(u64, tokio::sync::mpsc::UnboundedSender<String>),
+    Joined(u64, ClientKind, tokio::sync::mpsc::UnboundedSender<String>),
     Client(u64, ClientMsg),
+    /// 语义通道的命令：`(客户端, 前端自增 id, 命令)`（契约 §三.3）
+    Semantic(u64, u64, SemanticCmd),
     Left(u64),
 }
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// 一条连接走哪条通道（由首帧 `Hello.kind` 决定，契约 §2.2）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientKind {
+    /// 镜像：收整份渲染快照（旧 TUI / FFI 走这条）
+    Mirror,
+    /// 语义：收 `Evt`，不收快照
+    Semantic,
+}
+
+impl ClientKind {
+    /// 缺省是镜像，未知值也按镜像处理并记日志（旧前端不认 `kind`，不能因此连不上）
+    fn from_hello(kind: Option<&str>) -> Self {
+        match kind {
+            None => Self::Mirror,
+            Some("semantic") => Self::Semantic,
+            Some(other) => {
+                crate::dlog!("[daemon] 未知的 Hello.kind={other:?}，按镜像处理");
+                Self::Mirror
+            }
+        }
+    }
+
+    const fn wants_snapshot(self) -> bool {
+        matches!(self, Self::Mirror)
+    }
+
+    const fn wants_evt(self) -> bool {
+        matches!(self, Self::Semantic)
+    }
+}
+
+/// 一个已登记的前端连接：走哪条通道 + 出向队列
+struct Client {
+    kind: ClientKind,
+    out: tokio::sync::mpsc::UnboundedSender<String>,
+}
 
 /// 停止请求位：IPC 的 `shutdown` 帧与进程信号（SIGTERM / 控制台关闭）都只置这一位，
 /// 事件循环下一轮看到就收尾。这样信号处理只需一次原子写，不必在信号上下文里做别的。
@@ -350,9 +391,14 @@ async fn handle_connection(
     }
     let hello: ClientMsg =
         serde_json::from_str(line.trim_end()).map_err(|e| format!("parse hello: {e}"))?;
-    let ClientMsg::Hello { token: received } = hello else {
+    let ClientMsg::Hello {
+        token: received,
+        kind,
+    } = hello
+    else {
         return Err("首帧必须是 hello".into());
     };
+    let client_kind = ClientKind::from_hello(kind.as_deref());
     if !bool::from(received.as_bytes().ct_eq(expected_token.as_bytes())) {
         let frame = serde_json::to_vec(&DaemonMsg::Error {
             message: "auth failed".to_owned(),
@@ -363,19 +409,26 @@ async fn handle_connection(
         return Err("auth failed".into());
     }
 
-    let ready = serde_json::to_vec(&DaemonMsg::Ready).unwrap_or_default();
-    write_half
-        .write_all(&ready)
-        .await
-        .map_err(|e| format!("write ready: {e}"))?;
-    write_half
-        .write_all(b"\n")
-        .await
-        .map_err(|e| format!("write ready: {e}"))?;
+    // 镜像客户端：先回握手 Ready（旧前端一帧不改也能跑）
+    // 语义客户端：不发这条空 Ready，它的第一帧是下面的 Evt(Ready{state})
+    if client_kind.wants_snapshot() {
+        let ready = serde_json::to_vec(&DaemonMsg::Ready).unwrap_or_default();
+        write_half
+            .write_all(&ready)
+            .await
+            .map_err(|e| format!("write ready: {e}"))?;
+        write_half
+            .write_all(b"\n")
+            .await
+            .map_err(|e| format!("write ready: {e}"))?;
+    }
 
     let client_id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
     let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    if loop_tx.send(LoopMsg::Joined(client_id, out_tx)).is_err() {
+    if loop_tx
+        .send(LoopMsg::Joined(client_id, client_kind, out_tx))
+        .is_err()
+    {
         return Err("daemon loop gone".into());
     }
 
@@ -395,6 +448,12 @@ async fn handle_connection(
                     continue;
                 }
                 match serde_json::from_str::<ClientMsg>(trimmed) {
+                    // 语义命令直接转成事件循环的入向消息（契约 §三.3）
+                    Ok(ClientMsg::Cmd { id, cmd }) => {
+                        if loop_tx.send(LoopMsg::Semantic(client_id, id, cmd)).is_err() {
+                            break;
+                        }
+                    }
                     Ok(msg) => {
                         if loop_tx.send(LoopMsg::Client(client_id, msg)).is_err() {
                             break;
@@ -426,9 +485,11 @@ fn event_loop(
     tui: &mut TuiState,
     loop_rx: &std::sync::mpsc::Receiver<LoopMsg>,
 ) -> Result<LoopExit, String> {
-    let mut clients: HashMap<u64, tokio::sync::mpsc::UnboundedSender<String>> = HashMap::new();
+    let mut clients: HashMap<u64, Client> = HashMap::new();
     let mut last_snapshot = String::new();
     let mut force_broadcast = true;
+    // 上一次推给语义客户端的整份状态：变化才推（契约 §2.6）
+    let mut last_evt_state: Option<SemanticState> = None;
 
     loop {
         // 1. 前端的输入事件
@@ -436,11 +497,11 @@ fn event_loop(
         let mut stop = false;
         match first {
             Ok(msg) => {
-                let step = handle_loop_msg(app, tui, msg, &mut clients);
+                let step = handle_loop_msg(app, tui, msg, &mut clients, &mut last_evt_state);
                 force_broadcast |= step.broadcast;
                 stop |= step.stop;
                 while let Ok(more) = loop_rx.try_recv() {
-                    let step = handle_loop_msg(app, tui, more, &mut clients);
+                    let step = handle_loop_msg(app, tui, more, &mut clients, &mut last_evt_state);
                     force_broadcast |= step.broadcast;
                     stop |= step.stop;
                 }
@@ -463,26 +524,77 @@ fn event_loop(
             tui.dialogs.show_tor_fallback_popup = true;
         }
         term_ui::sync_file_list(app, tui);
+
+        // 3a. 网络事件 → App，并把新增的消息报给语义客户端。
+        //     消息要到 handle_net_event 里才被解密成可读的一条，所以按「消息表新增
+        //     了什么」取：1v1 消息、系统提示、房间密文共用这条出口。
         if let Some(rx) = app.net.event_rx.as_mut() {
             let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+            let mut cursor = MessageCursor::new(app);
+            let mut errors: Vec<String> = Vec::new();
             for event in events {
+                // 网络错误要带稳定短串（契约 §2.6）：底层失败归 `io`
+                if let NetEvent::Error(message) = &event {
+                    errors.push(message.clone());
+                    broadcast_evt(
+                        &mut clients,
+                        &SemanticEvt::Error {
+                            code: semantic::code::IO.to_owned(),
+                            message: message.clone(),
+                        },
+                    );
+                }
                 crate::app::handle_net_event(app, event);
+            }
+            let now = semantic::now_ms();
+            for evt in cursor.drain(app, now) {
+                // 已经用 Error（带 code）报过的那条不再重复报成 System
+                if let SemanticEvt::System { text } = &evt {
+                    if errors.iter().any(|e| text.contains(e.as_str())) {
+                        continue;
+                    }
+                }
+                broadcast_evt(&mut clients, &evt);
             }
         }
 
-        // 4. 推快照
+        // 3b. 状态变化才推 State（与快照同一套「变了才发」思路）
+        if clients.values().any(|c| c.kind.wants_evt()) {
+            let state = SemanticState::from_app(app);
+            let changed = match &last_evt_state {
+                Some(prev) => !state.same(prev),
+                None => true,
+            };
+            if changed {
+                broadcast_evt(
+                    &mut clients,
+                    &SemanticEvt::State {
+                        state: state.clone(),
+                    },
+                );
+                last_evt_state = Some(state);
+            }
+        }
+
+        // 4. 推快照：只给镜像客户端（契约 §3.3）
         if clients.is_empty() {
             last_snapshot.clear();
             continue;
         }
-        let snapshot = mirror::capture(app, tui);
-        let payload = serde_json::to_string(&DaemonMsg::Snapshot(Box::new(snapshot)))
-            .map_err(|e| format!("encode snapshot: {e}"))?;
-        if force_broadcast || payload != last_snapshot {
-            clients.retain(|_, out| out.send(payload.clone()).is_ok());
-            last_snapshot.clone_from(&payload);
-            force_broadcast = false;
+        if clients.values().any(|c| c.kind.wants_snapshot()) {
+            let snapshot = mirror::capture(app, tui);
+            let payload = serde_json::to_string(&DaemonMsg::Snapshot(Box::new(snapshot)))
+                .map_err(|e| format!("encode snapshot: {e}"))?;
+            if force_broadcast || payload != last_snapshot {
+                clients.retain(|_, client| {
+                    !client.kind.wants_snapshot() || client.out.send(payload.clone()).is_ok()
+                });
+                last_snapshot.clone_from(&payload);
+            }
+        } else {
+            last_snapshot.clear();
         }
+        force_broadcast = false;
     }
 }
 
@@ -491,13 +603,30 @@ fn handle_loop_msg(
     app: &mut App,
     tui: &mut TuiState,
     msg: LoopMsg,
-    clients: &mut HashMap<u64, tokio::sync::mpsc::UnboundedSender<String>>,
+    clients: &mut HashMap<u64, Client>,
+    last_evt_state: &mut Option<SemanticState>,
 ) -> Step {
     match msg {
-        LoopMsg::Joined(id, out) => {
-            crate::dlog!("[daemon] 前端已连接 id={id}");
-            clients.insert(id, out);
+        LoopMsg::Joined(id, kind, out) => {
+            crate::dlog!("[daemon] 前端已连接 id={id} kind={kind:?}");
+            if kind.wants_evt() {
+                // 语义客户端的第一帧必须是 Ready { state }（契约 §2.6）
+                let state = SemanticState::from_app(app);
+                if out
+                    .send(encode_evt(&SemanticEvt::Ready {
+                        state: state.clone(),
+                    }))
+                    .is_err()
+                {
+                    return Step::keep(false);
+                }
+                *last_evt_state = Some(state);
+            }
+            clients.insert(id, Client { kind, out });
             Step::keep(true)
+        }
+        LoopMsg::Semantic(id, cmd_id, cmd) => {
+            handle_semantic_cmd(app, tui, clients, last_evt_state, id, cmd_id, cmd)
         }
         LoopMsg::Left(id) => {
             crate::dlog!("[daemon] 前端断开 id={id}");
@@ -506,6 +635,8 @@ fn handle_loop_msg(
         }
         LoopMsg::Client(id, msg) => match msg {
             ClientMsg::Hello { .. } => Step::keep(false),
+            // 语义命令在连接层就转成了 LoopMsg::Semantic（见 handle_connection）
+            ClientMsg::Cmd { .. } => Step::keep(false),
             ClientMsg::Bye => {
                 clients.remove(&id);
                 Step::keep(false)
@@ -555,17 +686,460 @@ fn handle_loop_msg(
     }
 }
 
-fn send_exit(
-    clients: &HashMap<u64, tokio::sync::mpsc::UnboundedSender<String>>,
-    id: u64,
-    message: &str,
-) {
-    if let Some(out) = clients.get(&id) {
+/// 语义事件 → 一行 JSON 帧
+fn encode_evt(evt: &SemanticEvt) -> String {
+    serde_json::to_string(&DaemonMsg::Evt(Box::new(evt.clone()))).unwrap_or_default()
+}
+
+/// 只给指定客户端的语义事件（命令结果用）
+fn push_evt(clients: &mut HashMap<u64, Client>, id: u64, evt: &SemanticEvt) {
+    let frame = encode_evt(evt);
+    if let Some(client) = clients.get(&id) {
+        if client.kind.wants_evt() {
+            _ = client.out.send(frame);
+        }
+    }
+}
+
+/// 广播给所有语义客户端；镜像客户端不受影响
+fn broadcast_evt(clients: &mut HashMap<u64, Client>, evt: &SemanticEvt) {
+    let frame = encode_evt(evt);
+    clients.retain(|_, client| {
+        !client.kind.wants_evt() || client.out.send(frame.clone()).is_ok()
+    });
+}
+
+/// 语义命令失败：`code` 取契约 §2.6 的稳定短串
+///
+/// 契约只给了五个码：`not_connected` / `no_room` / `not_member` / `io` / `unsupported`。
+/// 本文件的用法：
+/// - `not_connected`：需要 1v1 会话
+/// - `no_room`：房间参数解析不到（不存在 / 前缀歧义 / 未选中）
+/// - `not_member`：需要房间成员状态（无房间密钥、peers 不在 MLS 树里）
+/// - `unsupported`：daemon 侧没有该能力（建房无建房码、主动断开、默认房间不能退出、未知配置键）
+/// - `io`：其余执行层失败（邀请码解析、配置落盘、消息未落地）
+struct SemanticFailure {
+    code: &'static str,
+    message: String,
+}
+
+impl SemanticFailure {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+/// 执行一条语义命令。
+///
+/// `Done.ok` 的含义：daemon 受理并执行了这条命令。异步结果（连接、邀请码、踢人落盘）
+/// 以随后的 `System` / `State` 事件为准；能当场判定落地的命令（`SendText`）额外校验。
+fn handle_semantic_cmd(
+    app: &mut App,
+    tui: &mut TuiState,
+    clients: &mut HashMap<u64, Client>,
+    last_evt_state: &mut Option<SemanticState>,
+    client_id: u64,
+    cmd_id: u64,
+    cmd: SemanticCmd,
+) -> Step {
+    if !clients
+        .get(&client_id)
+        .is_some_and(|c| c.kind.wants_evt())
+    {
+        crate::dlog!("[daemon] 镜像连接 id={client_id} 发来语义命令，已忽略");
+        return Step::keep(false);
+    }
+
+    // Refresh：不改状态，直接回一条 State（契约 §2.5）
+    if matches!(cmd, SemanticCmd::Refresh) {
+        let state = SemanticState::from_app(app);
+        push_evt(
+            clients,
+            client_id,
+            &SemanticEvt::State {
+                state: state.clone(),
+            },
+        );
+        *last_evt_state = Some(state);
+        push_evt(
+            clients,
+            client_id,
+            &SemanticEvt::Done {
+                id: cmd_id,
+                ok: true,
+                detail: "state".to_owned(),
+            },
+        );
+        return Step::keep(false);
+    }
+
+    match run_semantic_cmd(app, tui, &cmd) {
+        Ok(detail) => {
+            push_evt(
+                clients,
+                client_id,
+                &SemanticEvt::Done {
+                    id: cmd_id,
+                    ok: true,
+                    detail,
+                },
+            );
+            // 命令可能改了房间/配置：让镜像客户端也拿到新快照
+            Step::keep(true)
+        }
+        Err(failure) => {
+            push_evt(
+                clients,
+                client_id,
+                &SemanticEvt::Error {
+                    code: failure.code.to_owned(),
+                    message: failure.message.clone(),
+                },
+            );
+            push_evt(
+                clients,
+                client_id,
+                &SemanticEvt::Done {
+                    id: cmd_id,
+                    ok: false,
+                    detail: failure.message,
+                },
+            );
+            Step::keep(false)
+        }
+    }
+}
+
+/// 命令 → service 层函数的映射（契约 §2.5）
+fn run_semantic_cmd(
+    app: &mut App,
+    tui: &mut TuiState,
+    cmd: &SemanticCmd,
+) -> Result<String, SemanticFailure> {
+    match cmd {
+        SemanticCmd::SendText { room, text } => send_text(app, tui, room.as_deref(), text),
+        SemanticCmd::CreateRoom { .. } => Err(SemanticFailure::new(
+            semantic::code::UNSUPPORTED,
+            "创建房间需要认证建房码，语义命令只带房间名，无法构造 DevelopmentRoomCreateCapability",
+        )),
+        SemanticCmd::JoinRoom { invite } => {
+            let invite = invite.trim();
+            if invite.is_empty() {
+                return Err(SemanticFailure::new(
+                    semantic::code::IO,
+                    "邀请码为空",
+                ));
+            }
+            match crate::format::parse_room_invite(invite) {
+                Ok(crate::format::ParsedRoomCode::DevelopmentInvite(parsed)) => {
+                    crate::service::room::join_room(app, parsed);
+                    Ok("已发送入房请求".to_owned())
+                }
+                Ok(_) => Err(SemanticFailure::new(
+                    semantic::code::UNSUPPORTED,
+                    "这不是房间加入邀请码",
+                )),
+                Err(e) => Err(SemanticFailure::new(
+                    semantic::code::IO,
+                    format!("邀请码解析失败: {e}"),
+                )),
+            }
+        }
+        SemanticCmd::GenerateInvite { room } => {
+            let (rid, idx) = resolve_room(app, room)?;
+            app.room.selected_room = Some(idx);
+            crate::service::room::generate_room_invite(app);
+            Ok(format!(
+                "已请求为房间 {} 生成邀请码；完整邀请码只进 daemon 剪贴板（语义通道暂无 Invite 事件）",
+                hex::encode(rid)
+            ))
+        }
+        SemanticCmd::Kick { room, peer } => kick(app, room, peer),
+        SemanticCmd::Leave { room } => {
+            let (rid, _) = resolve_room(app, room)?;
+            if rid == crate::app::helpers::default_room_id() {
+                return Err(SemanticFailure::new(
+                    semantic::code::UNSUPPORTED,
+                    "本地默认房间不能退出",
+                ));
+            }
+            if !app.room.room_keys.contains_key(&rid) {
+                return Err(SemanticFailure::new(
+                    semantic::code::NOT_MEMBER,
+                    "本地没有该房间的加密状态",
+                ));
+            }
+            crate::service::membership::leave_room(app, &hex::encode(rid));
+            Ok("已退群，房间密钥轮换已开始".to_owned())
+        }
+        SemanticCmd::Pin { room, pinned } => {
+            let (rid, _) = resolve_room(app, room)?;
+            crate::service::room::set_room_pinned(app, &hex::encode(rid), *pinned);
+            Ok(if *pinned {
+                format!("已固定房间 {}", hex::encode(rid))
+            } else {
+                format!("已取消固定房间 {}", hex::encode(rid))
+            })
+        }
+        SemanticCmd::SetConfig { key, value } => set_config(app, key, value),
+        SemanticCmd::Connect { target } => {
+            if target.trim().is_empty() {
+                return Err(SemanticFailure::new(
+                    semantic::code::IO,
+                    "连接目标为空",
+                ));
+            }
+            crate::service::connect::handle_connect(app, target);
+            Ok("已发起连接".to_owned())
+        }
+        // 底层目前没有主动断开能力（契约 §2.5）
+        SemanticCmd::Disconnect => Err(SemanticFailure::new(
+            semantic::code::UNSUPPORTED,
+            "daemon 目前没有主动断开连接的能力",
+        )),
+        // 前端断开：关掉自己这条连接即可，daemon 不停（沿旧 Bye 语义）
+        SemanticCmd::Quit => Ok("bye".to_owned()),
+        SemanticCmd::Refresh => Ok("state".to_owned()),
+    }
+}
+
+/// 发送文本：`room` 为空走 1v1，否则先选中房间再走房间发送
+fn send_text(
+    app: &mut App,
+    tui: &mut TuiState,
+    room: Option<&str>,
+    text: &str,
+) -> Result<String, SemanticFailure> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok("空文本，未发送".to_owned());
+    }
+    match room {
+        Some(arg) => {
+            let (rid, idx) = resolve_room(app, arg)?;
+            app.room.selected_room = Some(idx);
+            let before = room_msg_count(app, &rid);
+            crate::service::room::send_room_msg(app, text);
+            if room_msg_count(app, &rid) > before {
+                Ok(format!("已发送到房间 {}", hex::encode(rid)))
+            } else {
+                Err(SemanticFailure::new(
+                    semantic::code::IO,
+                    "房间消息未落地：房间密钥不可用或中继未就绪",
+                ))
+            }
+        }
+        None => {
+            if app.net.user_tx.is_none() {
+                return Err(SemanticFailure::new(
+                    semantic::code::NOT_CONNECTED,
+                    "没有 1v1 会话",
+                ));
+            }
+            let before = app.ui.messages.len();
+            // 沿用既有输入路径（包括 `/` 开头的命令解释），不另写一份发送逻辑
+            app.ui.input_text = text.to_owned();
+            crate::app::commands::exec_input(app, tui);
+            app.ui.input_text.clear();
+            if app.ui.messages.len() > before {
+                Ok("已发送到 1v1 会话".to_owned())
+            } else {
+                Err(SemanticFailure::new(
+                    semantic::code::IO,
+                    "1v1 消息未落地",
+                ))
+            }
+        }
+    }
+}
+
+/// 踢人：先校验权限和成员，再交给 service（那里会把错误写成系统提示）
+fn kick(app: &mut App, room: &str, peer: &str) -> Result<String, SemanticFailure> {
+    let (rid, _) = resolve_room(app, room)?;
+    let self_peer = app.net.peer_id_hex.clone();
+    match app.room.room_creators.get(&rid) {
+        Some(creator) if *creator == self_peer => {}
+        Some(_) => {
+            return Err(SemanticFailure::new(
+                semantic::code::UNSUPPORTED,
+                "只有房间创建者可以移出成员",
+            ))
+        }
+        None => {
+            return Err(SemanticFailure::new(
+                semantic::code::UNSUPPORTED,
+                "未记录该房间的创建者，无法确认踢人权限",
+            ))
+        }
+    }
+    let Some(state) = app.room.room_keys.get(&rid) else {
+        return Err(SemanticFailure::new(
+            semantic::code::NOT_MEMBER,
+            "本地没有该房间的加密状态",
+        ));
+    };
+    let prefix = peer.trim();
+    if prefix.is_empty() {
+        return Err(SemanticFailure::new(
+            semantic::code::NOT_MEMBER,
+            "没有给出成员 peer id 前缀",
+        ));
+    }
+    let hits: Vec<String> = state
+        .member_peer_ids()
+        .into_iter()
+        .filter(|p| p.starts_with(prefix))
+        .collect();
+    let target = match hits.as_slice() {
+        [only] => only.clone(),
+        [] => {
+            return Err(SemanticFailure::new(
+                semantic::code::NOT_MEMBER,
+                format!("MLS 树里没有 peer id 以 {prefix} 开头的成员"),
+            ))
+        }
+        many => {
+            return Err(SemanticFailure::new(
+                semantic::code::NOT_MEMBER,
+                format!("peer id 前缀 {prefix} 命中 {} 个成员，请写长一点", many.len()),
+            ))
+        }
+    };
+    if target == self_peer {
+        return Err(SemanticFailure::new(
+            semantic::code::UNSUPPORTED,
+            "不能移出自己，用 Leave",
+        ));
+    }
+    crate::service::membership::kick_member(app, &format!("{target} {}", hex::encode(rid)));
+    Ok(format!("已移出 {target}"))
+}
+
+/// 语义命令里的房间参数：hex 前缀唯一匹配；空串 = 当前选中房间
+fn resolve_room(app: &App, arg: &str) -> Result<([u8; 32], usize), SemanticFailure> {
+    let arg = arg.trim();
+    if arg.is_empty() {
+        return app
+            .room
+            .selected_room
+            .and_then(|idx| app.room.rooms.get(idx).map(|(rid, _)| (*rid, idx)))
+            .ok_or_else(|| SemanticFailure::new(semantic::code::NO_ROOM, "没有选中的房间"));
+    }
+    let prefix = arg.trim_start_matches("0x").to_ascii_lowercase();
+    let hits: Vec<(usize, [u8; 32])> = app
+        .room
+        .rooms
+        .iter()
+        .enumerate()
+        .filter(|(_, (rid, _))| hex::encode(rid).starts_with(&prefix))
+        .map(|(idx, (rid, _))| (idx, *rid))
+        .collect();
+    match hits.as_slice() {
+        [] => Err(SemanticFailure::new(
+            semantic::code::NO_ROOM,
+            format!("没有房间号以 {prefix} 开头的房间"),
+        )),
+        [(idx, rid)] => Ok((*rid, *idx)),
+        many => Err(SemanticFailure::new(
+            semantic::code::NO_ROOM,
+            format!("房间号前缀 {prefix} 命中 {} 个房间，请写长一点", many.len()),
+        )),
+    }
+}
+
+/// 该房间在内存里有多少条消息：当前房间进 `ui.messages`，其余进 `message_cache`
+fn room_msg_count(app: &App, rid: &[u8; 32]) -> usize {
+    let hex_id = hex::encode(rid);
+    let shown = app
+        .ui
+        .messages
+        .iter()
+        .filter(|m| m.room_id.as_deref() == Some(hex_id.as_str()))
+        .count();
+    shown + app.room.message_cache.get(rid).map_or(0, Vec::len)
+}
+
+/// 设置一个配置项：写盘后同步界面镜像字段（同 `dialogs::apply_settings` 的字段映射）
+fn set_config(app: &mut App, key: &str, value: &str) -> Result<String, SemanticFailure> {
+    let mut cfg = AppConfig::load();
+    let invalid = || {
+        SemanticFailure::new(
+            semantic::code::IO,
+            format!("配置项 {key} 的取值无效: {value}"),
+        )
+    };
+    let as_bool = || match value.trim().to_ascii_lowercase().as_str() {
+        "on" | "1" | "true" | "yes" => Some(true),
+        "off" | "0" | "false" | "no" => Some(false),
+        _ => None,
+    };
+    match key {
+        "port" => cfg.port = value.trim().parse().map_err(|_| invalid())?,
+        "download_dir" => cfg.download_dir = value.to_owned(),
+        "storage_dir" => cfg.storage_dir = value.to_owned(),
+        "compression" => cfg.compression = as_bool().ok_or_else(invalid)?,
+        "compression_level" => cfg.compression_level = value.trim().parse().map_err(|_| invalid())?,
+        "mode" => {
+            if !matches!(value.trim(), "direct" | "relay" | "tor") {
+                return Err(invalid());
+            }
+            cfg.mode = value.trim().to_owned();
+        }
+        "tor_bridge" => cfg.tor_bridge = value.to_owned(),
+        "username" => cfg.username = value.to_owned(),
+        "lang" => {
+            cfg.lang = match value.trim() {
+                "zh" | "0" => "zh".to_owned(),
+                "en" | "1" => "en".to_owned(),
+                _ => return Err(invalid()),
+            }
+        }
+        "device_lock" => cfg.device_lock = as_bool().ok_or_else(invalid)?,
+        "tpm_enabled" => cfg.tpm_enabled = as_bool().ok_or_else(invalid)?,
+        "use_tor" => cfg.use_tor = as_bool().ok_or_else(invalid)?,
+        "allow_public_endpoint" => cfg.allow_public_endpoint = as_bool().ok_or_else(invalid)?,
+        other => {
+            return Err(SemanticFailure::new(
+                semantic::code::UNSUPPORTED,
+                format!("未知配置键 {other}"),
+            ))
+        }
+    }
+    // `AppConfig::save` 在口令未解锁时静默不写：先报错，不谎报成功
+    if !crate::auth::passphrase::is_unlocked() {
+        return Err(SemanticFailure::new(
+            semantic::code::IO,
+            "口令未解锁，配置无法落盘",
+        ));
+    }
+    cfg.save();
+
+    // 立即生效：界面读的镜像字段与压缩开关（与 apply_settings 一致）
+    app.cfg.cfg_port_str = cfg.port.to_string();
+    app.cfg.cfg_compression = cfg.compression;
+    app.cfg.cfg_compression_level = cfg.compression_level.to_string();
+    app.cfg.cfg_device_lock = cfg.device_lock;
+    app.cfg.cfg_pin_enabled = cfg.tpm_enabled;
+    app.cfg.cfg_username.clone_from(&cfg.username);
+    app.cfg.cfg_lang = usize::from(cfg.lang == "en");
+    app.cfg.cfg_tor_bridge.clone_from(&cfg.tor_bridge);
+    app.cfg.cfg_download_dir.clone_from(&cfg.download_dir);
+    app.cfg.cfg_storage_dir.clone_from(&cfg.storage_dir);
+    crate::store::config::COMPRESSION_ENABLED.store(cfg.compression, Ordering::Relaxed);
+    crate::store::config::COMPRESSION_LEVEL.store(cfg.compression_level, Ordering::Relaxed);
+    Ok(format!("已保存 {key}"))
+}
+
+fn send_exit(clients: &HashMap<u64, Client>, id: u64, message: &str) {
+    if let Some(client) = clients.get(&id) {
         let frame = serde_json::to_string(&DaemonMsg::Exit {
             message: message.to_owned(),
         })
         .unwrap_or_default();
-        _ = out.send(frame);
+        _ = client.out.send(frame);
     }
 }
 

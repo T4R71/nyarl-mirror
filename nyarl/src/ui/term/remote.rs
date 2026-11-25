@@ -68,6 +68,8 @@ fn event_loop(
                     return Err(format!("守护进程报错：{message}"))
                 }
                 DaemonMsg::Ready => {}
+                // 镜像连接不收语义事件：将来误接语义帧到时不能让它把界面搞停
+                DaemonMsg::Evt(_) => {}
             }
         }
 

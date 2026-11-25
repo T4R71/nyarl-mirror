@@ -5,7 +5,9 @@
 
 use nyarl::daemon::client::DaemonClient;
 use nyarl::ipc::proto::{ClientMsg, DaemonMsg, KeyCodeMsg, UiSnapshot};
+use nyarl::ipc::semantic::{SemanticCmd, SemanticEvt};
 use nyarl::ipc::token;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -260,4 +262,195 @@ fn shutdown_command_stops_daemon_and_keeps_paths_under_injected_root() {
     nyarl::auth::anchor::init(&root).expect("init anchor on injected root");
     nyarl::store::storage::AppStorage::open(&data_path.to_string_lossy())
         .expect("daemon 停止后容器应能重新打开");
+}
+
+/// 原生 TCP 客户端：可以指定 `Hello.kind`，并逐帧读回 daemon 的 JSON 行帧。
+///
+/// 不用 [DaemonClient]：它固定走镜像通道，且会把 `Evt` 静默丢掉，
+/// 这里要断言的就是「谁收到什么」。
+struct RawClient {
+    stream: std::net::TcpStream,
+    buf: Vec<u8>,
+}
+
+impl RawClient {
+    fn connect(state: &token::DaemonState, kind: Option<&str>) -> Self {
+        let mut stream =
+            std::net::TcpStream::connect(("127.0.0.1", state.port)).expect("connect ipc port");
+        stream
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("set read timeout");
+        let hello = serde_json::to_vec(&ClientMsg::Hello {
+            token: state.token.clone(),
+            kind: kind.map(str::to_owned),
+        })
+        .expect("encode hello");
+        stream.write_all(&hello).expect("write hello");
+        stream.write_all(b"\n").expect("write frame delimiter");
+        Self {
+            stream,
+            buf: Vec::new(),
+        }
+    }
+
+    fn send(&mut self, msg: &ClientMsg) {
+        let mut frame = serde_json::to_vec(msg).expect("encode client frame");
+        frame.push(b'\n');
+        self.stream.write_all(&frame).expect("write client frame");
+    }
+
+    /// 收帧直到 `wait` 用完（daemon 一端每一帧后面跟一个换行）
+    fn drain(&mut self, wait: Duration) -> Vec<DaemonMsg> {
+        let deadline = Instant::now() + wait;
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match self.stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                Err(_) => {}
+            }
+            while let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = self.buf.drain(..=pos).collect();
+                let text = String::from_utf8_lossy(&line[..line.len() - 1])
+                    .trim()
+                    .to_owned();
+                if text.is_empty() {
+                    continue;
+                }
+                out.push(serde_json::from_str::<DaemonMsg>(&text).expect("decode daemon frame"));
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        out
+    }
+}
+
+/// 能力协商：语义客户端只收 `Evt`（首帧 Ready），镜像客户端只收 `Snapshot`。
+#[test]
+fn semantic_client_gets_ready_and_done_while_mirror_client_only_gets_snapshots() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let port = free_port();
+    let data_dir = nyarl::brand::data_dir_for_port(port);
+    let _child = spawn_daemon(temp.path(), port);
+    let state = wait_for_state(&temp.path().join(&data_dir));
+
+    // 镜像客户端：照旧拿整份快照
+    let (mut mirror, first_snapshot) = DaemonClient::connect(&state).expect("connect mirror");
+    assert!(first_snapshot.app.is_first, "镜像握手第一帧是快照");
+
+    // 1. 语义客户端连上后第一帧必须是 Ready { state }
+    let mut semantic = RawClient::connect(&state, Some("semantic"));
+    let ready = semantic.drain(Duration::from_secs(2));
+    match ready.first() {
+        Some(DaemonMsg::Evt(evt)) => assert!(
+            matches!(**evt, SemanticEvt::Ready { .. }),
+            "语义客户端第一帧应是 Ready，实际 {evt:?}"
+        ),
+        other => panic!("语义客户端第一帧不该是 {other:?}"),
+    }
+
+    // 2. Cmd{Refresh} → State + Done{id} 原样回传
+    semantic.send(&ClientMsg::Cmd {
+        id: 7,
+        cmd: SemanticCmd::Refresh,
+    });
+    let frames = semantic.drain(Duration::from_secs(5));
+    let got_state = frames.iter().any(|frame| {
+        matches!(frame, DaemonMsg::Evt(evt) if matches!(**evt, SemanticEvt::State { .. }))
+    });
+    let got_done = frames.iter().any(|frame| {
+        matches!(frame, DaemonMsg::Evt(evt) if matches!(**evt, SemanticEvt::Done { id: 7, ok: true, .. }))
+    });
+    assert!(got_state, "Refresh 应回一条 State，实际 {} 帧", frames.len());
+    assert!(got_done, "Refresh 应回 Done{{id:7, ok:true}}");
+
+    // 3. 核心断言：语义连接一帧快照都收不到
+    assert!(
+        !ready
+            .iter()
+            .chain(frames.iter())
+            .any(|frame| matches!(frame, DaemonMsg::Snapshot(_))),
+        "语义客户端不该收到 Snapshot"
+    );
+
+    // 4. 核心断言：镜像连接一帧语义事件都收不到（能力协商的另一半）
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut mirror_evt_seen = false;
+    let mut mirror_snapshot_seen = false;
+    while Instant::now() < deadline && !mirror_snapshot_seen {
+        if let Ok(mirror_frames) = mirror.poll() {
+            for frame in mirror_frames {
+                match frame {
+                    DaemonMsg::Snapshot(_) => mirror_snapshot_seen = true,
+                    DaemonMsg::Evt(_) => mirror_evt_seen = true,
+                    _ => {}
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(mirror_snapshot_seen, "镜像客户端应照旧收到 Snapshot");
+    assert!(!mirror_evt_seen, "镜像客户端不该收到语义事件");
+
+    // 5. 失败路径的 code 是契约里的稳定短串（§2.6）
+    let has_code = |frames: &[DaemonMsg], want: &str| {
+        frames.iter().any(|frame| {
+            matches!(frame, DaemonMsg::Evt(evt) if matches!(&**evt, SemanticEvt::Error { code, .. } if code == want))
+        })
+    };
+
+    // 没有选中房间 → no_room
+    semantic.send(&ClientMsg::Cmd {
+        id: 8,
+        cmd: SemanticCmd::Pin {
+            room: String::new(),
+            pinned: true,
+        },
+    });
+    let pin_frames = semantic.drain(Duration::from_secs(5));
+    assert!(has_code(&pin_frames, "no_room"), "空房间参数应回 no_room");
+    let done_failed = pin_frames.iter().any(|frame| {
+        matches!(frame, DaemonMsg::Evt(evt) if matches!(**evt, SemanticEvt::Done { id: 8, ok: false, .. }))
+    });
+    assert!(done_failed, "失败也要回 Done{{ok:false}} 才能对上号");
+
+    // 没有 1v1 会话 → not_connected
+    semantic.send(&ClientMsg::Cmd {
+        id: 9,
+        cmd: SemanticCmd::SendText {
+            room: None,
+            text: "hi".to_owned(),
+        },
+    });
+    let send_frames = semantic.drain(Duration::from_secs(5));
+    assert!(
+        has_code(&send_frames, "not_connected"),
+        "没有 1v1 会话时应回 not_connected"
+    );
+
+    // 底层没能力的两条命令 → unsupported
+    semantic.send(&ClientMsg::Cmd {
+        id: 10,
+        cmd: SemanticCmd::Disconnect,
+    });
+    let disconnect_frames = semantic.drain(Duration::from_secs(5));
+    assert!(
+        has_code(&disconnect_frames, "unsupported"),
+        "Disconnect 应回 unsupported"
+    );
+    semantic.send(&ClientMsg::Cmd {
+        id: 11,
+        cmd: SemanticCmd::CreateRoom {
+            name: "群里".to_owned(),
+        },
+    });
+    let create_frames = semantic.drain(Duration::from_secs(5));
+    assert!(
+        has_code(&create_frames, "unsupported"),
+        "无建房码的 CreateRoom 应回 unsupported"
+    );
 }

@@ -159,7 +159,19 @@ impl MouseKindMsg {
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ClientMsg {
     /// 首帧：认证 token（daemon 启动时生成，写在本地状态文件里）
-    Hello { token: String },
+    ///
+    /// `kind`：缺省/None = 镜像通道（收整份渲染快照）；`"semantic"` = 语义通道
+    /// （收 `Evt`，不收快照）。缺省值让旧前端一行不改也能连上（契约 §六）。
+    Hello {
+        token: String,
+        #[serde(default)]
+        kind: Option<String>,
+    },
+    /// 语义通道的命令帧：`id` 由前端自增，daemon 在 `Done` 里原样回传
+    Cmd {
+        id: u64,
+        cmd: crate::ipc::semantic::SemanticCmd,
+    },
     Key {
         code: KeyCodeMsg,
         modifiers: u8,
@@ -215,6 +227,8 @@ pub enum DaemonMsg {
     /// 认证通过
     Ready,
     Snapshot(Box<UiSnapshot>),
+    /// 语义通道事件（只发给 `Hello.kind == "semantic"` 的连接）
+    Evt(Box<crate::ipc::semantic::SemanticEvt>),
     /// daemon 侧判定该退出（例如 Tor 回退弹窗按了退出键）
     Exit { message: String },
     Error { message: String },

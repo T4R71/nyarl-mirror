@@ -557,3 +557,45 @@ fn default_view_renders_message_panel_and_input_box() {
         "聊天主视图没有渲染消息正文（曾被无条件打码成 ▓）:\n{screen}"
     );
 }
+
+/// 焦点在输入框时回车要真的把文本交给发送路径。
+///
+/// 回归用例：Enter 分支曾只处理 Toolbar，输入框里的东西永远发不出去。
+#[test]
+fn enter_in_input_panel_routes_text_to_send_path() {
+    let _guard = lock_ui_tests();
+    let mut fx = fixture();
+    fx.tui.focused_panel = PanelFocus::Input;
+
+    // 1) 没有选中房间：走 1v1 / 命令路径（/status 不改网络状态，只出一条系统提示）
+    fx.app.ui.input_text = "/status".to_owned();
+    assert!(input::handle_key_event(
+        &mut fx.app,
+        &mut fx.tui,
+        press(KeyCode::Enter)
+    ));
+    assert!(fx.app.ui.input_text.is_empty(), "发送后应清空输入框");
+    assert!(fx.tui.needs_redraw, "发送后应要求重绘");
+    assert!(
+        fx.app
+            .ui
+            .messages
+            .iter()
+            .any(|m| m.text.contains(&fx.app.net.peer_id_hex)),
+        "回车应真的执行了 /status"
+    );
+
+    // 2) 选中房间：走房间输入路径（以 / 开头的仍当命令解释）
+    fx.app.room.rooms.push(([9u8; 32], "本地群组".to_owned()));
+    fx.app.room.selected_room = Some(0);
+    fx.app.ui.room_input_text = "/status".to_owned();
+    assert!(input::handle_key_event(
+        &mut fx.app,
+        &mut fx.tui,
+        press(KeyCode::Enter)
+    ));
+    assert!(
+        fx.app.ui.room_input_text.is_empty(),
+        "房间输入框发送后应清空"
+    );
+}

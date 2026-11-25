@@ -106,6 +106,7 @@ impl Link {
         };
         let hello = serde_json::to_vec(&ClientMsg::Hello {
             token: state.token.clone(),
+            kind: None,
         })
         .map_err(|e| format!("编码 hello 帧失败: {e}"))?;
         link.write_frame(&hello)?;

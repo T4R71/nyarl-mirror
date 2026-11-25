@@ -43,6 +43,7 @@ impl DaemonClient {
         };
         client.send(&ClientMsg::Hello {
             token: state.token.clone(),
+            kind: None,
         })?;
 
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
@@ -55,6 +56,8 @@ impl DaemonClient {
                         return Err(format!("daemon 结束会话: {message}"))
                     }
                     DaemonMsg::Ready => {}
+                    // 镜像客户端不认语义事件：语义通道的帧到这里直接丢
+                    DaemonMsg::Evt(_) => {}
                 }
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -72,6 +75,7 @@ impl DaemonClient {
         let mut stream = stream;
         let hello = serde_json::to_vec(&ClientMsg::Hello {
             token: state.token.clone(),
+            kind: None,
         })
         .unwrap_or_default();
         let mut frame = hello;

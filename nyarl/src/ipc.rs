@@ -4,6 +4,7 @@
 
 pub mod mirror;
 pub mod proto;
+pub mod semantic;
 pub mod token;
 
 use serde::{Deserialize, Serialize};

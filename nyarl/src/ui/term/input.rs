@@ -345,7 +345,16 @@ pub fn handle_key_event(app: &mut App, tui: &mut TuiState, key: KeyEvent) -> boo
                         crate::ui::chat::handle_toolbar_enter(app, tui);
                         crate::dlog!("[TUI] After handle_toolbar_enter: show_create_room={}, show_connect_popup={}, focused_panel={:?}", tui.dialogs.show_create_room, tui.dialogs.show_connect_popup, tui.focused_panel);
                     }
-                    _ => {}
+                    // 输入框：回车发送。有选中房间走房间发送，否则走 1v1 / 命令
+                    PanelFocus::Input => {
+                        if app.room.selected_room.is_some() {
+                            crate::app::commands::exec_room_input(app, tui);
+                        } else {
+                            crate::app::commands::exec_input(app, tui);
+                        }
+                        tui.needs_redraw = true;
+                    }
+                    PanelFocus::Messages => {}
                 }
             }
         }
