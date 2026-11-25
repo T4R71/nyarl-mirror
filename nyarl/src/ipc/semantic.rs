@@ -18,6 +18,14 @@ pub enum SemanticCmd {
     },
     CreateRoom {
         name: String,
+        /// 中继管理员签发的创建码（`/createroom` 与 TUI 创建房间弹窗收的同一串）。
+        ///
+        /// 建房需要它：`service::room::create_room` 的首参是
+        /// [`crate::room_protocol::DevelopmentRoomCreateCapability`]，里面带着中继地址、
+        /// TLS 指纹与中继签名公钥，本机造不出来。缺省（旧前端只发房间名）时 daemon 回
+        /// `unsupported` 并说明缺什么。
+        #[serde(default)]
+        create_code: Option<String>,
     },
     JoinRoom {
         invite: String,
@@ -64,6 +72,14 @@ pub enum SemanticEvt {
         text: String,
         ts: u64,
         mine: bool,
+    },
+    /// 完整邀请码原文（含 `#` 之后的一次性加入凭据），可整段发给对方。
+    ///
+    /// 只发给发起 [`SemanticCmd::GenerateInvite`] 的那个客户端：码要等中继签名回来才成形，
+    /// 所以 `Done` 只表示「请求已发出」，码本身走这条事件。
+    Invite {
+        room: String,
+        code: String,
     },
     System {
         text: String,

@@ -442,10 +442,12 @@ fn semantic_client_gets_ready_and_done_while_mirror_client_only_gets_snapshots()
         has_code(&disconnect_frames, "unsupported"),
         "Disconnect 应回 unsupported"
     );
+    // 没有创建码 → daemon 侧造不出建房能力，只能回 unsupported（不能伪建成）
     semantic.send(&ClientMsg::Cmd {
         id: 11,
         cmd: SemanticCmd::CreateRoom {
             name: "群里".to_owned(),
+            create_code: None,
         },
     });
     let create_frames = semantic.drain(Duration::from_secs(5));

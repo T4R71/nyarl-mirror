@@ -490,6 +490,9 @@ fn event_loop(
     let mut force_broadcast = true;
     // 上一次推给语义客户端的整份状态：变化才推（契约 §2.6）
     let mut last_evt_state: Option<SemanticState> = None;
+    // 等邀请码的客户端：客户端 id → 房间 hex。`GenerateInvite` 只发请求，
+    // 码要等中继签完回来（见 3a 里的 `RoomInviteGenerated` 分支），所以先记在这里。
+    let mut invite_wait: HashMap<u64, String> = HashMap::new();
 
     loop {
         // 1. 前端的输入事件
@@ -497,11 +500,25 @@ fn event_loop(
         let mut stop = false;
         match first {
             Ok(msg) => {
-                let step = handle_loop_msg(app, tui, msg, &mut clients, &mut last_evt_state);
+                let step = handle_loop_msg(
+                    app,
+                    tui,
+                    msg,
+                    &mut clients,
+                    &mut last_evt_state,
+                    &mut invite_wait,
+                );
                 force_broadcast |= step.broadcast;
                 stop |= step.stop;
                 while let Ok(more) = loop_rx.try_recv() {
-                    let step = handle_loop_msg(app, tui, more, &mut clients, &mut last_evt_state);
+                    let step = handle_loop_msg(
+                        app,
+                        tui,
+                        more,
+                        &mut clients,
+                        &mut last_evt_state,
+                        &mut invite_wait,
+                    );
                     force_broadcast |= step.broadcast;
                     stop |= step.stop;
                 }
@@ -544,7 +561,27 @@ fn event_loop(
                         },
                     );
                 }
+                // 邀请码要等 `handle_net_event` 里签完才成形（`issue_bound_room_invite`），
+                // 所以先记下房间，处理完再看 `pending_clipboard` 里有没有新码。还要比一次
+                // 处理前的值：没变就是没签成（失败原文已作为 `System` 事件广播出去）。
+                let invited_room = match &event {
+                    NetEvent::RoomInviteGenerated { room_id, .. } => Some(hex::encode(room_id)),
+                    _ => None,
+                };
+                let code_before = app.ui.pending_clipboard.clone();
                 crate::app::handle_net_event(app, event);
+                let Some(room_hex) = invited_room else {
+                    continue;
+                };
+                if app.ui.pending_clipboard == code_before {
+                    continue;
+                }
+                let Some(code) = app.ui.pending_clipboard.clone() else {
+                    continue;
+                };
+                for (client, evt) in invite_evts(&mut invite_wait, &room_hex, &code) {
+                    push_evt(&mut clients, client, &evt);
+                }
             }
             let now = semantic::now_ms();
             for evt in cursor.drain(app, now) {
@@ -605,6 +642,7 @@ fn handle_loop_msg(
     msg: LoopMsg,
     clients: &mut HashMap<u64, Client>,
     last_evt_state: &mut Option<SemanticState>,
+    invite_wait: &mut HashMap<u64, String>,
 ) -> Step {
     match msg {
         LoopMsg::Joined(id, kind, out) => {
@@ -625,12 +663,20 @@ fn handle_loop_msg(
             clients.insert(id, Client { kind, out });
             Step::keep(true)
         }
-        LoopMsg::Semantic(id, cmd_id, cmd) => {
-            handle_semantic_cmd(app, tui, clients, last_evt_state, id, cmd_id, cmd)
-        }
+        LoopMsg::Semantic(id, cmd_id, cmd) => handle_semantic_cmd(
+            app,
+            tui,
+            clients,
+            last_evt_state,
+            invite_wait,
+            id,
+            cmd_id,
+            cmd,
+        ),
         LoopMsg::Left(id) => {
             crate::dlog!("[daemon] 前端断开 id={id}");
             clients.remove(&id);
+            invite_wait.remove(&id);
             Step::keep(false)
         }
         LoopMsg::Client(id, msg) => match msg {
@@ -718,6 +764,7 @@ fn broadcast_evt(clients: &mut HashMap<u64, Client>, evt: &SemanticEvt) {
 /// - `not_member`：需要房间成员状态（无房间密钥、peers 不在 MLS 树里）
 /// - `unsupported`：daemon 侧没有该能力（建房无建房码、主动断开、默认房间不能退出、未知配置键）
 /// - `io`：其余执行层失败（邀请码解析、配置落盘、消息未落地）
+#[derive(Debug)]
 struct SemanticFailure {
     code: &'static str,
     message: String,
@@ -735,12 +782,14 @@ impl SemanticFailure {
 /// 执行一条语义命令。
 ///
 /// `Done.ok` 的含义：daemon 受理并执行了这条命令。异步结果（连接、邀请码、踢人落盘）
-/// 以随后的 `System` / `State` 事件为准；能当场判定落地的命令（`SendText`）额外校验。
+/// 以随后的 `System` / `State` / `Invite` 事件为准；能当场判定落地的命令（`SendText`、
+/// `CreateRoom`）额外校验。
 fn handle_semantic_cmd(
     app: &mut App,
     tui: &mut TuiState,
     clients: &mut HashMap<u64, Client>,
     last_evt_state: &mut Option<SemanticState>,
+    invite_wait: &mut HashMap<u64, String>,
     client_id: u64,
     cmd_id: u64,
     cmd: SemanticCmd,
@@ -776,8 +825,15 @@ fn handle_semantic_cmd(
         return Step::keep(false);
     }
 
-    match run_semantic_cmd(app, tui, &cmd) {
+    // 命令自己也会往消息表里写（`SendText` 的本地回显、房间信箱提示），而 3a 的
+    // 网络事件水位在命令之后才建：这里先取一份水位，命令完把新增的报给发起命令的
+    // 那个客户端；网络侧水位随后建立，因此同一条消息不会报两次。
+    let mut cursor = MessageCursor::new(app);
+    match run_semantic_cmd(app, tui, &cmd, client_id, invite_wait) {
         Ok(detail) => {
+            for evt in echo_evts(&mut cursor, app) {
+                push_evt(clients, client_id, &evt);
+            }
             push_evt(
                 clients,
                 client_id,
@@ -818,13 +874,14 @@ fn run_semantic_cmd(
     app: &mut App,
     tui: &mut TuiState,
     cmd: &SemanticCmd,
+    client_id: u64,
+    invite_wait: &mut HashMap<u64, String>,
 ) -> Result<String, SemanticFailure> {
     match cmd {
         SemanticCmd::SendText { room, text } => send_text(app, tui, room.as_deref(), text),
-        SemanticCmd::CreateRoom { .. } => Err(SemanticFailure::new(
-            semantic::code::UNSUPPORTED,
-            "创建房间需要认证建房码，语义命令只带房间名，无法构造 DevelopmentRoomCreateCapability",
-        )),
+        SemanticCmd::CreateRoom { name, create_code } => {
+            create_room(app, name, create_code.as_deref())
+        }
         SemanticCmd::JoinRoom { invite } => {
             let invite = invite.trim();
             if invite.is_empty() {
@@ -852,10 +909,11 @@ fn run_semantic_cmd(
             let (rid, idx) = resolve_room(app, room)?;
             app.room.selected_room = Some(idx);
             crate::service::room::generate_room_invite(app);
-            Ok(format!(
-                "已请求为房间 {} 生成邀请码；完整邀请码只进 daemon 剪贴板（语义通道暂无 Invite 事件）",
-                hex::encode(rid)
-            ))
+            let rid_hex = hex::encode(rid);
+            // 完整邀请码由中继签完才回来（见 event_loop 的 `RoomInviteGenerated` 分支），
+            // 这里只登记「谁在等哪个房间」。
+            invite_wait.insert(client_id, rid_hex.clone());
+            Ok(format!("已请求为房间 {rid_hex} 生成邀请码"))
         }
         SemanticCmd::Kick { room, peer } => kick(app, room, peer),
         SemanticCmd::Leave { room } => {
@@ -904,6 +962,94 @@ fn run_semantic_cmd(
         SemanticCmd::Quit => Ok("bye".to_owned()),
         SemanticCmd::Refresh => Ok("state".to_owned()),
     }
+}
+
+/// 建房：语义命令只带房间名与创建码，其余取 TUI 建房弹窗的默认值。
+///
+/// 创建码是 `create_room` 必需的输入：里面带着中继地址、TLS 指纹与中继签名公钥，
+/// 本机造不出来，只能由中继管理员签发（TUI 的 `/createroom` 与创建房间弹窗收的也是同一串）。
+fn create_room(
+    app: &mut App,
+    name: &str,
+    create_code: Option<&str>,
+) -> Result<String, SemanticFailure> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(SemanticFailure::new(semantic::code::IO, "房间名不能为空"));
+    }
+    let Some(code) = create_code.map(str::trim).filter(|code| !code.is_empty()) else {
+        return Err(SemanticFailure::new(
+            semantic::code::UNSUPPORTED,
+            "创建房间需要中继管理员签发的创建码：在「创建房间」弹窗里连同房间名一起粘上（同 TUI 的 /createroom）",
+        ));
+    };
+    let capability = match crate::format::parse_room_invite(code) {
+        Ok(crate::format::ParsedRoomCode::DevelopmentCreate(capability)) => capability,
+        Ok(_) => {
+            return Err(SemanticFailure::new(
+                semantic::code::UNSUPPORTED,
+                "这是房间邀请码，不是创建码：加入房间用 JoinRoom",
+            ))
+        }
+        Err(error) => {
+            return Err(SemanticFailure::new(
+                semantic::code::IO,
+                format!("创建码解析失败: {error}"),
+            ))
+        }
+    };
+    let before = app.room.rooms.len();
+    // 邀请策略与审批开关沿用 TUI 建房弹窗的默认值（`RoomFormState::default`：0 / 需要审批）
+    crate::service::room::create_room(app, &capability, name, 0, true);
+    if app.room.rooms.len() <= before {
+        return Err(SemanticFailure::new(
+            semantic::code::IO,
+            "建房未落地：创建码过期/无效、口令未解锁或存储不可用（系统提示里有具体原因）",
+        ));
+    }
+    let idx = app.room.rooms.len() - 1;
+    let rid = app.room.rooms[idx].0;
+    app.room.selected_room = Some(idx);
+    Ok(hex::encode(rid))
+}
+
+/// 命令期新增的消息与系统提示：只报给发起命令的客户端（`SendText` 的自有回显就在这里）。
+///
+/// 只取 `Message` 与 `System`：`State` 由 3b 统一推，`Done` 由命令自身回。
+fn echo_evts(cursor: &mut MessageCursor, app: &App) -> Vec<SemanticEvt> {
+    cursor
+        .drain(app, semantic::now_ms())
+        .into_iter()
+        .filter(|evt| matches!(evt, SemanticEvt::Message { .. } | SemanticEvt::System { .. }))
+        .collect()
+}
+
+/// 中继回来的邀请码 → 发起过 `GenerateInvite` 的那个客户端一条 `Invite`。
+///
+/// 顺手摘掉已满足的等待项；同一客户端再发一次 `GenerateInvite` 会覆盖旧的等待房间。
+fn invite_evts(
+    invite_wait: &mut HashMap<u64, String>,
+    room_hex: &str,
+    code: &str,
+) -> Vec<(u64, SemanticEvt)> {
+    let waiting: Vec<u64> = invite_wait
+        .iter()
+        .filter(|(_, room)| room.as_str() == room_hex)
+        .map(|(client, _)| *client)
+        .collect();
+    waiting
+        .into_iter()
+        .map(|client| {
+            invite_wait.remove(&client);
+            (
+                client,
+                SemanticEvt::Invite {
+                    room: room_hex.to_owned(),
+                    code: code.to_owned(),
+                },
+            )
+        })
+        .collect()
 }
 
 /// 发送文本：`room` 为空走 1v1，否则先选中房间再走房间发送
@@ -1225,5 +1371,246 @@ mod tests {
         );
 
         reset_shutdown_state();
+    }
+
+    /// 建房 / 发消息 / 邀请码三条要一个能落盘的真 App：存储、口令缓存、命令通道都得真。
+    struct Fixture {
+        app: App,
+        _cmd_rx: tokio::sync::mpsc::UnboundedReceiver<crate::network::node::NetCmd>,
+        _runtime: tokio::runtime::Runtime,
+        _dir: tempfile::TempDir,
+    }
+
+    fn fixture() -> Fixture {
+        passphrase::set_cached_key_for_test([0x5Bu8; 32]);
+        let dir = tempfile::tempdir().expect("temp dir");
+        let storage = Arc::new(AppStorage::open(dir.path().to_string_lossy().as_ref()).expect("存储"));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = App::new_minimal(
+            45999,
+            storage,
+            dir.path().to_path_buf(),
+            cmd_tx,
+            runtime.handle().clone(),
+        );
+        Fixture {
+            app,
+            _cmd_rx: cmd_rx,
+            _runtime: runtime,
+            _dir: dir,
+        }
+    }
+
+    /// 中继管理员会签发的那种创建码（同 `nyarl-relay` 的 `gen N` 输出格式）。
+    fn create_code() -> String {
+        let relay_signing_pk = ed25519_dalek::SigningKey::from_bytes(&[0x61; 32])
+            .verifying_key()
+            .to_bytes();
+        let now = crate::room_protocol::unix_time_ms().expect("clock");
+        crate::room_protocol::format_room_create_code(
+            "relay.example",
+            9443,
+            &[0x11; 32],
+            &relay_signing_pk,
+            crate::store::config::TransportPolicy::TorRequired,
+            now,
+            &[0x23; 16],
+        )
+        .expect("创建码")
+    }
+
+    /// 建房：走 daemon 的命令表（`run_semantic_cmd`），`Done.detail` 回房间 hex，
+    /// 且 `State` 里立刻能看到它、界面已选中它。
+    #[test]
+    fn create_room_lands_a_real_room_and_reports_its_id() {
+        let _guard = passphrase::cached_key_test_lock();
+        let mut fixture = fixture();
+        let mut tui = TuiState::default();
+        let mut wait = HashMap::new();
+        let code = create_code();
+        let detail = run_semantic_cmd(
+            &mut fixture.app,
+            &mut tui,
+            &SemanticCmd::CreateRoom {
+                name: " 群里 ".to_owned(),
+                create_code: Some(code),
+            },
+            7,
+            &mut wait,
+        )
+        .expect("建房应成功");
+        assert_eq!(detail.len(), 64, "detail 要是房间 id hex: {detail}");
+        let state = SemanticState::from_app(&fixture.app);
+        assert!(
+            state.rooms.iter().any(|room| room.id == detail),
+            "State 里要有新房间: {state:?}"
+        );
+        let idx = fixture.app.room.selected_room.expect("要选中新房间");
+        assert_eq!(hex::encode(fixture.app.room.rooms[idx].0), detail);
+        assert_eq!(fixture.app.room.rooms[idx].1, "群里", "房间名要去掉首尾空白");
+    }
+
+    /// 没有创建码时回 `unsupported` 并说清缺什么，不能伪造一个房。
+    #[test]
+    fn create_room_without_a_create_code_says_what_is_missing() {
+        let _guard = passphrase::cached_key_test_lock();
+        let mut fixture = fixture();
+        let mut tui = TuiState::default();
+        let mut wait = HashMap::new();
+        let before = fixture.app.room.rooms.len();
+        let error = run_semantic_cmd(
+            &mut fixture.app,
+            &mut tui,
+            &SemanticCmd::CreateRoom {
+                name: "群里".to_owned(),
+                create_code: None,
+            },
+            7,
+            &mut wait,
+        )
+        .expect_err("没码应失败");
+        assert_eq!(error.code, semantic::code::UNSUPPORTED);
+        assert!(error.message.contains("创建码"), "{}", error.message);
+        assert_eq!(fixture.app.room.rooms.len(), before, "失败不能留下半个房间");
+    }
+
+    /// 自有回显：`SendText` 落下的那条 `Message{mine: true}` 只报一次（且只报给发命令的人）。
+    #[test]
+    fn send_text_echoes_exactly_one_mine_message() {
+        let _guard = passphrase::cached_key_test_lock();
+        let mut fixture = fixture();
+        let mut tui = TuiState::default();
+        let mut wait = HashMap::new();
+        // 本地房间不走网络：消息只落内存，正好用来验纯命令期的回显
+        let rid = crate::app::helpers::default_room_id();
+        fixture.app.room.room_keys.insert(
+            rid,
+            crate::crypto::mls_group::MlsGroupState::create(rid.to_vec(), "me", 0, false)
+                .expect("mls"),
+        );
+        fixture.app.room.rooms.push((rid, "本地".to_owned()));
+        fixture.app.room.selected_room = Some(0);
+
+        let mut cursor = MessageCursor::new(&fixture.app);
+        run_semantic_cmd(
+            &mut fixture.app,
+            &mut tui,
+            &SemanticCmd::SendText {
+                room: Some(hex::encode(rid)),
+                text: "我自己发的".to_owned(),
+            },
+            7,
+            &mut wait,
+        )
+        .expect("发送应成功");
+        let evts = echo_evts(&mut cursor, &fixture.app);
+        let mine: Vec<_> = evts
+            .iter()
+            .filter_map(|evt| match evt {
+                SemanticEvt::Message {
+                    room, text, mine: true, ..
+                } => Some((room.clone(), text.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(mine.len(), 1, "自有消息只应报一条: {evts:?}");
+        assert_eq!(mine[0].0, hex::encode(rid));
+        assert_eq!(mine[0].1, "我自己发的");
+        assert!(
+            echo_evts(&mut cursor, &fixture.app).is_empty(),
+            "同一条消息不能报第二次"
+        );
+    }
+
+    /// 邀请码：中继签完的原文整串交给发起请求的客户端（且只给它），格式与 TUI 生成的同款。
+    #[test]
+    fn invite_bridge_hands_the_full_code_to_the_requester_only() {
+        let _guard = passphrase::cached_key_test_lock();
+        let mut fixture = fixture();
+        let mut tui = TuiState::default();
+        let code = create_code();
+        let room_hex = run_semantic_cmd(
+            &mut fixture.app,
+            &mut tui,
+            &SemanticCmd::CreateRoom {
+                name: "群里".to_owned(),
+                create_code: Some(code),
+            },
+            7,
+            &mut HashMap::new(),
+        )
+        .expect("建房应成功");
+        let rid: [u8; 32] = hex::decode(&room_hex)
+            .expect("hex")
+            .try_into()
+            .expect("32 字节");
+
+        let mut wait: HashMap<u64, String> = HashMap::new();
+        let detail = run_semantic_cmd(
+            &mut fixture.app,
+            &mut tui,
+            &SemanticCmd::GenerateInvite {
+                room: room_hex.clone(),
+            },
+            7,
+            &mut wait,
+        )
+        .expect("生成邀请码的请求应被受理");
+        assert!(!detail.contains("nyarl-room-invite"), "Done 不带码本身: {detail}");
+        // 8 号客户端等的是别的房间：不该收到这条
+        wait.insert(8, "aa".repeat(32));
+
+        // 中继回来的是 invite core，码要 `handle_net_event` 里签完才成形
+        let genesis = fixture
+            .app
+            .room
+            .room_keys
+            .get(&rid)
+            .and_then(|state| state.development_room_genesis())
+            .expect("房间 genesis");
+        let now = crate::room_protocol::unix_time_ms().expect("clock");
+        let core = crate::room_protocol::DevelopmentRoomInviteCore::new(
+            genesis,
+            "relay.example".to_owned(),
+            9443,
+            [0x11; 32],
+            [0x23; 16],
+            now,
+            now + crate::room_protocol::DEVELOPMENT_INVITE_TTL_MS,
+        )
+        .expect("invite core");
+
+        let before = fixture.app.ui.pending_clipboard.clone();
+        crate::app::handle_net_event(
+            &mut fixture.app,
+            NetEvent::RoomInviteGenerated { room_id: rid, core },
+        );
+        assert_ne!(fixture.app.ui.pending_clipboard, before, "中继回来应有新码");
+        let pending = fixture.app.ui.pending_clipboard.clone().expect("邀请码");
+
+        let delivered = invite_evts(&mut wait, &room_hex, &pending);
+        assert_eq!(delivered.len(), 1, "只发给等这个房间的客户端: {delivered:?}");
+        assert_eq!(delivered[0].0, 7);
+        match &delivered[0].1 {
+            SemanticEvt::Invite { room, code } => {
+                assert_eq!(room, &room_hex);
+                assert_eq!(code, &pending, "必须是完整原文，不能截断");
+                assert!(!code.is_empty());
+                match crate::format::parse_room_invite(code) {
+                    Ok(crate::room_protocol::ParsedRoomCode::DevelopmentInvite(_)) => {}
+                    other => panic!("邀请码解析不成 DevelopmentInvite: {other:?}"),
+                }
+            }
+            other => panic!("应回 Invite: {other:?}"),
+        }
+        assert!(wait.contains_key(&8), "别处等着的客户端不该被摘掉");
+        assert!(
+            invite_evts(&mut wait, &room_hex, &pending).is_empty(),
+            "同一个码不能重发"
+        );
     }
 }

@@ -201,9 +201,11 @@ const REPLY_DELAY: u64 = 20;
 /// 行为：
 /// - 启动就回 `Ready`，带两个房间、两条连接和几行示例消息（见 [`FakeBackend::greet`]）；
 /// - `SendText` 立刻回一条 `mine = true` 的 `Message`，并在稍后的 `poll` 里回一条对方消息；
-/// - `CreateRoom` 立刻建房并回 `State` + `Done { ok: true }`；
+/// - `CreateRoom` 先校验创建码：没有创建码回 `Done { ok: false }` + `Error { code: "unsupported" }`，
+///   有就建房并回 `State` + `Done { ok: true, detail: 房间 hex }`；
 /// - `JoinRoom` 校验邀请码（16 位以上十六进制），不合格回 `Done { ok: false }` + `Error`；
-/// - `GenerateInvite` 回一个假的邀请码（在 `Done.detail` 里）加一条系统提示；
+/// - `GenerateInvite` 先回 `Done { ok: true }`，随后（下一次 `poll`）吐一个假的 `Invite`
+///   事件——与真 daemon 一样：码要等中继回来才成形；
 /// - 每 [`PATH_SWITCH_EVERY`] 次 `poll` 在直连与中继之间切一次，配套推 `State`。
 pub struct FakeBackend {
     state: SemanticState,
@@ -380,8 +382,27 @@ impl Backend for FakeBackend {
                     mine: true,
                 }]
             }
-            SemanticCmd::CreateRoom { name } => {
-                let room_id = fake_hex(&name);
+            SemanticCmd::CreateRoom { name, create_code } => {
+                if create_code
+                    .as_deref()
+                    .is_none_or(|code| code.trim().is_empty())
+                {
+                    return vec![
+                        SemanticEvt::Done {
+                            id,
+                            ok: false,
+                            detail: "缺少创建码".to_owned(),
+                        },
+                        SemanticEvt::Error {
+                            code: "unsupported".to_owned(),
+                            message: "创建房间需要中继管理员签发的创建码（假数据）".to_owned(),
+                        },
+                    ];
+                }
+                // 真 daemon 回的是完整的 64 位十六进制房间 id，假后端也照这个形状造
+                let room_id: String = (0..4)
+                    .map(|part| fake_hex(&format!("{name}-{part}")))
+                    .collect();
                 self.state.rooms.push(RoomInfo {
                     id: room_id.clone(),
                     name: name.clone(),
@@ -401,7 +422,7 @@ impl Backend for FakeBackend {
                     SemanticEvt::Done {
                         id,
                         ok: true,
-                        detail: format!("房间「{name}」已创建（{room_id}）"),
+                        detail: room_id,
                     },
                 ]
             }
@@ -440,17 +461,18 @@ impl Backend for FakeBackend {
             }
             SemanticCmd::GenerateInvite { room } => {
                 self.invites += 1;
-                let code = fake_hex(&format!("{room}-invite-{}", self.invites));
-                vec![
-                    SemanticEvt::Done {
-                        id,
-                        ok: true,
-                        detail: format!("邀请码 {code}"),
-                    },
-                    SemanticEvt::System {
-                        text: format!("邀请码 {code} 已生成，可以直接发给对方（假数据）"),
-                    },
-                ]
+                let code = format!(
+                    "nyarl-room-invite:{}#fake{}",
+                    fake_hex(&room),
+                    self.invites
+                );
+                let room = room.clone();
+                self.queue(1, SemanticEvt::Invite { room: room.clone(), code });
+                vec![SemanticEvt::Done {
+                    id,
+                    ok: true,
+                    detail: format!("已请求为房间 {room} 生成邀请码"),
+                }]
             }
             SemanticCmd::Kick { room, peer } => {
                 let Some(name) = self

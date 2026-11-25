@@ -49,24 +49,60 @@ pub(super) enum ChatLine {
 pub(super) struct ShotPlan {
     pub(super) path: PathBuf,
     pub(super) dialog: Option<Dialog>,
+    /// 截之前先用界面自己的一套方法做一件事（真机联调时没有人在点鼠标）
+    pub(super) script: ShotScript,
+}
+
+/// 截图前的动作：走的是点击路径调用的同一批方法（见 `GuiApp::route` 与弹窗提交）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ShotScript {
+    /// 什么都不做，截当前界面
+    None,
+    /// 填创建码与房间名 → 提交「创建房间」，截建成后的界面
+    Create,
+    /// 对当前房间生成邀请码，截邀请码框
+    Invite,
+    /// 往当前房间发一条消息，截自己那条消息
+    Send,
 }
 
 impl ShotPlan {
     /// `NYARL_SHOT` 有值就截图；`create` / `join` / `settings` 会先打开对应弹窗，
     /// 其它值（例如 `1`）截主界面。落盘路径默认 `I:/K/scratch/gui-shot.png`，
     /// 可用 `NYARL_SHOT_OUT` 覆盖。
+    ///
+    /// 真机联调用的三个值会先做一次动作再截：`created`（建房）/ `invite`（邀请码）/
+    /// `sent`（发消息）；房间名、创建码、消息文本分别从 `NYARL_SHOT_NAME` /
+    /// `NYARL_SHOT_CODE` / `NYARL_SHOT_TEXT` 读。
     pub(super) fn from_env() -> Option<Self> {
         let value = std::env::var("NYARL_SHOT").ok()?;
         let path = std::env::var_os("NYARL_SHOT_OUT")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("I:/K/scratch/gui-shot.png"));
-        let dialog = match value.trim() {
-            "create" => Some(Dialog::CreateRoom),
-            "join" => Some(Dialog::JoinRoom),
-            "settings" => Some(Dialog::Settings),
-            _ => None,
+        let (dialog, script) = match value.trim() {
+            "create" => (Some(Dialog::CreateRoom), ShotScript::None),
+            "join" => (Some(Dialog::JoinRoom), ShotScript::None),
+            "settings" => (Some(Dialog::Settings), ShotScript::None),
+            "created" => (None, ShotScript::Create),
+            "invite" => (None, ShotScript::Invite),
+            "sent" => (None, ShotScript::Send),
+            _ => (None, ShotScript::None),
         };
-        Some(Self { path, dialog })
+        Some(Self {
+            path,
+            dialog,
+            script,
+        })
+    }
+
+    /// 脚本要用的三样输入（只有对应的脚本才读）。
+    pub(super) fn script_input(&self) -> (String, String, String) {
+        let env = |key: &str| std::env::var(key).unwrap_or_default();
+        (
+            env("NYARL_SHOT_NAME"),
+            env("NYARL_SHOT_CODE"),
+            env("NYARL_SHOT_TEXT"),
+        )
     }
 }
 
@@ -80,6 +116,8 @@ pub(super) struct GuiApp {
     pub(super) input: String,
     pub(super) dialog: Option<Dialog>,
     pub(super) create_name: String,
+    /// 创建码（中继管理员签发；建房必需，同 TUI 创建房间弹窗收的那一串）
+    pub(super) create_code: String,
     pub(super) join_invite: String,
     pub(super) allow_public_endpoint: bool,
     /// `(code, message)`：非空就弹错误提示
@@ -97,6 +135,8 @@ pub(super) struct GuiApp {
     shot: Option<ShotPlan>,
     shot_requested: bool,
     shot_done: Arc<AtomicBool>,
+    /// 截图前的动作只做一次
+    shot_script_ran: bool,
 }
 
 impl GuiApp {
@@ -110,6 +150,7 @@ impl GuiApp {
             input: String::new(),
             dialog: None,
             create_name: String::new(),
+            create_code: String::new(),
             join_invite: String::new(),
             allow_public_endpoint: false,
             error: None,
@@ -122,6 +163,7 @@ impl GuiApp {
             shot: None,
             shot_requested: false,
             shot_done: Arc::new(AtomicBool::new(false)),
+            shot_script_ran: false,
         };
         for evt in app.backend.poll() {
             app.apply_evt(evt);
@@ -155,6 +197,7 @@ impl GuiApp {
                 mine,
             } => self.push_message(&room, &sender, &text, ts, mine),
             SemanticEvt::System { text } => self.push_system(&text),
+            SemanticEvt::Invite { room, code } => self.apply_invite(&room, &code),
             SemanticEvt::Error { code, message } => self.error = Some((code, message)),
             SemanticEvt::Done { id, ok, detail } => self.apply_cmd_result(id, ok, &detail),
         }
@@ -231,8 +274,19 @@ impl GuiApp {
             if DIALOG_COMMANDS.contains(&name) {
                 self.dialog = None;
             }
-            if name == "生成邀请码" {
-                self.invite_text = Some(detail.to_owned());
+            if name == "创建房间" {
+                // daemon 回的是房间 id hex：建成后直接切过去，房间列表里的新房间就是当前房间
+                let room_id = detail.trim().to_owned();
+                if is_room_id(&room_id) {
+                    self.current_room = Some(room_id);
+                }
+                let room_name = self.create_name.trim().to_owned();
+                self.create_name.clear();
+                self.create_code.clear();
+                if !room_name.is_empty() {
+                    self.push_system(&format!("房间「{room_name}」已创建，把邀请码发给对方就能进来"));
+                }
+                return;
             }
             if !detail.is_empty() {
                 self.push_system(&format!("{name}：{detail}"));
@@ -259,6 +313,17 @@ impl GuiApp {
         for evt in self.backend.poll() {
             self.apply_evt(evt);
         }
+    }
+
+    /// 邀请码就到：填进可复制框，并把界面切到码所属的房间。
+    ///
+    /// 码是完整原文（含 `#` 后的一次性加入凭据），不做截断：换行与空格会把码拆裱。
+    fn apply_invite(&mut self, room: &str, code: &str) {
+        self.invite_text = Some(code.trim().to_owned());
+        if !room.is_empty() {
+            self.current_room = Some(room.to_owned());
+        }
+        self.push_system(&format!("邀请码已生成（房间 {}）", short_room(room)));
     }
 
     /// 把输入框里的文字发出去（房间按当前选中的）。
@@ -289,14 +354,23 @@ impl GuiApp {
     }
 
     /// 「创建房间」弹窗的确定。
+    ///
+    /// 房间名与创建码一起下发：建房要中继签发的创建码（`DevelopmentRoomCreateCapability`），
+    /// 本机造不出来。码留空也发（daemon 会回一条清楚的 `unsupported`），错误弹窗里直接看得到。
     pub(super) fn create_room_submit(&mut self) {
         let name = self.create_name.trim().to_owned();
         if name.is_empty() {
             self.error = Some(("no_room".to_owned(), "房间名不能为空".to_owned()));
             return;
         }
-        self.create_name.clear();
-        self.dispatch("创建房间", SemanticCmd::CreateRoom { name });
+        let code = self.create_code.trim().to_owned();
+        self.dispatch(
+            "创建房间",
+            SemanticCmd::CreateRoom {
+                name,
+                create_code: (!code.is_empty()).then_some(code),
+            },
+        );
     }
 
     /// 「加入房间」弹窗的确定。
@@ -378,6 +452,7 @@ impl GuiApp {
         }
         if out.create_room.clicked() {
             self.create_name.clear();
+            self.create_code.clear();
             self.dialog = Some(Dialog::CreateRoom);
         }
         if out.generate_invite.clicked() {
@@ -403,6 +478,71 @@ impl GuiApp {
         !self.state.peer_id.is_empty() || !self.state.rooms.is_empty()
     }
 
+    /// 截图前的动作：到第 `SHOT_FRAME` 帧、后端已经连上就做一次。
+    ///
+    /// 走的是界面自己的方法（`create_room_submit` / `generate_invite` / `send_input`），
+    /// 与鼠标点出来的效果一模一样，只是没有人去点。
+    fn run_shot_script(&mut self) {
+        let Some(plan) = self.shot.clone() else {
+            return;
+        };
+        if self.shot_script_ran || plan.script == ShotScript::None {
+            return;
+        }
+        if self.frames < SHOT_FRAME || !self.has_backend_data() {
+            return;
+        }
+        let (name, code, text) = plan.script_input();
+        // 邀请码 / 发消息都要先站到指定房间里（等于在左侧列表里点一下）。
+        // 房间还没进列表就等下一帧：首帧的状态可能还不带房间（daemon 懒加载）。
+        if !name.is_empty() {
+            let Some(id) = self
+                .state
+                .rooms
+                .iter()
+                .find(|info| info.name == name)
+                .map(|info| info.id.clone())
+            else {
+                return;
+            };
+            self.select_room(&id);
+        }
+        self.shot_script_ran = true;
+        match plan.script {
+            ShotScript::Create => {
+                self.create_name = name;
+                self.create_code = code;
+                self.create_room_submit();
+            }
+            ShotScript::Invite => self.generate_invite(),
+            ShotScript::Send => {
+                self.input = text;
+                self.send_input();
+            }
+            ShotScript::None => {}
+        }
+    }
+
+    /// 这个脚本要的东西到齐了没（没到就不截，等下一帧）。
+    fn shot_script_ready(&self, plan: &ShotPlan) -> bool {
+        match plan.script {
+            ShotScript::None => true,
+            ShotScript::Create => {
+                let (name, _, _) = plan.script_input();
+                self.current_room.is_some()
+                    && self.state.rooms.iter().any(|info| info.name == name)
+                    && self.error.is_none()
+            }
+            ShotScript::Invite => self.invite_text.is_some() && self.error.is_none(),
+            ShotScript::Send => {
+                let (_, _, text) = plan.script_input();
+                self.current_transcript().iter().any(|line| {
+                    matches!(line, ChatLine::Mine { text: sent, .. } if sent.trim() == text.trim())
+                })
+            }
+        }
+    }
+
     pub(super) fn status_anchor(&self) -> &'static str {
         anchor_label(&self.state.anchor)
     }
@@ -414,8 +554,9 @@ impl GuiApp {
         if self.frames < SHOT_FRAME || self.shot_requested {
             return;
         }
-        // 真后端的数据是异步来的：等一会儿再截，否则截到的是空界面
-        if self.frames < SHOT_FRAME + SHOT_WAIT_FRAMES && !self.has_backend_data() {
+        // 真后端的数据是异步来的：等一会儿再截，否则截到的是空界面。
+        // 带动作的脚本还要等命令的回车（房间出现在列表里 / 邀请码到手 / 自己那条消息进列表）。
+        if self.frames < SHOT_FRAME + SHOT_WAIT_FRAMES && !self.shot_script_ready(&plan) {
             return;
         }
         self.shot_requested = true;
@@ -441,6 +582,7 @@ impl eframe::App for GuiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frames += 1;
         self.drain_backend();
+        self.run_shot_script();
         self.frame(ui);
 
         let ctx = ui.ctx().clone();
@@ -456,6 +598,16 @@ impl eframe::App for GuiApp {
             ctx.request_repaint_after(Duration::from_millis(25));
         }
     }
+}
+
+/// 房间 id 的 hex：64 位十六进制才算一个真房间号（`Done.detail` 里就这一串）。
+fn is_room_id(text: &str) -> bool {
+    text.len() == 64 && text.chars().all(|ch| ch.is_ascii_hexdigit())
+}
+
+/// 房间号只显示前 8 位（与房间列表一致）。
+fn short_room(room: &str) -> String {
+    room.chars().take(8).collect()
 }
 
 /// 没有可用身份时的提示：写清要在哪个数据根、用什么命令补一次口令。
@@ -488,7 +640,13 @@ mod tests {
                 .any(|evt| matches!(evt, SemanticEvt::Ready { .. })),
             "第一次 poll 没有 Ready: {greeting:?}"
         );
-        let evts = backend.dispatch(7, SemanticCmd::CreateRoom { name: "测试".to_owned() });
+        let evts = backend.dispatch(
+            7,
+            SemanticCmd::CreateRoom {
+                name: "测试".to_owned(),
+                create_code: Some("nyarl-room-create:fake".to_owned()),
+            },
+        );
         assert!(
             evts.iter().any(
                 |evt| matches!(evt, SemanticEvt::Done { id, ok, .. } if *id == 7 && *ok)
@@ -577,13 +735,34 @@ mod tests {
     }
 
     #[test]
-    fn successful_dialog_command_closes_the_dialog() {
+    fn create_room_without_code_reports_what_is_missing() {
         let mut app = GuiApp::new(Box::new(FakeBackend::new()));
         app.dialog = Some(Dialog::CreateRoom);
         app.create_name = "新房间".to_owned();
         app.create_room_submit();
+        let (code, message) = app.error.clone().expect("没创建码要有错误提示");
+        assert_eq!(code, "unsupported", "{message}");
+        assert_eq!(app.dialog, Some(Dialog::CreateRoom), "失败时弹窗不关");
+        assert_eq!(app.create_name, "新房间", "失败后不能把已经填好的房间名清掉");
+    }
+
+    #[test]
+    fn successful_dialog_command_closes_the_dialog() {
+        let mut app = GuiApp::new(Box::new(FakeBackend::new()));
+        app.dialog = Some(Dialog::CreateRoom);
+        app.create_name = "新房间".to_owned();
+        app.create_code = "nyarl-room-create:fake".to_owned();
+        app.create_room_submit();
         assert!(app.dialog.is_none(), "创建成功后应关掉弹窗");
         assert!(app.error.is_none(), "没有失败不该有错误提示");
+        let new_room = app
+            .state
+            .rooms
+            .iter()
+            .find(|room| room.name == "新房间")
+            .map(|room| room.id.clone())
+            .expect("State 里要有新房间");
+        assert_eq!(app.current_room.as_deref(), Some(new_room.as_str()), "建成后要切到新房间");
         assert!(app
             .current_transcript()
             .iter()
@@ -606,8 +785,17 @@ mod tests {
     fn invite_result_lands_in_the_copyable_box() {
         let mut app = GuiApp::new(Box::new(FakeBackend::new()));
         app.generate_invite();
-        let text = app.invite_text.clone().expect("生成邀请码后要有可复制文本");
-        assert!(text.starts_with("邀请码 "), "{text}");
+        assert!(app.invite_text.is_none(), "码要等 Invite 事件，Done 不直接给码");
+        app.apply_evt(SemanticEvt::Invite {
+            room: "3f9a2c81".to_owned(),
+            code: "nyarl-room-invite:abc#def".to_owned(),
+        });
+        assert_eq!(
+            app.invite_text.as_deref(),
+            Some("nyarl-room-invite:abc#def"),
+            "邀请码原文要整串进可复制框"
+        );
+        assert_eq!(app.current_room.as_deref(), Some("3f9a2c81"), "切到码所属的房间");
     }
 
     #[test]

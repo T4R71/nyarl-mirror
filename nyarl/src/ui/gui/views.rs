@@ -268,6 +268,18 @@ fn dialogs(ctx: &egui::Context, app: &mut GuiApp) {
                             .hint_text("例如：老地方")
                             .desired_width(260.0),
                     );
+                    ui.add_space(6.0);
+                    ui.label("创建码（中继管理员签发，同 /createroom 收的那串）");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.create_code)
+                            .hint_text("粘贴 nyarl-room-create: 开头的整串")
+                            .desired_width(420.0),
+                    );
+                    ui.label(
+                        egui::RichText::new("建房要中继签发的创建码；没有它建不了房，加入房间用邀请码")
+                            .small()
+                            .color(MUTED_COLOR),
+                    );
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         submit = ui.button("创建").clicked();
@@ -368,10 +380,10 @@ fn dialogs(ctx: &egui::Context, app: &mut GuiApp) {
     }
 }
 
-/// 生成邀请码的结果框：内容来自 daemon 的 `Done.detail`，可选中、可一键复制。
+/// 生成邀请码的结果框：内容来自 daemon 的 `SemanticEvt::Invite`，可选中、可一键复制。
 ///
-/// 当前语义通道只能把「生成邀请码的结果」当文本返回（完整邀请码在 daemon 的剪贴板队列里，
-/// 契约里还没有对应事件），所以这里只展示 daemon 实际给的那段文字。
+/// 里面是邀请码全文（含 `#` 后的一次性加入凭据），整个发出去就能加入：
+/// 不截断、不改写，否则对方粘贴的码验不过。
 fn invite_box(app: &mut GuiApp, ui: &mut egui::Ui) {
     let Some(code) = app.invite_text.clone() else {
         return;
