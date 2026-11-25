@@ -13,9 +13,37 @@ pub struct HandshakeResult {
     pub our_ratchet_sk: Zeroizing<[u8; 32]>,
     pub our_ratchet_pk: [u8; 32],
     pub peer_ratchet_pk: [u8; 32],
+    /// v4 会话 KEM 私钥种子（64 字节，`Zeroizing`）。
+    ///
+    /// 只有 responder 有值：由 prekey 解出的 PQ 共享密钥派生，再掺入本地 CSPRNG，
+    /// 因此 prekey 私钥泄露也重建不出任何一代会话私钥。initiator 为空。
+    ///
+    /// 字段名沿用旧名只是为了让调用方（`network/node`）不改签名；含义已经不再是
+    /// 「prekey 私钥」。
     pub our_pq_dk: Zeroizing<Vec<u8>>,
+    /// 恒为空：会话 KEM 公钥改为帧内带内传递（initiator 收到 responder 的第一帧才知道）。
+    /// 非空值在 `RatchetState::initialize_pq` 处会被拒绝。
     pub peer_pq_pk: Vec<u8>,
     pub initial_message: Vec<u8>,
+}
+
+/// 会话 KEM 私钥种子的派生标签（prekey 解出的 PQ 共享密钥 + 本地随机数 → 64 字节种子）
+const SESSION_KEM_SEED_LABEL: &[u8] = b"nyarl-session-kem-seed-v4";
+
+/// 从 prekey 解出的 PQ 共享密钥派生本轮会话的 KEM 私钥种子
+///
+/// 掺入 32 字节本地随机数：派生结果与 prekey 私钥**不可**由第三方重建（包括 prekey 被泄后的
+/// 攻击者），做到「prekey 私钥不参与后续任何一代的解封」。
+fn derive_session_kem_seed(pq_shared_secret: &[u8]) -> Result<Zeroizing<Vec<u8>>, PqcError> {
+    use rand::RngCore as _;
+    let mut nonce = [0u8; 32];
+    rand::rng().fill_bytes(&mut nonce);
+    let mut info = Vec::with_capacity(SESSION_KEM_SEED_LABEL.len() + nonce.len());
+    info.extend_from_slice(SESSION_KEM_SEED_LABEL);
+    info.extend_from_slice(&nonce);
+    let seed = crate::crypto::kdf::hkdf_expand(pq_shared_secret, &info, 64)?;
+    nonce.fill(0);
+    Ok(seed)
 }
 
 /// # 错误
@@ -67,9 +95,9 @@ pub fn initiate_handshake(
 
     let our_ratchet_sk = crate::crypto::random_x25519_scalar();
     let our_ratchet_pk = crate::crypto::x25519_pk_from_sk(&our_ratchet_sk);
-    let (our_pq_dk, our_pq_pk) = crate::crypto::pq_kem::pq_generate_keypair()?;
-    let our_pq_pk_len = u16::try_from(our_pq_pk.len())
-        .map_err(|_e| PqcError::Handshake("ratchet PQ public key too large".into()))?;
+    // v4：发起方不持有会话 KEM 私钥，也不在握手消息里携带任何 KEM 公钥。
+    // 会话 KEM 公钥由 responder 在第一条帧里带内通告。
+    let our_pq_pk_len = 0_u16;
 
     // Signed payload includes both classical and PQ ratchet public keys.
     let identity_pk_bytes = our_identity.verifying_key.as_bytes();
@@ -82,11 +110,10 @@ pub fn initiate_handshake(
     sig_payload.extend_from_slice(ct_kem.as_slice());
     sig_payload.extend_from_slice(&our_ratchet_pk);
     sig_payload.extend_from_slice(&our_pq_pk_len.to_le_bytes());
-    sig_payload.extend_from_slice(&our_pq_pk);
     let signature = our_identity.sign(&sig_payload);
 
     // [identity_pk:32][eph_pk:32][prekey_id:4][ct_kem_len:2][ct_kem:N]
-    // [ratchet_pk:32][ratchet_pq_pk_len:2][ratchet_pq_pk:N][sig_len:2][signature:64]
+    // [ratchet_pk:32][ratchet_pq_pk_len:2=0][sig_len:2][signature:64]
     let mut initial_message = Vec::new();
     initial_message.extend_from_slice(identity_pk_bytes);
     initial_message.extend_from_slice(&eph_pk.to_bytes());
@@ -95,7 +122,6 @@ pub fn initiate_handshake(
     initial_message.extend_from_slice(ct_kem.as_slice());
     initial_message.extend_from_slice(&our_ratchet_pk);
     initial_message.extend_from_slice(&our_pq_pk_len.to_le_bytes());
-    initial_message.extend_from_slice(&our_pq_pk);
     let sig_bytes = signature.to_bytes();
     initial_message.extend_from_slice(&u16::try_from(sig_bytes.len()).unwrap_or(0).to_le_bytes());
     initial_message.extend_from_slice(&sig_bytes);
@@ -109,8 +135,9 @@ pub fn initiate_handshake(
         our_ratchet_sk,
         our_ratchet_pk,
         peer_ratchet_pk: [0u8; 32],
-        our_pq_dk,
-        peer_pq_pk: bundle.mlkem_public.clone(),
+        // v4：发起方不持有会话 KEM 私钥，会话 KEM 公钥由 responder 带内通告。
+        our_pq_dk: Zeroizing::new(Vec::new()),
+        peer_pq_pk: Vec::new(),
         initial_message,
     })
 }
@@ -191,8 +218,9 @@ pub fn complete_handshake(
     let ct_kem_end = pos
         .checked_add(ct_kem_len)
         .ok_or_else(|| PqcError::Handshake("pos overflow".into()))?;
+    // v4 握手消息在 ct_kem 之后固定是：ratchet_pk:32 + pq_pk_len:2(=0) + sig_len:2 + sig:64
     if ct_kem_end
-        .checked_add(32 + 2 + 1 + 2 + 64)
+        .checked_add(32 + 2 + 2 + 64)
         .is_none_or(|total_end| total_end > handshake_msg.len())
     {
         return Err(PqcError::Handshake("incomplete handshake message".into()));
@@ -231,8 +259,13 @@ pub fn complete_handshake(
     pos = pos
         .checked_add(2)
         .ok_or_else(|| PqcError::Handshake("pos overflow".into()))?;
-    if peer_pq_pk_len == 0 {
-        return Err(PqcError::Handshake("empty ratchet PQ public key".into()));
+    if peer_pq_pk_len != 0 {
+        // v1 握手里这里是发起方的静态棘轮 KEM 公钥。本版本已取消该字段：
+        // 收到非零长度就是旧版对端，必须重新握手，不得回退到静态 KEM。
+        return Err(PqcError::Handshake(
+            "handshake carries a static ratchet KEM public key (v1 peer): re-handshake required"
+                .into(),
+        ));
     }
     let peer_pq_pk_end = pos
         .checked_add(peer_pq_pk_len)
@@ -315,6 +348,10 @@ pub fn complete_handshake(
     let our_ratchet_sk = crate::crypto::random_x25519_scalar();
     let our_ratchet_pk = crate::crypto::x25519_pk_from_sk(&our_ratchet_sk);
 
+    // v4：prekey 只用来解出 ss2（已进 root_0 派生），不再当会话 KEM 私钥用。
+    // 会话 KEM 私钥种子 = HKDF(ss2, label || 本地随机数)，与 prekey 彻底解耦。
+    let session_kem_seed = derive_session_kem_seed(&*ss2)?;
+
     Ok(HandshakeResult {
         root_key,
         chain_key,
@@ -322,8 +359,8 @@ pub fn complete_handshake(
         our_ratchet_sk,
         our_ratchet_pk,
         peer_ratchet_pk,
-        our_pq_dk: Zeroizing::new(prekey.mlkem_secret.as_slice().to_vec()),
-        peer_pq_pk,
+        our_pq_dk: session_kem_seed,
+        peer_pq_pk: Vec::new(),
         initial_message: Vec::new(),
     })
 }
@@ -362,10 +399,49 @@ mod tests {
         assert_eq!(*init_result.chain_key, *complete_result.chain_key);
         assert_eq!(init_result.role, RatchetRole::Initiator);
         assert_eq!(complete_result.role, RatchetRole::Responder);
-        assert_eq!(init_result.peer_pq_pk, prekey.mlkem_public);
-        assert!(!complete_result.peer_pq_pk.is_empty());
-        assert_eq!(init_result.our_pq_dk.len(), 64);
+        // v4：prekey 不再当会话 KEM 私钥；responder 拿到一个独立的 64 字节种子，
+        // initiator 不持有任何会话 KEM 私钥，公钥改为帧内带内通告。
+        assert!(init_result.our_pq_dk.is_empty());
+        assert!(init_result.peer_pq_pk.is_empty());
         assert_eq!(complete_result.our_pq_dk.len(), 64);
+        assert!(complete_result.peer_pq_pk.is_empty());
+        assert_ne!(
+            complete_result.our_pq_dk.as_slice(),
+            prekey.mlkem_secret.as_slice(),
+            "会话 KEM 私钥种子不得等于 prekey 私钥"
+        );
+    }
+
+    /// 旧版（v1）握手里带着发起方的静态棘轮 KEM 公钥：必须明确报错，不得静默接受。
+    #[test]
+    fn test_handshake_rejects_v1_static_ratchet_pq_key() {
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let mut pool = PreKeyPool::new(1).unwrap();
+        let (bundle, prekey) = pool.take_bundle(&bob).unwrap();
+        let init_result = initiate_handshake(&alice, &bob.verifying_key, &bundle).unwrap();
+
+        // 在 ratchet_pk 后面塞回一个 v1 的 PQ 公钥（长度 2 字节 + 1568 字节）
+        let msg = &init_result.initial_message;
+        let eph_pos = 32 + 32 + 4;
+        let ct_len = usize::from(u16::from_le_bytes(
+            msg.get(eph_pos..eph_pos + 2).unwrap().try_into().unwrap(),
+        ));
+        let ratchet_pk_pos = eph_pos + 2 + ct_len;
+        let pq_len_pos = ratchet_pk_pos + 32;
+        let mut forged = Vec::new();
+        forged.extend_from_slice(msg.get(..pq_len_pos).unwrap());
+        forged.extend_from_slice(&1568_u16.to_le_bytes());
+        forged.extend_from_slice(&vec![0x11u8; 1568]);
+        // 尾部 sig_len/signature 原样保留：解析顺序不变，但 pq 公钥非空会被拒。
+        let err = complete_handshake(&forged, &bob, &prekey, &alice.verifying_key)
+            .err()
+            .expect("v1 静态棘轮 KEM 公钥必须被拒绝");
+        let text = format!("{err}");
+        assert!(
+            text.contains("re-handshake") || text.contains("static ratchet KEM"),
+            "错误信息应明确要求重新握手，实际: {text}"
+        );
     }
 
     #[test]

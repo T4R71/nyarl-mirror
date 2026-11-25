@@ -84,7 +84,21 @@ pub(super) async fn spawn_bidirectional_from_boxed(
                             Ok(now_ms) => {
                                 match announce::accept(&peer_pk, body, now_ms) {
                                     Ok(accepted) => {
-                                        let endpoints = announce::bound_endpoints(&accepted, &peer_pk);
+                                        let bound = announce::bound_endpoints(&accepted, &peer_pk);
+                                        // 接收侧策略：公网地址默认不接受（本地未显式允许时直接丢弃并计数）
+                                        let (endpoints, ignored_public) = announce::filter_received(
+                                            &bound,
+                                            crate::store::config::allow_public_endpoint(),
+                                        );
+                                        if ignored_public > 0 {
+                                            _ = tx.send(NetEvent::Info(format!(
+                                                "忽略来自 {pid} 的 {ignored_public} 条公网地址通告（本机未开启 allow_public_endpoint）"
+                                            )));
+                                        }
+                                        if endpoints.is_empty() {
+                                            eprintln!("[Net] 对端 {pid} 的地址通告没有可用地址，已忽略");
+                                            continue;
+                                        }
                                         match book.lock().insert(&pid, endpoints.clone()) {
                                             Ok(kept) => {
                                                 _ = tx.send(NetEvent::AddressAnnounceRx {
