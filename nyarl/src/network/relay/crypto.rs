@@ -999,7 +999,7 @@ const AUTH_SIGNATURE_LEN: usize = 64;
 
 /// 认证握手绑定的通道：manager 连接与某个房间子进程连接不可互换。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RelayChannel {
+pub enum RelayChannel {
     Manager,
     Room([u8; 32]),
     /// 信箱链：与 manager / 任何房间连接不可互换，标签存取只能在这条链上做。

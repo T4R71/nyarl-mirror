@@ -42,7 +42,7 @@ macro_rules! test {
 
 use crate::process::{nyarl_bin_path, open_relay_db, CMD_ROOM_JOIN, STATUS_ERR, STATUS_OK};
 use crate::relay::{
-    ecdh_handshake, file_delete, file_download, file_list, file_resume, file_upload_data,
+    DriverLink, file_delete, file_download, file_list, file_resume, file_upload_data,
     file_upload_done, file_upload_init, generate_identity, invite_gen, recv_frame, recv_raw_msg,
     register_create_capability, registered_create_capability, relay_create_room,
     relay_create_room_with_config, relay_query_room, room_create, room_join, room_send_msg,
@@ -51,6 +51,7 @@ use crate::relay::{
 use blake2::Digest;
 use nyarl::format::{format_room_create_code, format_room_invite_code, parse_room_invite};
 use nyarl::network::tls::{connect_tls_pinned, Fingerprint, FingerprintSet, TlsCertIdentity};
+use nyarl::network::relay::RelayChannel;
 use nyarl::room_protocol::{
     DevelopmentCreateCapabilityRecord, DevelopmentRoomCreateCapability,
     DevelopmentRoomGenesisCore, DevelopmentRoomInvite, DevelopmentRoomInviteCore,
@@ -293,7 +294,7 @@ async fn start_relay_with_token_values_and_env_impl(
     let fingerprint = read_relay_fingerprint(&dir)?;
     let relay_signing_public_key = ensure_relay_signing_key(&dir)?;
 
-    let conf_path = write_test_config(&dir, port, "relay-server")?;
+    let data_root = relay_data_root(&dir)?;
 
     let db_sub = format!("{dir}/relay-manager-data");
     let db = open_relay_db(&db_sub)?;
@@ -333,9 +334,13 @@ async fn start_relay_with_token_values_and_env_impl(
     let stderr =
         std::fs::File::create(&stderr_path).map_err(|e| format!("relay stderr log: {e}"))?;
     let mut command = std::process::Command::new(&bin);
+    // relay 不读 nyarl.conf，端口与数据根都走命令行。
     command
         .current_dir(&dir)
-        .env("NYARL_CONF", config_env_value(&conf_path))
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--data-root")
+        .arg(&data_root)
         .envs(env.iter().copied())
         .stdout(stdout)
         .stderr(stderr);
@@ -447,7 +452,8 @@ fn require_status_err(resp: &[u8], context: &str) -> Result<(), String> {
 }
 
 /// 连接中继管理进程 + ECDH 握手
-async fn relay_connect(port: u16) -> Result<(AnyStream, [u8; 32]), String> {
+/// 建 TLS pinned 连接。认证握手在第一条命令前完成（见 `DriverLink::ensure`）。
+async fn relay_connect(port: u16) -> Result<(AnyStream, DriverLink), String> {
     let fingerprint = relay_fingerprint_for_port(port)?;
     let tcp = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
         .await
@@ -455,9 +461,8 @@ async fn relay_connect(port: u16) -> Result<(AnyStream, [u8; 32]), String> {
     let tls = connect_tls_pinned(tcp, "127.0.0.1", Some(fingerprint))
         .await
         .map_err(|e| format!("tls connect pinned: {e}"))?;
-    let mut stream: AnyStream = Box::new(tls);
-    let key = ecdh_handshake(&mut stream).await?;
-    Ok((stream, key))
+    let stream: AnyStream = Box::new(tls);
+    Ok((stream, DriverLink::new(port)))
 }
 
 /// 生成随机创建码
@@ -491,10 +496,10 @@ fn sign_room_text(seed: &[u8; 32], peer_id: &[u8; 32], rid: &[u8; 32], text: &[u
 
 async fn expect_rejected_or_closed(
     stream: &mut dyn DriverStream,
-    key: &[u8; 32],
+    link: &DriverLink,
     context: &str,
 ) -> Result<(), String> {
-    match tokio::time::timeout(std::time::Duration::from_secs(2), recv_frame(stream, key)).await {
+    match tokio::time::timeout(std::time::Duration::from_secs(2), recv_frame(stream, link)).await {
         Ok(Ok(resp)) if resp.first() == Some(&STATUS_OK) => {
             Err(format!("{context}: request unexpectedly accepted"))
         }
@@ -518,24 +523,13 @@ fn alloc_port() -> u16 {
     p
 }
 
-fn write_test_config(dir: &str, port: u16, mode: &str) -> Result<std::path::PathBuf, String> {
-    let path = std::path::Path::new(dir).join("nyarl.conf");
-    let config = serde_json::json!({
-        "port": port,
-        "mode": mode,
-        "compression": true,
-        "compression_level": 7,
-        "lang": "zh",
-        "download_dir": "downloads",
-        "storage_dir": "vault"
-    });
-    let data = serde_json::to_vec_pretty(&config).map_err(|e| format!("json conf: {e}"))?;
-    std::fs::write(&path, data).map_err(|e| format!("write conf: {e}"))?;
-    std::fs::canonicalize(&path).map_err(|e| format!("canonicalize conf: {e}"))
-}
-
-fn config_env_value(path: &std::path::Path) -> String {
-    path.to_string_lossy().to_string()
+/// relay 进程的数据根：用绝对路径显式传给它，避免它把相对路径再拼到自己的 CWD 上。
+fn relay_data_root(dir: &str) -> Result<String, String> {
+    std::path::absolute(dir)
+        .map_err(|e| format!("absolute data root: {e}"))?
+        .to_str()
+        .map(std::string::ToString::to_string)
+        .ok_or_else(|| "data root path is not valid utf-8".to_owned())
 }
 
 pub mod a_startup {
@@ -548,12 +542,15 @@ pub mod a_startup {
             let dir = format!("tmp_startup_{port}");
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
-            let conf_path = write_test_config(&dir, port, "relay-server")?;
+            let data_root = relay_data_root(&dir)?;
 
             let bin = crate::process::nyarl_bin_path();
             let mut child = std::process::Command::new(&bin)
                 .current_dir(&dir)
-                .env("NYARL_CONF", config_env_value(&conf_path))
+                .arg("--port")
+                .arg(port.to_string())
+                .arg("--data-root")
+                .arg(&data_root)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
@@ -626,13 +623,15 @@ pub mod c_relay_manager {
             let _relay = start_relay(alloc_port(), &[token]).await?;
             Ok::<_, String>(())
         });
-        test!(results, "C2 ECDH 握手成功", async {
+        test!(results, "C2 认证握手成功（管理端）", async {
             let port = alloc_port();
             let token = gen_token();
             let _relay = start_relay(port, &[token]).await?;
-            let (_stream, key) = relay_connect(port).await?;
-            if key.iter().all(|&b| b == 0) {
-                return Err("key is all zeros".into());
+            let (mut stream, link) = relay_connect(port).await?;
+            let (seed, _pk) = generate_identity();
+            link.ensure(&mut stream, &seed, RelayChannel::Manager).await?;
+            if !link.established().await {
+                return Err("认证握手未完成".into());
             }
             Ok::<_, String>(())
         });
@@ -1302,7 +1301,7 @@ pub mod d_room_process {
 
             // Bob 收
             let recvd =
-                tokio::time::timeout(std::time::Duration::from_secs(3), recv_raw_msg(&mut sb))
+                tokio::time::timeout(std::time::Duration::from_secs(3), recv_raw_msg(&mut sb, &kb))
                     .await
                     .map_err(|_| "recv timeout")?
                     .map_err(|e| format!("recv: {e}"))?;
@@ -1355,10 +1354,10 @@ pub mod d_room_process {
             }
 
             // Bob 收两条，确认顺序
-            let r1 = recv_raw_msg(&mut sb)
+            let r1 = recv_raw_msg(&mut sb, &kb)
                 .await
                 .map_err(|e| format!("recv1: {e}"))?;
-            let r2 = recv_raw_msg(&mut sb)
+            let r2 = recv_raw_msg(&mut sb, &kb)
                 .await
                 .map_err(|e| format!("recv2: {e}"))?;
             if r1 != b"first" {
@@ -1666,10 +1665,10 @@ pub mod d_room_process {
             drop((sm, km));
 
             // Bob 和 Charlie 各自接收
-            let rb = recv_raw_msg(&mut sb)
+            let rb = recv_raw_msg(&mut sb, &kb)
                 .await
                 .map_err(|e| format!("bob recv: {e}"))?;
-            let rc = recv_raw_msg(&mut sc)
+            let rc = recv_raw_msg(&mut sc, &kc)
                 .await
                 .map_err(|e| format!("charlie recv: {e}"))?;
             if rb != b"broadcast" {
@@ -2147,7 +2146,7 @@ pub mod f_network {
             // Bob 不应该收到
             match tokio::time::timeout(
                 std::time::Duration::from_millis(500),
-                recv_raw_msg(&mut sb_listen),
+                recv_raw_msg(&mut sb_listen, &kb_listen),
             )
             .await
             {
@@ -2207,10 +2206,10 @@ pub mod f_network {
             room_send_msg(&mut sm, &km, &a_pid, &rid, &sig, text).await?;
             drop((sm, km));
 
-            let r1 = recv_raw_msg(&mut sb)
+            let r1 = recv_raw_msg(&mut sb, &kb)
                 .await
                 .map_err(|e| format!("bob: {e}"))?;
-            let r2 = recv_raw_msg(&mut sc)
+            let r2 = recv_raw_msg(&mut sc, &kc)
                 .await
                 .map_err(|e| format!("charlie: {e}"))?;
             if r1 != b"broadcast_msg" {
@@ -2305,7 +2304,7 @@ pub mod f_network {
             // Bob 收 5 条
             for i in 0..5 {
                 let r =
-                    tokio::time::timeout(std::time::Duration::from_secs(2), recv_raw_msg(&mut sb))
+                    tokio::time::timeout(std::time::Duration::from_secs(2), recv_raw_msg(&mut sb, &kb))
                         .await
                         .map_err(|_| format!("recv timeout #{i}"))?
                         .map_err(|e| format!("recv: {e}"))?;
@@ -2361,7 +2360,7 @@ pub mod f_network {
             }
 
             // Bob 仍应收到
-            let r = recv_raw_msg(&mut sb)
+            let r = recv_raw_msg(&mut sb, &kb)
                 .await
                 .map_err(|e| format!("bob recv: {e}"))?;
             if r != b"fire_and_forget" {
@@ -2530,7 +2529,7 @@ pub mod f_network {
                 return Err(format!("ack={:02x}", ack));
             }
 
-            let r = recv_raw_msg(&mut sb)
+            let r = recv_raw_msg(&mut sb, &kb)
                 .await
                 .map_err(|e| format!("bob: {e}"))?;
             if r.len() != 8192 {
@@ -2611,10 +2610,10 @@ pub mod f_network {
             drop((sm2, km2));
 
             // Bob 收 room1_msg, Dave 收 room2_msg
-            let r1 = recv_raw_msg(&mut sb_listen)
+            let r1 = recv_raw_msg(&mut sb_listen, &kb_listen)
                 .await
                 .map_err(|e| format!("bob: {e}"))?;
-            let r2 = recv_raw_msg(&mut sd_listen)
+            let r2 = recv_raw_msg(&mut sd_listen, &kd_listen)
                 .await
                 .map_err(|e| format!("dave: {e}"))?;
             if r1 != b"room1_msg" {
@@ -2681,9 +2680,11 @@ pub mod g_concurrency {
             let mut tasks = Vec::new();
             for _ in 0..30 {
                 tasks.push(tokio::spawn(async move {
-                    let (_stream, key) = relay_connect(port).await?;
-                    if key.iter().all(|&b| b == 0) {
-                        return Err("transport key is all-zero".to_string());
+                    let (mut stream, link) = relay_connect(port).await?;
+                    let (seed, _pk) = generate_identity();
+                    link.ensure(&mut stream, &seed, RelayChannel::Manager).await?;
+                    if !link.established().await {
+                        return Err("认证握手未完成".to_string());
                     }
                     Ok::<_, String>(())
                 }));
@@ -2738,7 +2739,7 @@ pub mod g_concurrency {
             for _ in 0..20 {
                 let msg = tokio::time::timeout(
                     std::time::Duration::from_secs(5),
-                    recv_raw_msg(&mut bob_stream),
+                    recv_raw_msg(&mut bob_stream, &bob_key),
                 )
                 .await
                 .map_err(|_| "recv timeout".to_string())?
@@ -3841,9 +3842,11 @@ pub mod p_performance {
             let mut tasks = Vec::new();
             for _ in 0..20 {
                 tasks.push(tokio::spawn(async move {
-                    let (_stream, key) = relay_connect(port).await?;
-                    if key.iter().all(|&b| b == 0) {
-                        return Err("all-zero transport key".to_string());
+                    let (mut stream, link) = relay_connect(port).await?;
+                    let (seed, _pk) = generate_identity();
+                    link.ensure(&mut stream, &seed, RelayChannel::Manager).await?;
+                    if !link.established().await {
+                        return Err("认证握手未完成".to_string());
                     }
                     Ok::<_, String>(())
                 }));
@@ -4463,13 +4466,15 @@ pub mod k_security_codes_tls {
             Ok::<_, String>(())
         });
 
-        test!(results, "K5 relay 启动后 TLS 管理端握手成功", async {
+        test!(results, "K5 relay 启动后 TLS+认证握手成功", async {
             let port = alloc_port();
             let token = gen_token();
             let _relay = start_relay(port, &[token]).await?;
-            let (_stream, key) = relay_connect(port).await?;
-            if key.iter().all(|&b| b == 0) {
-                return Err("transport key all zeros".into());
+            let (mut stream, link) = relay_connect(port).await?;
+            let (seed, _pk) = generate_identity();
+            link.ensure(&mut stream, &seed, RelayChannel::Manager).await?;
+            if !link.established().await {
+                return Err("认证握手未完成".into());
             }
             Ok::<_, String>(())
         });

@@ -1,13 +1,12 @@
 //! 中继协议操作 — 对齐 nyarl 真实传输协议
 
 use blake2::Digest;
-use dryoc::dryocbox::NewByteArray;
-use dryoc::dryocsecretbox::{DryocSecretBox, Key, Nonce};
 use rand::RngCore;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use nyarl::network::relay::{relay_client_handshake, RelayChannel};
 use nyarl::room_protocol::{
     DevelopmentRoomCreateCapability, DevelopmentRoomGenesisCore,
     SignedDevelopmentRoomGenesis,
@@ -19,8 +18,6 @@ use crate::process::{
     CMD_INVITE_REVOKE, CMD_ROOM_CREATE, CMD_ROOM_JOIN, CMD_ROOM_MSG, STATUS_ERR, STATUS_NOT_FOUND,
     STATUS_OK,
 };
-
-const MAX_FRAME: usize = 1_048_576;
 
 static SEEDS_BY_PK: OnceLock<Mutex<HashMap<[u8; 32], [u8; 32]>>> = OnceLock::new();
 static SEEDS_BY_PEER_ID: OnceLock<Mutex<HashMap<[u8; 32], [u8; 32]>>> = OnceLock::new();
@@ -184,116 +181,114 @@ pub fn sign_relay_command(seed: &[u8; 32], cmd: u8, parts: &[&[u8]]) -> [u8; 64]
     sign_command(seed, cmd, parts)
 }
 
-/// ECDH + 派生传输密钥
-pub async fn ecdh_handshake(stream: &mut dyn DriverStream) -> Result<[u8; 32], String> {
-    let eph_sk = x25519_dalek::EphemeralSecret::random_from_rng(rand_core::OsRng);
-    let eph_pk = x25519_dalek::PublicKey::from(&eph_sk);
+/// relay 长期签名身份的固定种子：driver 在启动中继前把它写进数据目录，
+/// 中继据此生成长期 Ed25519 身份，driver 用它作为信任锚。
+pub const RELAY_SIGNING_SEED: [u8; 32] = [0x5a; 32];
 
-    // 中继管理进程、房间子进程都是首先生成公钥发送，所以客户端先接收
-    let mut peer = [0u8; 32];
-    stream
-        .read_exact(&mut peer)
-        .await
-        .map_err(|e| format!("read pk: {e}"))?;
-    stream
-        .write_all(eph_pk.as_bytes())
-        .await
-        .map_err(|e| format!("write pk: {e}"))?;
-
-    let shared = eph_sk.diffie_hellman(&x25519_dalek::PublicKey::from(peer));
-
-    // 派生密钥: BLAKE2b(shared, "nyarl-transport-v1")[..32]
-    let mut hasher = blake2::Blake2b512::new();
-    hasher.update(shared.as_bytes());
-    hasher.update(b"nyarl-transport-v1");
-    let hash = hasher.finalize();
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&hash[..32]);
-
-    Ok(key)
+/// 信任锚：中继长期签名公钥。握手必需参数，没有默认值。
+#[must_use]
+pub fn relay_anchor() -> [u8; 32] {
+    ed25519_dalek::SigningKey::from_bytes(&RELAY_SIGNING_SEED)
+        .verifying_key()
+        .to_bytes()
 }
 
-/// 加密发送帧
-pub async fn send_frame(
-    stream: &mut dyn DriverStream,
-    key: &[u8; 32],
-    data: &[u8],
-) -> Result<(), String> {
-    let k = Key::from(*key);
-    let nonce = Nonce::generate();
-    let boxed = DryocSecretBox::encrypt_to_vecbox(data, &nonce, &k);
-    let ct = boxed.to_vec();
-
-    stream
-        .write_all(nonce.as_ref())
-        .await
-        .map_err(|e| format!("write nonce: {e}"))?;
-    let len = u32::try_from(ct.len()).map_err(|_| "frame too large".to_string())?;
-    stream
-        .write_all(&len.to_le_bytes())
-        .await
-        .map_err(|e| format!("write len: {e}"))?;
-    stream
-        .write_all(&ct)
-        .await
-        .map_err(|e| format!("write ct: {e}"))?;
-    Ok(())
+/// 一条到 relay 的连接：端口 + 握手后的帧通道（transport v2）。
+pub struct DriverLink {
+    port: u16,
+    channel: tokio::sync::Mutex<Option<std::sync::Arc<nyarl::network::transport::Channel>>>,
 }
 
-/// 接收解密帧
-pub async fn recv_frame(stream: &mut dyn DriverStream, key: &[u8; 32]) -> Result<Vec<u8>, String> {
-    let mut nonce_bytes = [0u8; 24];
-    stream
-        .read_exact(&mut nonce_bytes)
-        .await
-        .map_err(|e| format!("read nonce: {e}"))?;
-    let nonce = Nonce::from(nonce_bytes);
-
-    let mut len_bytes = [0u8; 4];
-    stream
-        .read_exact(&mut len_bytes)
-        .await
-        .map_err(|e| format!("read len: {e}"))?;
-    let ct_len = u32::from_le_bytes(len_bytes) as usize;
-    if ct_len > MAX_FRAME {
-        return Err(format!("frame too large: {ct_len}"));
+impl DriverLink {
+    #[must_use]
+    pub fn new(port: u16) -> Self {
+        Self {
+            port,
+            channel: tokio::sync::Mutex::new(None),
+        }
     }
 
-    let mut ct = vec![0u8; ct_len];
-    stream
-        .read_exact(&mut ct)
-        .await
-        .map_err(|e| format!("read ct: {e}"))?;
+    /// 这条连接上的认证握手是否已完成。
+    pub async fn established(&self) -> bool {
+        self.channel.lock().await.is_some()
+    }
 
-    let k = Key::from(*key);
-    let boxed = DryocSecretBox::from_bytes(&ct).map_err(|e| format!("from_bytes: {e}"))?;
-    boxed
-        .decrypt_to_vec(&nonce, &k)
-        .map_err(|e| format!("decrypt: {e}"))
+    /// 完成认证握手（每条连接一次；重复调用是空操作）。
+    ///
+    /// `seed` 必须是随后发命令的那份身份：中继把首帧里声称的 peer_id 绑到
+    /// 握手验过的长期公钥上，两者不一致会被拒。
+    pub async fn ensure(
+        &self,
+        stream: &mut dyn DriverStream,
+        seed: &[u8; 32],
+        channel: RelayChannel,
+    ) -> Result<(), String> {
+        let mut guard = self.channel.lock().await;
+        if guard.is_some() {
+            return Ok(());
+        }
+        let established = relay_client_handshake(stream, seed, channel, &relay_anchor())
+            .await
+            .map_err(|e| format!("认证握手失败（端口 {}）: {e}", self.port))?;
+        *guard = Some(std::sync::Arc::new(established));
+        Ok(())
+    }
+
+    /// 已握手的帧通道。没握手就发帧是驱动自己的错误，不能悄悄当成明文发出去。
+    async fn ready(
+        &self,
+        what: &str,
+    ) -> Result<std::sync::Arc<nyarl::network::transport::Channel>, String> {
+        self.channel.lock().await.clone().ok_or_else(|| {
+            format!("{what}: 端口 {} 的连接尚未完成认证握手", self.port)
+        })
+    }
+}
+
+/// 加密发送一帧（transport v2，与生产同一实现）。连接必须已完成认证握手。
+pub async fn send_frame(
+    stream: &mut dyn DriverStream,
+    link: &DriverLink,
+    data: &[u8],
+) -> Result<(), String> {
+    let tk = link.ready("发送帧").await?;
+    nyarl::network::transport::send(stream, &tk, data)
+        .await
+        .map_err(|e| format!("send frame: {e}"))
+}
+
+/// 接收并解密一帧（transport v2）。连接必须已完成认证握手。
+pub async fn recv_frame(stream: &mut dyn DriverStream, link: &DriverLink) -> Result<Vec<u8>, String> {
+    let tk = link.ready("接收帧").await?;
+    nyarl::network::transport::recv(stream, &tk)
+        .await
+        .map_err(|e| format!("recv frame: {e}"))
 }
 
 /// 创建房间（中继管理进程）
 pub async fn relay_create_room(
     stream: &mut dyn DriverStream,
-    key: &[u8; 32],
+    link: &DriverLink,
     my_id: &[u8; 32],
     room_id: &[u8; 32],
     identity_pk: &[u8; 32],
     create_token: &[u8; 16],
 ) -> Result<u16, String> {
-    relay_create_room_with_config(stream, key, my_id, room_id, identity_pk, create_token, &[]).await
+    relay_create_room_with_config(stream, link, my_id, room_id, identity_pk, create_token, &[]).await
 }
 
 /// 创建房间，并携带可选房间配置 JSON。
 pub async fn relay_create_room_with_config(
     stream: &mut dyn DriverStream,
-    key: &[u8; 32],
+    link: &DriverLink,
     my_id: &[u8; 32],
     room_id: &[u8; 32],
     identity_pk: &[u8; 32],
     create_token: &[u8; 16],
     config: &[u8],
 ) -> Result<u16, String> {
+    let seed = seed_for_pk(identity_pk)?;
+    link.ensure(stream, &seed, RelayChannel::Manager).await?;
     let capability = capability_for_token(create_token)?;
     let genesis = create_room_genesis(room_id, &capability)?;
     let capability_bytes = capability.encode()?;
@@ -335,8 +330,8 @@ pub async fn relay_create_room_with_config(
     payload.extend_from_slice(&config_len.to_le_bytes());
     payload.extend_from_slice(config);
 
-    send_frame(stream, key, &payload).await?;
-    let resp = recv_frame(stream, key).await?;
+    send_frame(stream, link, &payload).await?;
+    let resp = recv_frame(stream, link).await?;
 
     if resp.is_empty() || resp[0] != STATUS_OK {
         return Err(format!("create failed: {:02x?}", resp.first()));
@@ -350,12 +345,14 @@ pub async fn relay_create_room_with_config(
 /// 在 manager 已确认 ready 的房间端口完成第二阶段创建。
 pub async fn room_create(
     stream: &mut dyn DriverStream,
-    key: &[u8; 32],
+    link: &DriverLink,
     my_id: &[u8; 32],
     room_id: &[u8; 32],
     identity_pk: &[u8; 32],
     create_token: &[u8; 16],
 ) -> Result<u16, String> {
+    let seed = seed_for_pk(identity_pk)?;
+    link.ensure(stream, &seed, RelayChannel::Manager).await?;
     let capability = capability_for_token(create_token)?;
     let genesis = create_room_genesis(room_id, &capability)?;
     let capability_bytes = capability.encode()?;
@@ -393,8 +390,8 @@ pub async fn room_create(
     payload.extend_from_slice(&genesis_bytes);
     payload.extend_from_slice(&sig);
     payload.extend_from_slice(&0u16.to_le_bytes());
-    send_frame(stream, key, &payload).await?;
-    let resp = recv_frame(stream, key).await?;
+    send_frame(stream, link, &payload).await?;
+    let resp = recv_frame(stream, link).await?;
     if resp.first() != Some(&STATUS_OK) {
         return Err(format!("room create failed: {:02x?}", resp.first()));
     }
@@ -407,12 +404,14 @@ pub async fn room_create(
 /// 查询房间端口（中继管理进程 CMD_ROOM_JOIN）
 pub async fn relay_query_room(
     stream: &mut dyn DriverStream,
-    key: &[u8; 32],
+    link: &DriverLink,
     my_id: &[u8; 32],
     room_id: &[u8; 32],
     identity_pk: &[u8; 32],
     invite_token: &[u8; 16],
 ) -> Result<u16, String> {
+    let seed = seed_for_pk(identity_pk)?;
+    link.ensure(stream, &seed, RelayChannel::Manager).await?;
     let genesis_hash = genesis_hash_for_room(room_id)?;
     let seed = seed_for_pk(identity_pk)?;
     let sig = sign_command(
@@ -429,8 +428,8 @@ pub async fn relay_query_room(
     payload.extend_from_slice(&genesis_hash);
     payload.extend_from_slice(&sig);
 
-    send_frame(stream, key, &payload).await?;
-    let resp = recv_frame(stream, key).await?;
+    send_frame(stream, link, &payload).await?;
+    let resp = recv_frame(stream, link).await?;
 
     if resp.is_empty() || resp[0] != STATUS_OK {
         let code = resp.first().copied().unwrap_or(0xff);
@@ -449,12 +448,14 @@ pub async fn relay_query_room(
 /// 加入房间并返回历史条数
 pub async fn room_join(
     stream: &mut dyn DriverStream,
-    key: &[u8; 32],
+    link: &DriverLink,
     my_id: &[u8; 32],
     room_id: &[u8; 32],
     identity_pk: &[u8; 32],
     invite_token: &[u8; 16],
 ) -> Result<u16, String> {
+    let seed = seed_for_pk(identity_pk)?;
+    link.ensure(stream, &seed, RelayChannel::Room(*room_id)).await?;
     let genesis_hash = genesis_hash_for_room(room_id)?;
     let seed = seed_for_pk(identity_pk)?;
     let sig = sign_command(
@@ -471,8 +472,8 @@ pub async fn room_join(
     payload.extend_from_slice(&genesis_hash);
     payload.extend_from_slice(&sig);
 
-    send_frame(stream, key, &payload).await?;
-    let resp = recv_frame(stream, key).await?;
+    send_frame(stream, link, &payload).await?;
+    let resp = recv_frame(stream, link).await?;
 
     if resp.is_empty() || resp[0] != STATUS_OK {
         return Err(format!(
@@ -492,11 +493,13 @@ pub async fn room_join(
 /// 生成邀请码（房间子进程，两帧）
 pub async fn invite_gen(
     stream: &mut dyn DriverStream,
-    key: &[u8; 32],
+    link: &DriverLink,
     sender: &[u8; 32],
     room_id: &[u8; 32],
 ) -> Result<[u8; 16], String> {
-    send_frame(stream, key, &[CMD_INVITE_GEN]).await?;
+    let seed = seed_for_peer_id(sender)?;
+    link.ensure(stream, &seed, RelayChannel::Room(*room_id)).await?;
+    send_frame(stream, link, &[CMD_INVITE_GEN]).await?;
 
     let genesis_hash = genesis_hash_for_room(room_id)?;
     let seed = seed_for_peer_id(sender)?;
@@ -511,9 +514,9 @@ pub async fn invite_gen(
     payload.extend_from_slice(room_id);
     payload.extend_from_slice(&genesis_hash);
     payload.extend_from_slice(&sig);
-    send_frame(stream, key, &payload).await?;
+    send_frame(stream, link, &payload).await?;
 
-    let resp = recv_frame(stream, key).await?;
+    let resp = recv_frame(stream, link).await?;
     if resp.is_empty() || resp[0] != STATUS_OK {
         return Err(format!(
             "invite gen failed: {:02x}",
@@ -531,13 +534,15 @@ pub async fn invite_gen(
 /// 发送房间消息并收 ACK
 pub async fn room_send_msg(
     stream: &mut dyn DriverStream,
-    key: &[u8; 32],
+    link: &DriverLink,
     peer_id: &[u8; 32],
     room_id: &[u8; 32],
     sig: &[u8; 64],
     text: &[u8],
 ) -> Result<u8, String> {
-    send_frame(stream, key, &[CMD_ROOM_MSG]).await?;
+    let seed = seed_for_peer_id(peer_id)?;
+    link.ensure(stream, &seed, RelayChannel::Room(*room_id)).await?;
+    send_frame(stream, link, &[CMD_ROOM_MSG]).await?;
 
     let mut payload = Vec::new();
     payload.extend_from_slice(peer_id);
@@ -546,16 +551,16 @@ pub async fn room_send_msg(
     let dl = u32::try_from(text.len()).map_err(|_| "text too large")?;
     payload.extend_from_slice(&dl.to_le_bytes());
     payload.extend_from_slice(text);
-    send_frame(stream, key, &payload).await?;
+    send_frame(stream, link, &payload).await?;
 
-    let ack = recv_frame(stream, key).await?;
+    let ack = recv_frame(stream, link).await?;
     Ok(ack.first().copied().unwrap_or(0xff))
 }
 
 #[allow(clippy::too_many_arguments)]
 pub async fn file_upload_init(
     stream: &mut dyn DriverStream,
-    key: &[u8; 32],
+    link: &DriverLink,
     seed: &[u8; 32],
     sender: &[u8; 32],
     room_id: &[u8; 32],
@@ -567,6 +572,7 @@ pub async fn file_upload_init(
     wrapped_key: &[u8],
     root_hash: &[u8; 32],
 ) -> Result<u8, String> {
+    link.ensure(stream, seed, RelayChannel::Room(*room_id)).await?;
     let mut sig_data = Vec::new();
     sig_data.extend_from_slice(file_id);
     sig_data.extend_from_slice(room_id);
@@ -594,15 +600,15 @@ pub async fn file_upload_init(
     payload.push(32);
     payload.extend_from_slice(root_hash);
 
-    send_frame(stream, key, &payload).await?;
-    let resp = recv_frame(stream, key).await?;
+    send_frame(stream, link, &payload).await?;
+    let resp = recv_frame(stream, link).await?;
     Ok(resp.first().copied().unwrap_or(0xff))
 }
 
 #[allow(clippy::too_many_arguments)]
 pub async fn file_upload_data(
     stream: &mut dyn DriverStream,
-    key: &[u8; 32],
+    link: &DriverLink,
     seed: &[u8; 32],
     sender: &[u8; 32],
     room_id: &[u8; 32],
@@ -610,6 +616,7 @@ pub async fn file_upload_data(
     chunk_idx: u32,
     data: &[u8],
 ) -> Result<u8, String> {
+    link.ensure(stream, seed, RelayChannel::Room(*room_id)).await?;
     let chunk_idx_bytes = chunk_idx.to_le_bytes();
     let sig = sign_command(
         seed,
@@ -623,44 +630,46 @@ pub async fn file_upload_data(
     payload.extend_from_slice(&chunk_idx_bytes);
     payload.extend_from_slice(&sig);
     payload.extend_from_slice(data);
-    send_frame(stream, key, &payload).await?;
-    let resp = recv_frame(stream, key).await?;
+    send_frame(stream, link, &payload).await?;
+    let resp = recv_frame(stream, link).await?;
     Ok(resp.first().copied().unwrap_or(0xff))
 }
 
 pub async fn file_upload_done(
     stream: &mut dyn DriverStream,
-    key: &[u8; 32],
+    link: &DriverLink,
     seed: &[u8; 32],
     sender: &[u8; 32],
     room_id: &[u8; 32],
     file_id: &[u8; 16],
 ) -> Result<u8, String> {
+    link.ensure(stream, seed, RelayChannel::Room(*room_id)).await?;
     let sig = sign_command(seed, CMD_FILE_UPLOAD_DONE, &[sender, room_id, file_id]);
     let mut payload = vec![CMD_FILE_UPLOAD_DONE];
     payload.extend_from_slice(sender);
     payload.extend_from_slice(room_id);
     payload.extend_from_slice(file_id);
     payload.extend_from_slice(&sig);
-    send_frame(stream, key, &payload).await?;
-    let resp = recv_frame(stream, key).await?;
+    send_frame(stream, link, &payload).await?;
+    let resp = recv_frame(stream, link).await?;
     Ok(resp.first().copied().unwrap_or(0xff))
 }
 
 pub async fn file_list(
     stream: &mut dyn DriverStream,
-    key: &[u8; 32],
+    link: &DriverLink,
     seed: &[u8; 32],
     sender: &[u8; 32],
     room_id: &[u8; 32],
 ) -> Result<Vec<u8>, String> {
+    link.ensure(stream, seed, RelayChannel::Room(*room_id)).await?;
     let sig = sign_command(seed, CMD_FILE_LIST, &[sender, room_id]);
     let mut payload = vec![CMD_FILE_LIST];
     payload.extend_from_slice(sender);
     payload.extend_from_slice(room_id);
     payload.extend_from_slice(&sig);
-    send_frame(stream, key, &payload).await?;
-    let resp = recv_frame(stream, key).await?;
+    send_frame(stream, link, &payload).await?;
+    let resp = recv_frame(stream, link).await?;
     if resp.first() != Some(&STATUS_OK) || resp.len() < 5 {
         return Err(format!("list failed: {:02x?}", resp.first()));
     }
@@ -675,13 +684,14 @@ pub async fn file_list(
 
 pub async fn file_download(
     stream: &mut dyn DriverStream,
-    key: &[u8; 32],
+    link: &DriverLink,
     seed: &[u8; 32],
     sender: &[u8; 32],
     room_id: &[u8; 32],
     file_id: &[u8; 16],
     chunk_idx: u32,
 ) -> Result<Vec<u8>, String> {
+    link.ensure(stream, seed, RelayChannel::Room(*room_id)).await?;
     let chunk_idx_bytes = chunk_idx.to_le_bytes();
     let sig = sign_command(
         seed,
@@ -694,8 +704,8 @@ pub async fn file_download(
     payload.extend_from_slice(file_id);
     payload.extend_from_slice(&chunk_idx_bytes);
     payload.extend_from_slice(&sig);
-    send_frame(stream, key, &payload).await?;
-    let resp = recv_frame(stream, key).await?;
+    send_frame(stream, link, &payload).await?;
+    let resp = recv_frame(stream, link).await?;
     if resp.first() != Some(&STATUS_OK) {
         return Err(format!("download failed: {:02x?}", resp.first()));
     }
@@ -704,20 +714,21 @@ pub async fn file_download(
 
 pub async fn file_resume(
     stream: &mut dyn DriverStream,
-    key: &[u8; 32],
+    link: &DriverLink,
     seed: &[u8; 32],
     sender: &[u8; 32],
     room_id: &[u8; 32],
     file_id: &[u8; 16],
 ) -> Result<Vec<u32>, String> {
+    link.ensure(stream, seed, RelayChannel::Room(*room_id)).await?;
     let sig = sign_command(seed, CMD_FILE_RESUME, &[sender, room_id, file_id]);
     let mut payload = vec![CMD_FILE_RESUME];
     payload.extend_from_slice(sender);
     payload.extend_from_slice(room_id);
     payload.extend_from_slice(file_id);
     payload.extend_from_slice(&sig);
-    send_frame(stream, key, &payload).await?;
-    let resp = recv_frame(stream, key).await?;
+    send_frame(stream, link, &payload).await?;
+    let resp = recv_frame(stream, link).await?;
     if resp.first() != Some(&STATUS_OK) || resp.len() < 5 {
         return Err(format!("resume failed: {:02x?}", resp.first()));
     }
@@ -743,12 +754,13 @@ pub async fn file_resume(
 
 pub async fn file_delete(
     stream: &mut dyn DriverStream,
-    key: &[u8; 32],
+    link: &DriverLink,
     seed: &[u8; 32],
     sender: &[u8; 32],
     room_id: &[u8; 32],
     file_id: &[u8; 16],
 ) -> Result<u8, String> {
+    link.ensure(stream, seed, RelayChannel::Room(*room_id)).await?;
     let mut sig_data = Vec::new();
     sig_data.extend_from_slice(file_id);
     sig_data.extend_from_slice(room_id);
@@ -759,28 +771,36 @@ pub async fn file_delete(
     payload.extend_from_slice(room_id);
     payload.extend_from_slice(file_id);
     payload.extend_from_slice(&sig);
-    send_frame(stream, key, &payload).await?;
-    let resp = recv_frame(stream, key).await?;
+    send_frame(stream, link, &payload).await?;
+    let resp = recv_frame(stream, link).await?;
     Ok(resp.first().copied().unwrap_or(0xff))
 }
 
-/// 接收 raw 消息帧（serve_room_member 格式 [len:4][data]）
-pub async fn recv_raw_msg(stream: &mut dyn DriverStream) -> Result<Vec<u8>, String> {
-    let mut lb = [0u8; 4];
-    stream
-        .read_exact(&mut lb)
-        .await
-        .map_err(|e| format!("raw len: {e}"))?;
-    let len = u32::from_le_bytes(lb) as usize;
-    if len > MAX_FRAME {
-        return Err("raw msg too large".into());
+/// 接收房间推送帧：\u{5b}NYARLRS1\u{5d}[kind 1][sender 32][data…]，外层是 transport v2 帧。
+///
+/// 成员加入回执也走这条流；跳过它们，只返回消息帧的 data。
+pub async fn recv_raw_msg(
+    stream: &mut dyn DriverStream,
+    link: &DriverLink,
+) -> Result<Vec<u8>, String> {
+    const MAGIC: &[u8; 8] = b"NYARLRS1";
+    for _ in 0..8 {
+        let plain = recv_frame(stream, link).await?;
+        if plain.get(..8) != Some(&MAGIC[..]) {
+            return Err("room stream frame magic mismatch".to_owned());
+        }
+        match plain.get(8) {
+            Some(0x00) => {
+                return plain
+                    .get(41..)
+                    .map(<[u8]>::to_vec)
+                    .ok_or_else(|| "room stream message truncated".to_owned());
+            }
+            Some(0x01) => {}
+            other => return Err(format!("unexpected room stream kind {other:?}")),
+        }
     }
-    let mut data = vec![0u8; len];
-    stream
-        .read_exact(&mut data)
-        .await
-        .map_err(|e| format!("raw data: {e}"))?;
-    Ok(data)
+    Err("room stream produced no message frame".to_owned())
 }
 
 /// 生成身份密钥对

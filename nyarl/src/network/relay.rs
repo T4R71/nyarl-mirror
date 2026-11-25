@@ -11,8 +11,9 @@ pub mod protocol;
 pub mod room;
 
 pub(crate) use crypto::{
-    relay_auth_handshake, relay_decrypt_recv, relay_encrypt_send, HandshakeRole, RelayChannel,
+    relay_auth_handshake, relay_decrypt_recv, relay_encrypt_send, HandshakeRole,
 };
+pub use crypto::RelayChannel;
 pub(crate) use crypto::{relay_signing_key_path, RelaySigningIdentity};
 pub use manager::run_manager;
 
@@ -172,6 +173,36 @@ pub(crate) async fn client_handshake<S: AsyncRead + AsyncWrite + Unpin + ?Sized>
     Ok(crate::network::transport::Channel::client(
         &handshake.transport_key,
     ))
+}
+
+/// 客户端到中继的认证握手（供集成测试、自动化客户端使用）。
+///
+/// 只向外暴露三样东西：本端长期身份种子、连接用途、中继长期签名公钥。
+/// `expected_relay_signing_key` 是必需的信任锚：中继在第二趟里用自己的长期
+/// Ed25519 私钥签署 transcript，锚不符即握手失败。这里没有默认值，也没有
+/// 跳过校验的分支；全零锚直接拒绝，避免「锚没配上也算过」。
+///
+/// 内部实现就是这一条握手，不另起一份。返回的通道用于
+/// [`crate::network::transport::send`] / [`crate::network::transport::recv`]。
+///
+/// # Errors
+///
+/// 信任锚为零、身份种子无效、对端签名校验失败、字节流不符时返回错误。
+pub async fn relay_client_handshake<S>(
+    stream: &mut S,
+    identity_seed: &[u8; 32],
+    channel: RelayChannel,
+    expected_relay_signing_key: &[u8; 32],
+) -> Result<crate::network::transport::Channel, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
+    if expected_relay_signing_key.iter().all(|byte| *byte == 0) {
+        return Err("relay signing key anchor must not be all zero".to_owned());
+    }
+    let identity = Identity::from_seed(identity_seed)
+        .map_err(|error| format!("client identity: {error}"))?;
+    client_handshake(stream, &identity, expected_relay_signing_key, channel).await
 }
 
 fn relay_signature(identity: &Identity, cmd: u8, parts: &[&[u8]]) -> [u8; 64] {
