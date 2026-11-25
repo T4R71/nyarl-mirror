@@ -50,9 +50,7 @@ use crate::relay::{
 };
 use blake2::Digest;
 use nyarl::format::{format_room_create_code, format_room_invite_code, parse_room_invite};
-use nyarl::network::tls::{
-    connect_tls_pinned, Fingerprint, TlsCertIdentity,
-};
+use nyarl::network::tls::{connect_tls_pinned, Fingerprint, FingerprintSet, TlsCertIdentity};
 use nyarl::room_protocol::{
     DevelopmentCreateCapabilityRecord, DevelopmentRoomCreateCapability,
     DevelopmentRoomGenesisCore, DevelopmentRoomInvite, DevelopmentRoomInviteCore,
@@ -145,6 +143,41 @@ fn ensure_relay_tls_identity(dir: &str) -> Result<(), String> {
     std::fs::write(&key_path, identity.private_key_der())
         .map_err(|e| format!("write {}: {e}", key_path.display()))?;
     Ok(())
+}
+
+/// relay 长期 Ed25519 签名身份的种子文件（与 TLS 私钥同目录）。
+const RELAY_SIGNING_KEY_FILE: &str = "relay-signing-key.bin";
+
+/// 预先在 relay 数据目录里放好长期签名种子，返回它的公钥。
+///
+/// 建房能力与 genesis 必须指名中继的长期签名公钥，而 relay 进程只有在文件缺失时
+/// 才自造一份；由 driver 先写固定的种子，两侧才能对上同一个公钥。
+fn ensure_relay_signing_key(dir: &str) -> Result<[u8; 32], String> {
+    let relay_dir = std::path::Path::new(dir).join("relay-manager-data");
+    std::fs::create_dir_all(&relay_dir).map_err(|e| format!("mkdir relay signing dir: {e}"))?;
+    let path = relay_dir.join(RELAY_SIGNING_KEY_FILE);
+    let seed = [0x5au8; 32];
+    match std::fs::read(&path) {
+        Ok(existing) => {
+            let stored: [u8; 32] = existing.as_slice().try_into().map_err(|_| {
+                format!(
+                    "existing relay signing key {} has an invalid length",
+                    path.display()
+                )
+            })?;
+            Ok(ed25519_dalek::SigningKey::from_bytes(&stored)
+                .verifying_key()
+                .to_bytes())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::write(&path, seed)
+                .map_err(|e| format!("write {}: {e}", path.display()))?;
+            Ok(ed25519_dalek::SigningKey::from_bytes(&seed)
+                .verifying_key()
+                .to_bytes())
+        }
+        Err(error) => Err(format!("read {}: {error}", path.display())),
+    }
 }
 
 #[cfg(windows)]
@@ -258,6 +291,7 @@ async fn start_relay_with_token_values_and_env_impl(
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
     ensure_relay_tls_identity(&dir)?;
     let fingerprint = read_relay_fingerprint(&dir)?;
+    let relay_signing_public_key = ensure_relay_signing_key(&dir)?;
 
     let conf_path = write_test_config(&dir, port, "relay-server")?;
 
@@ -268,8 +302,9 @@ async fn start_relay_with_token_values_and_env_impl(
         let capability = DevelopmentRoomCreateCapability {
             relay_host: "127.0.0.1".to_owned(),
             relay_port: port,
-            relay_tls_fingerprint: fingerprint,
+            relay_tls_fingerprints: FingerprintSet::single(fingerprint),
             transport_policy: TransportPolicy::DirectLocalOnly,
+            relay_signing_public_key,
             issued_at_ms,
             expires_at_ms: issued_at_ms
                 .checked_add(DEVELOPMENT_CREATE_CAPABILITY_TTL_MS)
@@ -4346,11 +4381,14 @@ pub mod k_security_codes_tls {
         test!(results, "K1 创建码认证绑定 TLS 指纹", async {
             let token = [0x11u8; 16];
             let fp = sample_fp(0x22);
+            let signer = ed25519_dalek::SigningKey::from_bytes(&[0x66; 32]);
+            let signing_pk = signer.verifying_key().to_bytes();
             let issued_at_ms = nyarl::room_protocol::unix_time_ms()?;
             let code = format_room_create_code(
                 "127.0.0.1",
                 9000,
                 &fp,
+                &signing_pk,
                 TransportPolicy::DirectLocalOnly,
                 issued_at_ms,
                 &token,
@@ -4358,8 +4396,11 @@ pub mod k_security_codes_tls {
             let ParsedRoomCode::DevelopmentCreate(parsed) = parse_room_invite(&code)? else {
                 return Err("create capability parsed as invite".into());
             };
-            if parsed.relay_tls_fingerprint != fp {
+            if parsed.relay_tls_fingerprints.primary() != fp {
                 return Err("fingerprint mismatch".into());
+            }
+            if parsed.relay_signing_public_key != signing_pk {
+                return Err("relay signing key mismatch".into());
             }
             Ok::<_, String>(())
         });
@@ -4369,9 +4410,11 @@ pub mod k_security_codes_tls {
             let fp = sample_fp(0x44);
             let rid = [0x55u8; 32];
             let signer = ed25519_dalek::SigningKey::from_bytes(&[0x66; 32]);
+            let signing_pk = signer.verifying_key().to_bytes();
             let genesis_core = DevelopmentRoomGenesisCore::new(
                 rid,
                 fp,
+                signing_pk,
                 TransportPolicy::TorRequired,
                 signer.verifying_key().to_bytes(),
             )?;
@@ -4391,7 +4434,7 @@ pub mod k_security_codes_tls {
             let ParsedRoomCode::DevelopmentInvite(parsed) = parse_room_invite(&code)? else {
                 return Err("invite parsed as create capability".into());
             };
-            if parsed.core.relay_tls_fingerprint != fp {
+            if parsed.core.relay_tls_fingerprints.primary() != fp {
                 return Err("fingerprint mismatch".into());
             }
             if parsed.core.room_id != rid {
@@ -4458,6 +4501,7 @@ pub mod k_security_codes_tls {
             let genesis_core = DevelopmentRoomGenesisCore::new(
                 rid,
                 fingerprint,
+                capability.relay_signing_public_key,
                 TransportPolicy::DirectLocalOnly,
                 room_signer.verifying_key().to_bytes(),
             )?;
@@ -4469,7 +4513,7 @@ pub mod k_security_codes_tls {
                 std::time::Duration::from_secs(5),
                 nyarl::network::relay::relay_create_room(
                     &relay_addr,
-                    wrong_fingerprint,
+                    FingerprintSet::single(wrong_fingerprint),
                     &pid,
                     &rid,
                     &pk,
@@ -4484,11 +4528,11 @@ pub mod k_security_codes_tls {
                 return Err("wrong TLS fingerprint was accepted".into());
             }
 
-            let (_room_stream, history, endpoint) = tokio::time::timeout(
+            let (_room_stream, history, endpoint, _channel, _announced) = tokio::time::timeout(
                 std::time::Duration::from_secs(15),
                 nyarl::network::relay::relay_create_room(
                     &relay_addr,
-                    fingerprint,
+                    FingerprintSet::single(fingerprint),
                     &pid,
                     &rid,
                     &pk,

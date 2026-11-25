@@ -102,7 +102,8 @@ fn create_room_genesis(
     let signer = ed25519_dalek::SigningKey::from_bytes(&seed);
     let core = DevelopmentRoomGenesisCore::new(
         *room_id,
-        capability.relay_tls_fingerprint,
+        capability.relay_tls_fingerprints.primary(),
+        capability.relay_signing_public_key,
         capability.transport_policy,
         signer.verifying_key().to_bytes(),
     )?;

@@ -7,3 +7,6 @@
 !/nyarl/
 
 # nyarl-test 全是构建产物，不放行
+
+# 子代理临时工作目录
+/nyarl/scratch/

@@ -13,7 +13,7 @@ pub mod room;
 pub(crate) use crypto::{
     relay_auth_handshake, relay_decrypt_recv, relay_encrypt_send, HandshakeRole, RelayChannel,
 };
-pub(crate) use crypto::{RelaySigningIdentity, RELAY_SIGNING_KEY_FILE};
+pub(crate) use crypto::{relay_signing_key_path, RelaySigningIdentity};
 pub use manager::run_manager;
 
 use crate::crypto::identity::Identity;

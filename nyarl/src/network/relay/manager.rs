@@ -7,8 +7,8 @@
 //! - CLI 管理界面
 
 use crate::network::relay::crypto::{
-    derive_relay_key, relay_auth_handshake, relay_decrypt, relay_encrypt, HandshakeRole,
-    RelayChannel, RelayDb, RelaySigningIdentity, RELAY_SIGNING_KEY_FILE,
+    derive_relay_key, prepare_relay_signing_key_path, relay_auth_handshake, relay_decrypt,
+    relay_encrypt, HandshakeRole, RelayChannel, RelayDb, RelaySigningIdentity,
 };
 use crate::network::relay::protocol::*;
 use crate::network::relay::room::{RoomProcessAuthorization, ROOM_PROCESS_READY_LINE};
@@ -168,8 +168,9 @@ pub async fn run_manager(port: u16) -> Result<(), String> {
         crate::network::tls::format_fingerprint_hex(&tls_identity.fingerprint())
     );
     // 与 TLS 身份同目录；内层握手的长期密钥，公钥写进 genesis 与邀请码。
+    // 路径跟着数据根走，旧位置（进程当前目录）的密钥在这里就位（幂等）。
     let signing_identity = Arc::new(RelaySigningIdentity::load_or_generate(
-        RELAY_SIGNING_KEY_FILE,
+        prepare_relay_signing_key_path()?,
     )?);
     eprintln!(
         "[Manager] relay signing public key {}",
@@ -753,9 +754,19 @@ fn spawn_room_process(
         .encode()
         .map_err(|e| format!("encode room authorization: {e}"))?;
     let mut cmd = std::process::Command::new(exe);
-    cmd.args(["--room-process", &port.to_string(), &rid_hex, config_json])
-        .env("NYARL_ROOM_PROCESS_AUTH", auth_json)
-        .stdout(Stdio::piped());
+    // 房间子进程必须用同一个数据根：它只读 manager 生成的长期签名密钥。
+    // 路径直达（不靠环境继承），两边就不会因 CWD 不同而错开。
+    let data_root = crate::brand::data_root();
+    cmd.args([
+        "--data-root",
+        &data_root.display().to_string(),
+        "--room-process",
+        &port.to_string(),
+        &rid_hex,
+        config_json,
+    ])
+    .env("NYARL_ROOM_PROCESS_AUTH", auth_json)
+    .stdout(Stdio::piped());
     cmd.spawn().map_err(|e| format!("spawn room: {e}"))
 }
 

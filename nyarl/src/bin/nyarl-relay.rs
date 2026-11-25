@@ -21,9 +21,8 @@ fn parse_port(value: &str) -> Result<u16, String> {
     Ok(port)
 }
 
-fn parse_args() -> Result<RelayMode, String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.as_slice() {
+fn parse_args(args: &[String]) -> Result<RelayMode, String> {
+    match args {
         [] => Ok(RelayMode::Manager {
             port: DEFAULT_RELAY_PORT,
         }),
@@ -45,16 +44,51 @@ fn parse_args() -> Result<RelayMode, String> {
             })
         }
         _ => Err(
-            "usage: nyarl-relay [--port PORT]\n       nyarl-relay --room-process PORT ROOM_ID [CONFIG]"
+            "usage: nyarl-relay [--data-root PATH] [--port PORT]\n       \
+             nyarl-relay [--data-root PATH] --room-process PORT ROOM_ID [CONFIG]"
                 .into(),
         ),
     }
 }
 
+/// 从参数里取出 `--data-root PATH` / `--data-root=PATH`，其余参数按原顺序返回。
+fn split_data_root(args: Vec<String>) -> Result<(Option<std::path::PathBuf>, Vec<String>), String> {
+    let mut root = None;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if let Some(value) = arg.strip_prefix("--data-root=") {
+            if value.is_empty() {
+                return Err("--data-root requires a path".into());
+            }
+            root = Some(std::path::PathBuf::from(value));
+        } else if arg == "--data-root" {
+            let value = iter.next().ok_or("--data-root requires a path")?;
+            root = Some(std::path::PathBuf::from(value));
+        } else {
+            rest.push(arg);
+        }
+    }
+    Ok((root, rest))
+}
+
 fn main() {
     nyarl::network::secure::secure_init();
 
-    let mode = match parse_args() {
+    // 数据根先装好：relay 的长期身份密钥跟它走，房间子进程从环境继承同一个根。
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (data_root_arg, args) = match split_data_root(args) {
+        Ok(split) => split,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+    };
+    let root = nyarl::brand::resolve_data_root(data_root_arg);
+    nyarl::brand::set_data_root(&root);
+    std::env::set_var(nyarl::brand::DATA_ROOT_ENV, &root);
+
+    let mode = match parse_args(&args) {
         Ok(mode) => mode,
         Err(error) => {
             eprintln!("{error}");
@@ -96,12 +130,32 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_port;
+    use super::{parse_port, split_data_root};
 
     #[test]
     fn relay_port_rejects_zero_and_out_of_range_values() {
         assert!(parse_port("0").is_err());
         assert!(parse_port("65536").is_err());
         assert_eq!(parse_port("9000").unwrap(), 9000);
+    }
+
+    #[test]
+    fn data_root_flag_is_split_out_of_the_relay_arguments() {
+        let args = vec![
+            "--data-root".to_owned(),
+            "D:/relay-root".to_owned(),
+            "--port".to_owned(),
+            "9100".to_owned(),
+        ];
+        let (root, rest) = split_data_root(args).expect("split data root");
+        assert_eq!(root, Some(std::path::PathBuf::from("D:/relay-root")));
+        assert_eq!(rest, vec!["--port".to_owned(), "9100".to_owned()]);
+
+        let (root, rest) = split_data_root(vec!["--data-root=D:/inline".to_owned()])
+            .expect("split inline data root");
+        assert_eq!(root, Some(std::path::PathBuf::from("D:/inline")));
+        assert!(rest.is_empty());
+
+        assert!(split_data_root(vec!["--data-root".to_owned()]).is_err());
     }
 }

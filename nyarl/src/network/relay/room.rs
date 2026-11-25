@@ -1147,8 +1147,9 @@ async fn run_room_process_with_identity(
         crate::network::tls::format_fingerprint_hex(&tls_identity.fingerprint())
     );
     // 只读 manager 已生成的长期签名密钥；缺失即退出，不在子进程里另生成一份。
+    // 路径跟着数据根走（子进程从 manager 继承同一个根）。
     let signing_identity = match crate::network::relay::RelaySigningIdentity::load(
-        crate::network::relay::RELAY_SIGNING_KEY_FILE,
+        crate::network::relay::relay_signing_key_path(),
     ) {
         Ok(identity) => Arc::new(identity),
         Err(e) => {

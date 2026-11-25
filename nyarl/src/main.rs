@@ -61,37 +61,6 @@ fn main() {
 
     init_log();
 
-    // 聊天窗口子进程模式
-    if args.iter().any(|a| a == "--chat-window") {
-        let get_arg = |name: &str| -> Option<String> {
-            args.iter().position(|a| a == name).and_then(|i| {
-                args.get(i.checked_add(1).expect("i won't overflow"))
-                    .cloned()
-            })
-        };
-        let ipc_port: u16 = get_arg("--ipc-port")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
-        let auth_token = get_arg("--auth-token")
-            .or_else(|| std::env::var("NYARL_IPC_TOKEN").ok())
-            .unwrap_or_default();
-        let target = get_arg("--target").unwrap_or_default();
-        if ipc_port == 0 || auth_token.is_empty() || target.is_empty() {
-            eprintln!(
-                "Usage: {} --chat-window --ipc-port PORT --target HEX",
-                nyarl::brand::BINARY_NAME
-            );
-            std::process::exit(1);
-        }
-        match nyarl::ui::chat_window::run_chat_window(ipc_port, &auth_token, &target) {
-            Ok(()) => std::process::exit(0),
-            Err(e) => {
-                eprintln!("Chat window error: {e}");
-                std::process::exit(1);
-            }
-        }
-    }
-
     let mut config = AppConfig::load();
     if let Some(port) = std::env::var("NYARL_PORT")
         .ok()

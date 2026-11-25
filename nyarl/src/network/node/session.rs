@@ -10,6 +10,21 @@ use crate::error::PqcError;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
+/// 被拒收的帧必须让用户看见：静默丢弃会让 0x05 KeyPackage 这类拒绝变成
+/// 「对方发了但什么都没发生」。
+fn reject(
+    tx: &mpsc::UnboundedSender<NetEvent>,
+    peer: &str,
+    what: &str,
+    error: &PqcError,
+) {
+    eprintln!("[Net] 消息被拒收：来自 {peer} 的{what}: {error}");
+    _ = tx.send(NetEvent::Error(format!(
+        "消息被拒收：来自 {peer} 的{what}（{}）: {error}",
+        error.category()
+    )));
+}
+
 /// 会话建立后要一并落地的东西。
 pub(super) struct SessionContext {
     /// 本会话实际走的路径（直连 / 中继），供界面展示
@@ -75,7 +90,13 @@ pub(super) async fn spawn_bidirectional_from_boxed(
             if let Ok((_, MessageBody::RatchetMessage { ciphertext })) = deserialize_message(&data)
             {
                 let mut r = r_ratchet.lock().await;
-                if let Ok(plain) = r.decrypt(&ciphertext) {
+                let decrypted = r.decrypt(&ciphertext);
+                if let Err(error) = &decrypted {
+                    drop(r);
+                    reject(&tx, &pid, "帧无法解密", error);
+                    continue;
+                }
+                if let Ok(plain) = decrypted {
                     drop(r);
                     if plain.first() == Some(&ADDRESS_ANNOUNCE) {
                         // 地址通告只在这里接受：发布者身份就是本会话握手的身份公钥
@@ -129,7 +150,20 @@ pub(super) async fn spawn_bidirectional_from_boxed(
                         }
                         continue;
                     }
-                    _ = dispatch_session_payload(&tx, &pid, &plain, &mut dedup);
+                    if let Err(error) = dispatch_session_payload(&tx, &pid, &plain, &mut dedup) {
+                        reject(&tx, &pid, "载荷未被处理", &error);
+                    }
+                }
+            } else {
+                // 信封本身不对也不能静默：它要么是协议不符，要么就是被篡改过。
+                match deserialize_message(&data) {
+                    Ok(_) => reject(
+                        &tx,
+                        &pid,
+                        "会话帧不是棘轮消息",
+                        &PqcError::Format("unexpected session message type".into()),
+                    ),
+                    Err(error) => reject(&tx, &pid, "帧信封无法解析", &error),
                 }
             }
         }
@@ -175,4 +209,125 @@ pub(super) async fn spawn_bidirectional_from_boxed(
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::ratchet::RatchetRole;
+    use zeroize::Zeroizing;
+
+    const TRANSPORT_KEY: [u8; 32] = [0x5a; 32];
+
+    /// 一对 TX/RX 链配对的棘轮：发起方用于发帧，接受方交给会话。
+    fn paired_ratchets() -> (RatchetState, RatchetState) {
+        let root = Zeroizing::new([0x11u8; 32]);
+        let chain = Zeroizing::new([0x22u8; 32]);
+        let session = RatchetState::new_with_role(
+            root.clone(),
+            chain.clone(),
+            Zeroizing::new([0x33u8; 32]),
+            [0x55u8; 32],
+            [0x66u8; 32],
+            RatchetRole::Responder,
+        )
+        .expect("responder ratchet");
+        let peer = RatchetState::new_with_role(
+            root,
+            chain,
+            Zeroizing::new([0x44u8; 32]),
+            [0x66u8; 32],
+            [0x55u8; 32],
+            RatchetRole::Initiator,
+        )
+        .expect("initiator ratchet");
+        (session, peer)
+    }
+
+    fn session_context() -> SessionContext {
+        SessionContext {
+            path: PathKind::Direct,
+            announce: None,
+            address_book: Arc::new(parking_lot::Mutex::new(PeerAddressBook::default())),
+        }
+    }
+
+    async fn spawn_session() -> (
+        tokio::io::DuplexStream,
+        mpsc::UnboundedReceiver<NetEvent>,
+        RatchetState,
+    ) {
+        let (session_io, peer_io) = tokio::io::duplex(256 * 1024);
+        let (session_ratchet, peer_ratchet) = paired_ratchets();
+        let (tx, rx) = mpsc::unbounded_channel();
+        spawn_bidirectional_from_boxed(
+            Box::new(session_io),
+            session_ratchet,
+            "peer-hex".to_owned(),
+            [0x77u8; 32],
+            tx,
+            crate::network::transport::Channel::server(&TRANSPORT_KEY),
+            session_context(),
+        )
+        .await
+        .expect("spawn session");
+        (peer_io, rx, peer_ratchet)
+    }
+
+    async fn send_session_frame(
+        peer_io: &mut tokio::io::DuplexStream,
+        ciphertext: Vec<u8>,
+    ) {
+        // 每条连接一个发送通道：序号必须从 0 单调递增，两端才都认可。
+        let chan = crate::network::transport::Channel::client(&TRANSPORT_KEY);
+        let wire = serialize_message(
+            &MessageHeader {
+                version: 1,
+                msg_type: MessageType::RatchetMessage,
+                session_id: [0u8; 32],
+            },
+            &MessageBody::RatchetMessage { ciphertext },
+        );
+        crate::network::transport::send(peer_io, &chan, &wire)
+            .await
+            .expect("send test frame");
+    }
+
+    /// 取第一条可见错误事件；中间的事件（SessionReady / PathChanged）跳过。
+    async fn next_error(rx: &mut mpsc::UnboundedReceiver<NetEvent>) -> String {
+        for _ in 0..8 {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await {
+                Ok(Some(NetEvent::Error(text))) => return text,
+                Ok(Some(_)) => continue,
+                Ok(None) | Err(_) => break,
+            }
+        }
+        panic!("会话没有把拒收报成可见错误事件");
+    }
+
+    #[tokio::test]
+    async fn undecryptable_frame_produces_a_visible_error_event() {
+        let (mut peer_io, mut rx, _peer_ratchet) = spawn_session().await;
+        send_session_frame(&mut peer_io, vec![0x77u8; 96]).await;
+
+        let text = next_error(&mut rx).await;
+        assert!(text.contains("消息被拒收"), "{text}");
+        assert!(text.contains("peer-hex"), "{text}");
+        assert!(text.contains("帧无法解密"), "{text}");
+        assert!(text.contains('（'), "缺少原因类别: {text}");
+    }
+
+    #[tokio::test]
+    async fn legacy_key_package_rejection_reaches_the_user() {
+        let (mut peer_io, mut rx, mut peer_ratchet) = spawn_session().await;
+        let output = peer_ratchet.encrypt(&[0x05]).expect("encrypt 0x05 probe");
+        send_session_frame(&mut peer_io, RatchetState::serialize_output(&output)).await;
+
+        let text = next_error(&mut rx).await;
+        assert!(text.contains("消息被拒收"), "{text}");
+        assert!(
+            text.contains("KeyPackage"),
+            "0x05 拒收必须对用户可见且说清原因: {text}"
+        );
+    }
 }

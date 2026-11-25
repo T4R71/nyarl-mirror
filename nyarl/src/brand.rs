@@ -421,7 +421,7 @@ mod tests {
             Some(PathBuf::from("/tmp/root-b"))
         );
 
-        assert_eq!(data_root_from_args(vec!["--chat-window".to_owned()]), None);
+        assert_eq!(data_root_from_args(vec!["--port".to_owned()]), None);
         assert_eq!(data_root_from_args(vec!["--data-root".to_owned()]), None);
         assert_eq!(data_root_from_args(Vec::new()), None);
     }

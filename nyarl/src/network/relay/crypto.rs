@@ -7,6 +7,7 @@ use crate::room_protocol::SignedDevelopmentRoomGenesis;
 use blake2::{Blake2s256, Digest as _};
 use std::collections::HashMap;
 use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -403,7 +404,9 @@ fn dpapi_unprotect_seed(_blob: &[u8]) -> Result<[u8; 32], String> {
     Err("DPAPI relay seed cannot be opened on this platform".into())
 }
 
-fn write_sensitive_file(path: &str, data: &[u8]) -> Result<(), String> {
+fn write_sensitive_file(path: impl AsRef<Path>, data: &[u8]) -> Result<(), String> {
+    let path = path.as_ref();
+    let display = path.display();
     let mut options = std::fs::OpenOptions::new();
     options.create(true).truncate(true).write(true);
     #[cfg(unix)]
@@ -413,16 +416,16 @@ fn write_sensitive_file(path: &str, data: &[u8]) -> Result<(), String> {
     }
     let mut file = options
         .open(path)
-        .map_err(|e| format!("open sensitive file {path}: {e}"))?;
+        .map_err(|e| format!("open sensitive file {display}: {e}"))?;
     file.write_all(data)
-        .map_err(|e| format!("write sensitive file {path}: {e}"))?;
+        .map_err(|e| format!("write sensitive file {display}: {e}"))?;
     file.sync_all()
-        .map_err(|e| format!("sync sensitive file {path}: {e}"))?;
+        .map_err(|e| format!("sync sensitive file {display}: {e}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("chmod sensitive file {path}: {e}"))?;
+            .map_err(|e| format!("chmod sensitive file {display}: {e}"))?;
     }
     Ok(())
 }
@@ -727,8 +730,125 @@ pub(super) fn room_history_cleanup(db: &RelayDb, key: &[u8], ttl_secs: u64) {
 
 // ── Relay 长期签名身份 ──
 
-/// relay 长期签名私钥：与 TLS 私钥同目录、同权限（unix 0600）。
+/// relay 长期签名私钥：与 TLS 私钥同目录（unix 0600）。
+///
+/// 这是相**数据根**的路径，不是进程当前目录下的路径。
 pub(crate) const RELAY_SIGNING_KEY_FILE: &str = "relay-manager-data/relay-signing-key.bin";
+
+/// 数据根下的签名密钥路径。
+#[must_use]
+pub(crate) fn relay_signing_key_path() -> PathBuf {
+    relay_signing_key_path_at(&crate::brand::data_root())
+}
+
+/// 指定数据根下的签名密钥路径。
+#[must_use]
+pub(crate) fn relay_signing_key_path_at(root: &Path) -> PathBuf {
+    root.join(RELAY_SIGNING_KEY_FILE)
+}
+
+/// 迁移前的位置：进程当前目录下的相对路径，不跟 `--data-root`。
+#[must_use]
+fn legacy_relay_signing_key_path() -> PathBuf {
+    PathBuf::from(RELAY_SIGNING_KEY_FILE)
+}
+
+/// 两个路径是否指向同一个文件（路径字面不同也不影响判定）。
+fn same_file(left: &Path, right: &Path) -> bool {
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
+/// 把旧位置的签名密钥搬到数据根下（幂等）。
+///
+/// - 新位置已有：以新位置为准；旧位置也还在（两个不同文件）就告警，一个字节不动
+/// - 新位置没有、旧位置有：复制 → 读回逐字节比对 → 删旧；任一步失败返回错误，旧文件保留
+/// - 都没有：什么都不做，交给首次生成
+///
+/// 返回这次是否真的搬了。
+///
+/// # Errors
+///
+/// 读旧文件、建目录、写新文件、读回校验或删旧文件失败时返回错误描述。
+pub(crate) fn migrate_relay_signing_key(legacy: &Path, target: &Path) -> Result<bool, String> {
+    if target.exists() {
+        if legacy.exists() && !same_file(legacy, target) {
+            eprintln!(
+                "[Relay] 警告：relay 签名密钥在旧位置 {} 与数据根 {} 两处都存在，以数据根为准，旧文件未改动",
+                legacy.display(),
+                target.display()
+            );
+        }
+        return Ok(false);
+    }
+    let data = match std::fs::read(legacy) {
+        Ok(data) => data,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(format!(
+                "read legacy relay signing key {}: {error}",
+                legacy.display()
+            ))
+        }
+    };
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "create relay signing key dir {}: {e}",
+                parent.display()
+            )
+        })?;
+    }
+    write_sensitive_file(target, &data)?;
+    let copied = std::fs::read(target)
+        .map_err(|e| format!("read back relay signing key {}: {e}", target.display()))?;
+    if copied != data {
+        // 校验不过时不要留下半份新密钥把后续启动卡在「新位置已有」。
+        let _ = std::fs::remove_file(target);
+        return Err(format!(
+            "relay signing key copy verification failed for {}",
+            target.display()
+        ));
+    }
+    match std::fs::remove_file(legacy) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "remove legacy relay signing key {}: {error}",
+                legacy.display()
+            ))
+        }
+    }
+    Ok(true)
+}
+
+/// 数据根下的签名密钥路径，并顺手把旧位置的密钥搬过来（幂等）。
+///
+/// # Errors
+///
+/// 迁移失败时返回错误，旧文件保留。
+pub(crate) fn prepare_relay_signing_key_path() -> Result<PathBuf, String> {
+    let target = relay_signing_key_path();
+    // 数据根可能是新建的空目录：落盘前先把目录建好，否则首次生成写不进去。
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "create relay signing key dir {}: {e}",
+                parent.display()
+            )
+        })?;
+    }
+    if migrate_relay_signing_key(&legacy_relay_signing_key_path(), &target)? {
+        eprintln!(
+            "[Relay] 已将旧位置的 relay 签名密钥搬到 {}",
+            target.display()
+        );
+    }
+    Ok(target)
+}
 
 /// 「下一张证书指纹」文件：续期前由运维写入新证书的 SHA-256 指纹（64 位 hex）。
 /// 文件不存在表示中继没有可通告的下一张证书。
@@ -830,9 +950,12 @@ impl RelaySigningIdentity {
         out
     }
 
-    fn from_stored_seed(path: &str, mut data: Vec<u8>) -> Result<Self, String> {
+    fn from_stored_seed(path: &Path, mut data: Vec<u8>) -> Result<Self, String> {
         let parsed: Result<[u8; 32], String> = data.as_slice().try_into().map_err(|_| {
-            format!("relay signing key {path} has an invalid length")
+            format!(
+                "relay signing key {} has an invalid length",
+                path.display()
+            )
         });
         let identity = parsed.map(|seed| Self::from_seed(&seed));
         data.zeroize();
@@ -841,14 +964,16 @@ impl RelaySigningIdentity {
 
     /// 读取已存在的签名密钥；文件缺失或长度不对时失败关闭，不覆盖其中内容。
     /// 房间子进程用它，只有 manager 有权首次生成。
-    pub(crate) fn load(path: &str) -> Result<Self, String> {
-        let data =
-            std::fs::read(path).map_err(|e| format!("read relay signing key {path}: {e}"))?;
+    pub(crate) fn load(path: impl AsRef<Path>) -> Result<Self, String> {
+        let path = path.as_ref();
+        let data = std::fs::read(path)
+            .map_err(|e| format!("read relay signing key {}: {e}", path.display()))?;
         Self::from_stored_seed(path, data)
     }
 
     /// 读取或首次生成签名密钥；文件存在但长度不对时失败关闭，不覆盖其中内容。
-    pub(crate) fn load_or_generate(path: &str) -> Result<Self, String> {
+    pub(crate) fn load_or_generate(path: impl AsRef<Path>) -> Result<Self, String> {
+        let path = path.as_ref();
         match std::fs::read(path) {
             Ok(data) => Self::from_stored_seed(path, data),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -859,7 +984,7 @@ impl RelaySigningIdentity {
                 write_sensitive_file(path, &identity.signing_key.to_bytes())?;
                 Ok(identity)
             }
-            Err(e) => Err(format!("read relay signing key {path}: {e}")),
+            Err(e) => Err(format!("read relay signing key {}: {e}", path.display())),
         }
     }
 }
@@ -1193,8 +1318,7 @@ mod tests {
         assert!(error.contains(&members_key));
     }
 
-    fn test_genesis(room_id: [u8; 32]) -> SignedDevelopmentRoomGenesis {
-        let signer = ed25519_dalek::SigningKey::from_bytes(&[0x21; 32]);
+    fn test_genesis(room_id: [u8; 32]) -> SignedDevelopmentRoomGenesis {        let signer = ed25519_dalek::SigningKey::from_bytes(&[0x21; 32]);
         let core = crate::room_protocol::DevelopmentRoomGenesisCore::new(
             room_id,
             [0x31; 32],
@@ -1300,5 +1424,84 @@ mod tests {
         .expect("a tampered transcript must be rejected");
         assert!(error.contains("signature verification failed"), "{error}");
         let _ = server.await;
+    }
+
+    fn temp_root() -> tempfile::TempDir {
+        tempfile::tempdir_in(".").expect("temp relay signing dir")
+    }
+
+    #[test]
+    fn signing_key_path_follows_the_data_root() {
+        let root = temp_root();
+        assert_eq!(
+            relay_signing_key_path_at(root.path()),
+            root.path()
+                .join("relay-manager-data")
+                .join("relay-signing-key.bin")
+        );
+        // 数据根未指定时取 `data_root()`（即进程当前目录），不再用硬编码的 CWD 路径。
+        assert_eq!(
+            relay_signing_key_path(),
+            crate::brand::data_root().join(RELAY_SIGNING_KEY_FILE)
+        );
+        // 旧位置的名字不变，迁移才能在旧机器上找到既有密钥。
+        assert_eq!(
+            legacy_relay_signing_key_path(),
+            PathBuf::from("relay-manager-data/relay-signing-key.bin")
+        );
+    }
+
+    #[test]
+    fn legacy_signing_key_migrates_into_the_data_root_once() {
+        let root = temp_root();
+        let legacy = root
+            .path()
+            .join("old-cwd")
+            .join("relay-manager-data")
+            .join("relay-signing-key.bin");
+        std::fs::create_dir_all(legacy.parent().expect("legacy parent")).expect("mkdir legacy");
+        let seed = [0x11u8; 32];
+        std::fs::write(&legacy, seed).expect("write legacy seed");
+        let target = relay_signing_key_path_at(&root.path().join("data-root"));
+
+        assert!(
+            migrate_relay_signing_key(&legacy, &target).expect("first migration"),
+            "旧位置有密钥、新位置没有时必须搬"
+        );
+        assert_eq!(std::fs::read(&target).expect("read migrated seed"), seed);
+        assert!(!legacy.exists(), "复制并校验后旧文件必须删除");
+
+        // 幂等：再跑一次什么都不做，新位置内容不变。
+        assert!(!migrate_relay_signing_key(&legacy, &target).expect("second migration"));
+        assert_eq!(std::fs::read(&target).expect("read seed again"), seed);
+    }
+
+    #[test]
+    fn signing_key_present_at_both_locations_keeps_the_data_root_copy() {
+        let root = temp_root();
+        let legacy = root.path().join("legacy.bin");
+        std::fs::write(&legacy, [0x22u8; 32]).expect("write legacy seed");
+        let target = relay_signing_key_path_at(&root.path().join("data-root"));
+        std::fs::create_dir_all(target.parent().expect("target parent")).expect("mkdir target");
+        std::fs::write(&target, [0x33u8; 32]).expect("write target seed");
+
+        assert!(!migrate_relay_signing_key(&legacy, &target).expect("both locations"));
+        assert_eq!(
+            std::fs::read(&target).expect("read target seed"),
+            [0x33u8; 32],
+            "两处都有时以数据根为准"
+        );
+        assert!(legacy.exists(), "两处都在时不删旧文件");
+    }
+
+    #[test]
+    fn missing_legacy_signing_key_is_a_no_op() {
+        let root = temp_root();
+        let target = relay_signing_key_path_at(root.path());
+        assert!(
+            !migrate_relay_signing_key(&root.path().join("absent.bin"), &target)
+                .expect("no legacy key")
+        );
+        assert!(!target.exists(), "旧位置没有密钥时不应凭空生成");
     }
 }

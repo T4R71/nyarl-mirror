@@ -1,5 +1,4 @@
 pub mod chat;
-pub mod chat_window;
 pub mod dialogs;
 pub mod l10n;
 pub mod login;

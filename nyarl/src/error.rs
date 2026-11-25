@@ -18,6 +18,22 @@ pub enum PqcError {
     Locked,
 }
 
+impl PqcError {
+    /// 给用户看的原因类别。不带内部细节，只说哪一类失败。
+    #[must_use]
+    pub const fn category(&self) -> &'static str {
+        match self {
+            Self::Crypto(_) => "加密校验失败",
+            Self::Io(_) => "读写失败",
+            Self::Format(_) => "格式不符",
+            Self::Network(_) => "网络异常",
+            Self::Storage(_) => "存储异常",
+            Self::Handshake(_) => "握手失败",
+            Self::Locked => "口令未解锁",
+        }
+    }
+}
+
 impl From<dryoc::Error> for PqcError {
     fn from(e: dryoc::Error) -> Self {
         Self::Crypto(e.to_string())
@@ -46,5 +62,15 @@ mod tests {
         let error = PqcError::Format("无效数据".to_owned());
 
         assert_eq!(error.to_string(), "格式错误: 无效数据");
+    }
+
+    #[test]
+    fn category_names_the_failure_class_without_internals() {
+        assert_eq!(PqcError::Crypto("x".to_owned()).category(), "加密校验失败");
+        assert_eq!(PqcError::Format("x".to_owned()).category(), "格式不符");
+        assert_eq!(
+            PqcError::Crypto("secret detail".to_owned()).category(),
+            "加密校验失败"
+        );
     }
 }
