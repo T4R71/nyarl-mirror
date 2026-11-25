@@ -64,6 +64,48 @@ pub fn unix_time_ms() -> Result<u64, String> {
         .ok_or_else(|| "room-code time overflow".to_owned())
 }
 
+/// 房间码内部时效判定用的墙钟（毫秒）。
+///
+/// 生产走系统墙钟；测试用 `test_clock::FixedClock` 把本线程固定成同一个值，
+/// 时效判定就不再依赖真实墙钟和进程级时钟观测状态。
+fn now_ms() -> Result<u64, String> {
+    #[cfg(test)]
+    {
+        if let Some(fixed) = test_clock::fixed_now_ms() {
+            return Ok(fixed);
+        }
+    }
+    unix_time_ms()
+}
+
+#[cfg(test)]
+mod test_clock {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FIXED_NOW_MS: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn fixed_now_ms() -> Option<u64> {
+        FIXED_NOW_MS.with(Cell::get)
+    }
+
+    /// 把当前线程的墙钟固定为 `now_ms`，离开作用域时还原上一个值。
+    pub(super) struct FixedClock(Option<u64>);
+
+    impl FixedClock {
+        pub(super) fn set(now_ms: u64) -> Self {
+            Self(FIXED_NOW_MS.with(|slot| slot.replace(Some(now_ms))))
+        }
+    }
+
+    impl Drop for FixedClock {
+        fn drop(&mut self) {
+            FIXED_NOW_MS.with(|slot| slot.set(self.0));
+        }
+    }
+}
+
 fn development_profile_id() -> [u8; 32] {
     Sha256::digest(DEVELOPMENT_PROFILE_DOMAIN).into()
 }
@@ -556,7 +598,7 @@ impl DevelopmentRoomCreateCapability {
             expires_at_ms,
             token,
         };
-        capability.validate_at(unix_time_ms()?)?;
+        capability.validate_at(now_ms()?)?;
         Ok(capability)
     }
 }
@@ -605,7 +647,7 @@ impl DevelopmentRoomInviteCore {
             creator_identity_pk: None,
             endpoints: Vec::new(),
         };
-        core.validate_against(genesis, unix_time_ms()?)?;
+        core.validate_against(genesis, now_ms()?)?;
         Ok(core)
     }
 
@@ -638,7 +680,7 @@ impl DevelopmentRoomInviteCore {
             creator_identity_pk: None,
             endpoints: Vec::new(),
         };
-        core.validate_against(genesis, unix_time_ms()?)?;
+        core.validate_against(genesis, now_ms()?)?;
         Ok(core)
     }
 
@@ -891,7 +933,7 @@ impl DevelopmentRoomInvite {
         {
             return Err("invite signer is not the creator room authentication key".into());
         }
-        core.validate_against(&genesis, unix_time_ms()?)?;
+        core.validate_against(&genesis, now_ms()?)?;
         let author_room_signature = signing_key.sign(&core.signature_message()?).to_bytes();
         Ok(Self {
             genesis,
@@ -915,7 +957,7 @@ impl DevelopmentRoomInvite {
     }
 
     fn encode(&self) -> Result<Vec<u8>, String> {
-        self.verify_at(unix_time_ms()?)?;
+        self.verify_at(now_ms()?)?;
         let genesis = self.genesis.encode();
         let core = self.core.encode()?;
         let mut out = Vec::with_capacity(8 + genesis.len() + core.len() + 64);
@@ -954,7 +996,7 @@ impl DevelopmentRoomInvite {
             author_room_signature,
             join_secret: None,
         };
-        invite.verify_at(unix_time_ms()?)?;
+        invite.verify_at(now_ms()?)?;
         Ok(invite)
     }
 }
@@ -1009,7 +1051,7 @@ pub fn format_room_create_code_with_fingerprints(
         expires_at_ms,
         token: *token,
     };
-    capability.validate_at(unix_time_ms()?)?;
+    capability.validate_at(now_ms()?)?;
     let payload = capability.encode()?;
     Ok(format!(
         "{CREATE_CODE_PREFIX}{}",
@@ -1041,7 +1083,7 @@ fn decode_join_secret(encoded: &str) -> Result<[u8; JOIN_SECRET_LEN], String> {
 /// 格式化邀请码。`invite.join_secret` 为 `Some` 时附带 `#<base64url(secret)>` 后缀，
 /// 邀请码主体格式不变。
 pub fn format_room_invite_code(invite: &DevelopmentRoomInvite) -> Result<String, String> {
-    invite.verify_at(unix_time_ms()?)?;
+    invite.verify_at(now_ms()?)?;
     let payload = invite.encode()?;
     let code = format!(
         "{INVITE_CODE_PREFIX}{}",
@@ -1154,6 +1196,14 @@ impl DevelopmentCreateCapabilityRecord {
 mod tests {
     use super::*;
 
+    /// 用例里的固定墙钟：时效判定全部相对同一个值，不再随真实墙钟和
+    /// 进程级时钟观测状态变化。
+    const FIXED_NOW_MS: u64 = 1_700_000_000_000;
+
+    fn fixed_clock() -> test_clock::FixedClock {
+        test_clock::FixedClock::set(FIXED_NOW_MS)
+    }
+
     fn signed_genesis(policy: TransportPolicy) -> (SigningKey, SignedDevelopmentRoomGenesis) {
         let signer = SigningKey::from_bytes(&[0x31; 32]);
         let core = DevelopmentRoomGenesisCore::new(
@@ -1199,7 +1249,9 @@ mod tests {
 
     #[test]
     fn create_capability_roundtrips_and_rejects_legacy() {
-        let issued_at = unix_time_ms().unwrap();
+        let _fixed_clock = fixed_clock();
+        let issued_at = now_ms().unwrap();
+        assert_eq!(issued_at, FIXED_NOW_MS);
         let code = format_room_create_code(
             "127.0.0.1",
             9443,
@@ -1226,8 +1278,9 @@ mod tests {
 
     #[test]
     fn legacy_invite_without_relay_signing_key_is_rejected() {
+        let _fixed_clock = fixed_clock();
         let (signer, genesis) = signed_genesis(TransportPolicy::TorRequired);
-        let issued_at = unix_time_ms().unwrap();
+        let issued_at = now_ms().unwrap();
         let core = DevelopmentRoomInviteCore::new(
             &genesis,
             "relay.example".to_owned(),
@@ -1278,8 +1331,9 @@ mod tests {
 
     #[test]
     fn signed_invite_roundtrips_and_cross_field_tampering_fails() {
+        let _fixed_clock = fixed_clock();
         let (signer, genesis) = signed_genesis(TransportPolicy::TorRequired);
-        let issued_at = unix_time_ms().unwrap();
+        let issued_at = now_ms().unwrap();
         let core = DevelopmentRoomInviteCore::new(
             &genesis,
             "relay.example".to_owned(),
@@ -1311,8 +1365,9 @@ mod tests {
 
     #[test]
     fn invite_code_carries_one_time_join_secret_suffix() {
+        let _fixed_clock = fixed_clock();
         let (signer, genesis) = signed_genesis(TransportPolicy::TorRequired);
-        let issued_at = unix_time_ms().unwrap();
+        let issued_at = now_ms().unwrap();
         let core = DevelopmentRoomInviteCore::new(
             &genesis,
             "relay.example".to_owned(),
@@ -1358,8 +1413,9 @@ mod tests {
         endpoints: Vec<(String, [u8; 32])>,
         creator_pk: [u8; 32],
     ) -> (SigningKey, DevelopmentRoomInvite) {
+        let _fixed_clock = fixed_clock();
         let (signer, genesis) = signed_genesis(TransportPolicy::TorRequired);
-        let issued_at = unix_time_ms().unwrap();
+        let issued_at = now_ms().unwrap();
         let core = DevelopmentRoomInviteCore::new(
             &genesis,
             "relay.example".to_owned(),
@@ -1378,6 +1434,7 @@ mod tests {
 
     #[test]
     fn invite_v2_direct_endpoints_roundtrip_through_the_code() {
+        let _fixed_clock = fixed_clock();
         let creator = SigningKey::from_bytes(&[0x61; 32]);
         let creator_pk = creator.verifying_key().to_bytes();
         let creator_peer_id = crate::crypto::kdf::peer_id_from_pk(&creator_pk);
@@ -1409,8 +1466,9 @@ mod tests {
 
     #[test]
     fn invite_v1_without_endpoints_still_parses_but_has_no_direct_candidate() {
+        let _fixed_clock = fixed_clock();
         let (signer, genesis) = signed_genesis(TransportPolicy::TorRequired);
-        let issued_at = unix_time_ms().unwrap();
+        let issued_at = now_ms().unwrap();
         let core = DevelopmentRoomInviteCore::new(
             &genesis,
             "relay.example".to_owned(),
@@ -1434,6 +1492,7 @@ mod tests {
 
     #[test]
     fn invite_v2_rejects_more_than_three_endpoints() {
+        let _fixed_clock = fixed_clock();
         let creator = SigningKey::from_bytes(&[0x63; 32]);
         let creator_pk = creator.verifying_key().to_bytes();
         let creator_peer_id = crate::crypto::kdf::peer_id_from_pk(&creator_pk);
@@ -1441,7 +1500,7 @@ mod tests {
             .map(|index| (format!("10.0.0.{}:9001", index + 1), creator_peer_id))
             .collect();
         let (signer, genesis) = signed_genesis(TransportPolicy::TorRequired);
-        let issued_at = unix_time_ms().unwrap();
+        let issued_at = now_ms().unwrap();
         let core = DevelopmentRoomInviteCore::new(
             &genesis,
             "relay.example".to_owned(),
@@ -1505,6 +1564,7 @@ mod tests {
 
     #[test]
     fn backup_fingerprint_roundtrips_through_genesis_and_invite() {
+        let _fixed_clock = fixed_clock();
         let signer = SigningKey::from_bytes(&[0x31; 32]);
         let primary = [0x51u8; 32];
         let backup = [0x52u8; 32];
@@ -1526,7 +1586,7 @@ mod tests {
         assert_eq!(decoded.core.relay_tls_fingerprints, set);
         assert_eq!(decoded.core.relay_tls_fingerprints.backup(), Some(backup));
 
-        let issued_at = unix_time_ms().unwrap();
+        let issued_at = now_ms().unwrap();
         let invite_core = DevelopmentRoomInviteCore::new_with_fingerprints(
             &decoded,
             "relay.example".to_owned(),
@@ -1549,6 +1609,7 @@ mod tests {
 
     #[test]
     fn legacy_single_fingerprint_invite_core_decodes_as_single_element_set() {
+        let _fixed_clock = fixed_clock();
         let fingerprint = [0x71u8; 32];
         let mut wire = Vec::new();
         wire.extend_from_slice(&INVITE_CORE_SCHEMA.to_be_bytes());
@@ -1565,7 +1626,7 @@ mod tests {
         wire.extend_from_slice(b"relay.example");
         wire.extend_from_slice(&443u16.to_be_bytes());
         wire.extend_from_slice(&[0x87; 16]);
-        let issued_at = unix_time_ms().unwrap();
+        let issued_at = now_ms().unwrap();
         wire.extend_from_slice(&issued_at.to_be_bytes());
         wire.extend_from_slice(&(issued_at + DEVELOPMENT_INVITE_TTL_MS).to_be_bytes());
 
@@ -1580,8 +1641,9 @@ mod tests {
 
     #[test]
     fn legacy_single_fingerprint_create_code_decodes_as_single_element_set() {
+        let _fixed_clock = fixed_clock();
         let fingerprint = [0x72u8; 32];
-        let issued_at = unix_time_ms().unwrap();
+        let issued_at = now_ms().unwrap();
         let mut wire = Vec::new();
         wire.extend_from_slice(&CREATE_CODE_SCHEMA.to_be_bytes());
         wire.push(TransportPolicy::TorRequired.to_wire());

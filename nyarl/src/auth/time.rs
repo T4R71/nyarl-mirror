@@ -27,13 +27,15 @@ static LAST_OBSERVATION: Mutex<Option<ClockObservation>> = Mutex::new(None);
 /// backwards, the monotonic clock moves backwards, or the two clocks diverge
 /// by more than ten minutes between observations.
 pub fn wall_clock_now_secs() -> Result<u64, PqcError> {
+    // 读数与写回必须在同一把锁内：先读时钟、后取锁的线程可能排在更晚的观测之后，
+    // 于是「自己的读数更早」会被误判成时钟回退。并行测试线程和生产的并发调用
+    // （中继、节点、房间服务）都会命中这个窗口。
+    let mut previous = LAST_OBSERVATION.lock();
     let wall_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| PqcError::Crypto("system wall clock is before the Unix epoch".into()))?
         .as_secs();
     let monotonic = Instant::now();
-
-    let mut previous = LAST_OBSERVATION.lock();
     if let Some(observation) = *previous {
         let monotonic_elapsed = monotonic
             .checked_duration_since(observation.monotonic)
@@ -69,6 +71,23 @@ fn validate_clock_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_callers_see_no_false_clock_rollback() {
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    for _ in 0..200 {
+                        wall_clock_now_secs()
+                            .expect("同一进程内的并发读数不应被判成时钟回退");
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+    }
 
     #[test]
     fn wall_clock_rollback_is_rejected() {
