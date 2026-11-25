@@ -61,12 +61,15 @@ server {
 - `access_log off`：不记录来源 IP、时间、路径。
 - 静态站放几张普通页面，`/` 与常见路径都返回正常内容。
 - 未带 `X-Sync-Proto: 2` 的 `/api/v2/sync` 请求返回 404，扫描器看到的是普通站点。
-- relay 只监听 `127.0.0.1:9000`，不直接暴露端口。
+- relay 进程实际监听 `0.0.0.0:9000`（代码里硬编码，无 `--host` 参数），因此**必须**用防火墙把 9000 挡在外部：
+  - `ufw deny 9000/tcp`，或 `iptables -A INPUT -p tcp --dport 9000 ! -i lo -j DROP`；
+  - 云厂商安全组只放 443。
 - `proxy_buffering off` 让帧实时透传；`client_max_body_size 4m` 限制单次上传。
 
 ## 四、relay 侧配置
 
-- 只监听回环：启动参数 `--host 127.0.0.1 --port 9000`。
+- 启动：`./nyarl-relay --data-root=/srv/archive --port 9000`（只支持 `--port`、`--data-root`、`--room-process`，没有 `--host`）。
+- 监听地址是 `0.0.0.0:9000`，外部可达性由防火墙决定，见上一节；不要把 9000 直接暴露到公网。
 - 不写访问日志；错误日志只记启动失败一类，不含连接来源。
 - 信箱 TTL 由 relay 自身时钟的 1 小时桶控制，整桶回收，不逐条记时间。
 - 磁盘上只有 `m1‖bucket‖tag‖nonce → 密文`，无 peer_id、无房间号明文。
