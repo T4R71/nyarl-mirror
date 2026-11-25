@@ -26,9 +26,14 @@ pub fn write_state(data_dir: &Path, state: &DaemonState) -> Result<(), String> {
     std::fs::create_dir_all(data_dir).map_err(|e| format!("create data dir: {e}"))?;
     let path = state_path(data_dir);
     let data = serde_json::to_vec(state).map_err(|e| format!("encode daemon state: {e}"))?;
-    write_private_file(&path, &data)?;
-    restrict_to_owner(&path)?;
-    Ok(())
+    write_owner_only_file(&path, &data)
+}
+
+/// 写一份「仅当前用户可读写」的文件：Unix 用 0600 打开，Windows 落盘后套只授
+/// 所有者与 SYSTEM 的受保护 DACL。设备锚密钥文件与状态文件共用这条路径。
+pub(crate) fn write_owner_only_file(path: &Path, data: &[u8]) -> Result<(), String> {
+    write_private_file(path, data)?;
+    restrict_to_owner(path)
 }
 
 /// 读取状态文件；缺失或损坏都当作「没有 daemon」

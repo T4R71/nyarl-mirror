@@ -203,7 +203,11 @@ fn daemon_exe() -> PathBuf {
 fn spawn_daemon(port: u16) -> Result<(), String> {
     let exe = daemon_exe();
     let mut command = std::process::Command::new(&exe);
+    // 显式把数据根交给 daemon：不依赖子进程的工作目录，也不依赖环境继承。
     command
+        .arg("--data-root")
+        .arg(crate::brand::data_root())
+        .env(crate::brand::DATA_ROOT_ENV, crate::brand::data_root())
         .env("NYARL_PORT", port.to_string())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

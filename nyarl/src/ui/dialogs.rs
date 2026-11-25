@@ -153,11 +153,7 @@ pub fn render_settings_popup(f: &mut Frame, area: Rect, app: &mut App, tui: &mut
     } else {
         l10n::tr("settings_off_val")
     };
-    let tpm_avail = if crate::auth::tpm::is_tpm_available() {
-        l10n::tr("settings_tpm_available")
-    } else {
-        l10n::tr("settings_tpm_na")
-    };
+    let tpm_avail = l10n::anchor_label(&app.cfg.cfg_device_anchor);
 
     let text = format!(
         "{}{}  {}\n\n{}{} {}\n\n{}{} {}\n\n{}{}{}{}\n\n\n{}{}",
@@ -221,11 +217,7 @@ pub fn render_settings_inline(
     } else {
         l10n::tr("settings_off_val")
     };
-    let tpm_avail = if crate::auth::tpm::is_tpm_available() {
-        l10n::tr("settings_tpm_available")
-    } else {
-        l10n::tr("settings_tpm_na")
-    };
+    let tpm_avail = l10n::anchor_label(&app.cfg.cfg_device_anchor);
     let tor_ready = crate::network::tor::is_tor_ready();
     let use_tor_str = if tor_ready {
         if crate::store::config::AppConfig::load().use_tor {

@@ -760,7 +760,7 @@ pub struct Endpoint<'a> {
     /// 中继地址 `host:port`
     pub relay_addr: &'a str,
     /// 中继 TLS 指纹
-    pub tls_fingerprint: [u8; 32],
+    pub tls_fingerprint: crate::network::tls::FingerprintSet,
     /// 中继长期签名公钥（信任锚）
     pub relay_signing_public_key: &'a [u8; 32],
     /// 是否经 Tor

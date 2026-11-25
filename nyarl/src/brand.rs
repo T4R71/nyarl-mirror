@@ -8,8 +8,16 @@
 //!
 //! 文件系统路径不参与任何密钥派生（见 `crate::crypto::kdf`：输入是固定标签与
 //! 主机名/机器码），所以数据目录与容器文件名可以整体改名，见 [`migrate_legacy_layout`]。
+//!
+//! ## 数据根
+//!
+//! 数据目录、容器、状态文件、日志、临时产物、设备锚密钥文件全部拼在**数据根**
+//! 之下。数据根由 [`set_data_root`] 在进程启动时装一次：daemon 取命令行
+//! `--data-root`，前端取环境变量 `NYARL_DATA_ROOT`，都没有就用当前工作目录。
+//! 未设置时 [`data_root`] 返回 `.`（相对当前工作目录），保持既有布局不变。
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// 中性的对外显示名：界面标题、提示与日志里的产品名。
 pub const DISPLAY_NAME: &str = "Archive";
@@ -51,6 +59,60 @@ pub const LEGACY_LOG_FILE_NAME: &str = "nyarl.log";
 /// 临时文件名前缀。当前没有生产代码创建临时文件，留给后续需要落盘的临时产物。
 pub const TEMP_PREFIX: &str = "archive-";
 
+/// 软件设备锚的密钥文件名（放在数据目录里，仅当前用户可读）。
+pub const SOFTWARE_ANCHOR_FILE_NAME: &str = "device-anchor.key";
+
+/// 数据根的来源：命令行参数优先于环境变量，都没有就是当前工作目录。
+pub const DATA_ROOT_ENV: &str = "NYARL_DATA_ROOT";
+
+static DATA_ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+/// 装一个进程级数据根（启动时调一次；重复调用保留第一次的值）。
+pub fn set_data_root(root: &Path) {
+    _ = DATA_ROOT.set(root.to_path_buf());
+}
+
+/// 当前数据根；没装过就是 `.`（相对当前工作目录）。
+#[must_use]
+pub fn data_root() -> PathBuf {
+    DATA_ROOT
+        .get()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// 从命令行参数里取 `--data-root PATH` / `--data-root=PATH`（没有就 `None`）。
+#[must_use]
+pub fn data_root_from_args<I: IntoIterator<Item = String>>(args: I) -> Option<PathBuf> {
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if let Some(rest) = arg.strip_prefix("--data-root=") {
+            if !rest.is_empty() {
+                return Some(PathBuf::from(rest));
+            }
+        } else if arg == "--data-root" {
+            if let Some(value) = iter.next() {
+                return Some(PathBuf::from(value));
+            }
+        }
+    }
+    None
+}
+
+/// 解析本轮数据根：显式参数 → 环境变量 [`DATA_ROOT_ENV`] → 当前工作目录。
+#[must_use]
+pub fn resolve_data_root(explicit: Option<PathBuf>) -> PathBuf {
+    if let Some(root) = explicit {
+        return root;
+    }
+    if let Some(root) = std::env::var_os(DATA_ROOT_ENV) {
+        if !root.is_empty() {
+            return PathBuf::from(root);
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
 /// 指定端口的数据目录名（不含父目录）。
 #[must_use]
 pub fn data_dir_name_for_port(port: u16) -> String {
@@ -63,20 +125,44 @@ pub fn legacy_data_dir_name_for_port(port: u16) -> String {
     format!("{LEGACY_DATA_DIR_PREFIX}-{port}")
 }
 
-/// 指定端口的数据目录（相对工作目录）。
+/// 指定端口的数据目录（拼在当前数据根下）。
 #[must_use]
 pub fn data_dir_for_port(port: u16) -> PathBuf {
-    PathBuf::from(".").join(data_dir_name_for_port(port))
+    data_dir_for_port_at(&data_root(), port)
 }
 
-/// 系统临时目录里的一个唯一临时路径，文件名以 [`TEMP_PREFIX`] 开头。
+/// 指定数据根下、指定端口的数据目录。
+#[must_use]
+pub fn data_dir_for_port_at(root: &Path, port: u16) -> PathBuf {
+    root.join(data_dir_name_for_port(port))
+}
+
+/// 数据根下的日志文件。
+#[must_use]
+pub fn log_path() -> PathBuf {
+    log_path_at(&data_root())
+}
+
+/// 指定数据根下的日志文件。
+#[must_use]
+pub fn log_path_at(root: &Path) -> PathBuf {
+    root.join(LOG_FILE_NAME)
+}
+
+/// 数据根下的一个唯一临时路径，文件名以 [`TEMP_PREFIX`] 开头。
 #[must_use]
 pub fn temp_path(kind: &str) -> PathBuf {
+    temp_path_at(&data_root(), kind)
+}
+
+/// 指定数据根下的一个唯一临时路径。
+#[must_use]
+pub fn temp_path_at(root: &Path, kind: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    std::env::temp_dir().join(format!(
+    root.join(format!(
         "{TEMP_PREFIX}{kind}-{}-{nanos}",
         std::process::id()
     ))
@@ -316,5 +402,69 @@ mod tests {
             .to_string_lossy()
             .to_ascii_lowercase()
             .contains("nyarl"));
+    }
+
+    #[test]
+    fn data_root_arg_accepts_both_spellings() {
+        let split = vec![
+            "--data-root".to_owned(),
+            "/tmp/root-a".to_owned(),
+        ];
+        assert_eq!(
+            data_root_from_args(split),
+            Some(PathBuf::from("/tmp/root-a"))
+        );
+
+        let joined = vec!["--data-root=/tmp/root-b".to_owned()];
+        assert_eq!(
+            data_root_from_args(joined),
+            Some(PathBuf::from("/tmp/root-b"))
+        );
+
+        assert_eq!(data_root_from_args(vec!["--chat-window".to_owned()]), None);
+        assert_eq!(data_root_from_args(vec!["--data-root".to_owned()]), None);
+        assert_eq!(data_root_from_args(Vec::new()), None);
+    }
+
+    #[test]
+    fn explicit_data_root_wins_over_everything() {
+        let explicit = PathBuf::from("/tmp/explicit-root");
+        assert_eq!(resolve_data_root(Some(explicit.clone())), explicit);
+    }
+
+    #[test]
+    fn every_path_hangs_under_the_given_root() {
+        let root = PathBuf::from("/tmp/root-probe");
+        for path in [
+            data_dir_for_port_at(&root, 9000),
+            log_path_at(&root),
+            temp_path_at(&root, "probe"),
+            crate::auth::anchor::key_path(&root.join(data_dir_name_for_port(9000))),
+        ] {
+            assert!(
+                path.starts_with(&root),
+                "{} 应位于数据根 {} 下",
+                path.display(),
+                root.display()
+            );
+        }
+        assert_eq!(
+            log_path_at(&root),
+            root.join(LOG_FILE_NAME),
+            "日志文件名仍只在本文件定义"
+        );
+    }
+
+    #[test]
+    fn installed_data_root_drives_the_path_helpers() {
+        // 全局数据根只在本进程装一次：测试用独立前缀，并确认它真的生效。
+        let root = std::env::temp_dir().join(format!(
+            "archive-root-probe-{}",
+            std::process::id()
+        ));
+        set_data_root(&root);
+        assert_eq!(data_root(), root);
+        assert_eq!(data_dir_for_port(9000), root.join(data_dir_name_for_port(9000)));
+        assert!(data_root_from_args(Vec::<String>::new()).is_none());
     }
 }

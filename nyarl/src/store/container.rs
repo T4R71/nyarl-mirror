@@ -201,7 +201,11 @@ pub const SALT_LEN: usize = 16;
 /// 密钥槽里口令校验值的长度。
 pub const VERIFIER_LEN: usize = 32;
 const SLOT_LEN: usize = SALT_LEN + VERIFIER_LEN;
-const SEALED_DEVICE_LEN: usize = 256;
+/// 设备因子密封块的容量上限（头部里的 u16 长度字段实际写入多少由它钳位）。
+///
+/// TPM 的 RSA-2048 OAEP 输出恰好 256 字节，软件锚的 XChaCha20 封装是 72 字节，
+/// 两者都必须放得进这 256 字节，详见 `crate::auth::anchor`。
+pub const SEALED_DEVICE_LEN: usize = 256;
 /// 头部里设备因子长度字段的位置（两个密钥槽之后）。
 const DEVICE_LEN_OFFSET: usize = 1 + SLOT_COUNT * SLOT_LEN;
 /// 区数量：设备区 + 真库区 + 假库区，每区一条独立页链。

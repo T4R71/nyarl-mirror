@@ -178,6 +178,11 @@ pub enum ClientMsg {
     Clipboard { result: Option<bool> },
     /// 前端主动退出（Ctrl+C / F10）
     Bye,
+    /// 请求 daemon 优雅停止：flush 容器、关网络、退出进程。
+    ///
+    /// 只有经 `hello` 认证过的连接能发：daemon 侧先校验 token，之后才把帧交给
+    /// 事件循环，未认证的连接在握手阶段就被断开。
+    Shutdown,
 }
 
 impl ClientMsg {
@@ -267,6 +272,10 @@ pub struct CfgSnapshot {
     pub download_dir: String,
     pub storage_dir: String,
     pub tor_bridge: String,
+    /// 本轮设备锚短码：`hardware` / `software`（空串 = 未初始化）。
+    /// 降级（无硬件锚）时界面与仪表盘必须能直接看到。
+    #[serde(default)]
+    pub device_anchor: String,
 }
 
 /// `TuiState` 里可跨进程传递的部分（渲染与输入所需）。

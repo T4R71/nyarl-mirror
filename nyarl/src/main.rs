@@ -35,11 +35,31 @@ fn init_log() {
     log!("=== {} 启动 ===", nyarl::brand::DISPLAY_NAME);
 }
 
+/// 除 `--data-root` 之外还有没有别的参数（前端与 daemon 都只认这一个开关）。
+fn has_unknown_args(args: &[String], skip: usize) -> bool {
+    let mut iter = args.iter().skip(skip);
+    while let Some(arg) = iter.next() {
+        if arg == "--data-root" {
+            _ = iter.next();
+        } else if !arg.starts_with("--data-root=") {
+            return true;
+        }
+    }
+    false
+}
+
 fn main() {
     nyarl::network::secure::secure_init();
-    init_log();
 
     let args: Vec<String> = std::env::args().collect();
+    // 数据根：--data-root → NYARL_DATA_ROOT → 当前目录。日志、状态文件、聊天窗口
+    // 子进程都要看同一个根，所以先装好再开日志，并把结果写回环境给子进程继承。
+    let explicit_root = nyarl::brand::data_root_from_args(args.iter().skip(1).cloned());
+    let root = nyarl::brand::resolve_data_root(explicit_root);
+    nyarl::brand::set_data_root(&root);
+    std::env::set_var(nyarl::brand::DATA_ROOT_ENV, &root);
+
+    init_log();
 
     // 聊天窗口子进程模式
     if args.iter().any(|a| a == "--chat-window") {
@@ -81,7 +101,7 @@ fn main() {
     }
     let port = config.port;
 
-    if args.len() != 1 {
+    if has_unknown_args(&args, 1) {
         eprintln!("Unsupported command-line arguments");
         std::process::exit(2);
     }

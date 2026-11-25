@@ -180,7 +180,7 @@ fn match_passphrase(
 ///
 /// # Errors
 ///
-/// TPM 解封失败时返回 `PqcError`。
+/// 本轮的设备锚解不开这份密文（锚不可用、密文属于另一种锚）时返回 `PqcError`。
 pub(crate) fn unseal_device_factor(sealed: &[u8]) -> Result<Zeroizing<[u8; 32]>, PqcError> {
     unseal_login_device_secret(sealed)
 }
@@ -189,40 +189,18 @@ pub(crate) fn unseal_device_factor(sealed: &[u8]) -> Result<Zeroizing<[u8; 32]>,
 ///
 /// # Errors
 ///
-/// TPM 密封失败时返回 `PqcError`。
+/// 本轮设备锚不可用或底层加密失败时返回 `PqcError`。
 #[cfg(test)]
 pub(crate) fn seal_device_factor(secret: &[u8; 32]) -> Result<Vec<u8>, PqcError> {
     seal_login_device_secret(secret)
 }
 
-#[cfg(not(test))]
 fn seal_login_device_secret(secret: &[u8; 32]) -> Result<Vec<u8>, PqcError> {
-    crate::auth::tpm::tpm_seal(secret)
+    crate::auth::anchor::seal(secret)
 }
 
-#[cfg(not(test))]
 fn unseal_login_device_secret(sealed: &[u8]) -> Result<Zeroizing<[u8; 32]>, PqcError> {
-    crate::auth::tpm::tpm_unseal(sealed).map(Zeroizing::new)
-}
-
-#[cfg(test)]
-fn seal_login_device_secret(secret: &[u8; 32]) -> Result<Vec<u8>, PqcError> {
-    let test_key = [0xD3; 32];
-    Ok(sealed_box::seal(&test_key, secret))
-}
-
-#[cfg(test)]
-fn unseal_login_device_secret(sealed: &[u8]) -> Result<Zeroizing<[u8; 32]>, PqcError> {
-    let test_key = [0xD3; 32];
-    let plaintext = Zeroizing::new(sealed_box::open(&test_key, sealed)?);
-    if plaintext.len() != 32 {
-        return Err(PqcError::Crypto(
-            "test TPM binding returned an invalid secret length".into(),
-        ));
-    }
-    let mut secret = Zeroizing::new([0u8; 32]);
-    secret.copy_from_slice(plaintext.as_slice());
-    Ok(secret)
+    crate::auth::anchor::unseal(sealed)
 }
 
 pub fn validate_login_passphrase(passphrase: &str) -> Result<(), PqcError> {

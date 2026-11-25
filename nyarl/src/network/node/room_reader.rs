@@ -20,7 +20,7 @@ enum RoomStreamFrame {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_room_reader(
     relay_addr: String,
-    tls_fingerprint: [u8; 32],
+    tls_fingerprint: crate::network::tls::FingerprintSet,
     room_id: [u8; 32],
     relay_signing_public_key: [u8; 32],
     genesis_hash: [u8; 32],

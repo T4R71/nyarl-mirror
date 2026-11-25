@@ -3,7 +3,6 @@
 //! 定义 `FileTransfer` trait，抽象本地和中继两种传输后端。
 
 use crate::crypto::identity::Identity;
-use crate::network::tls::Fingerprint;
 use crate::service::storage_trait::{FileMeta, FileStorage as _, LocalFileStorage};
 use async_trait::async_trait;
 use std::sync::Arc;
@@ -155,7 +154,7 @@ impl FileTransfer for LocalFileTransfer<'_> {
 /// 中继文件传输：通过 TCP 协议与中继通信
 pub struct RelayFileTransfer {
     relay_addr: String,
-    tls_fingerprint: Fingerprint,
+    tls_fingerprint: crate::network::tls::FingerprintSet,
     room_id: [u8; 32],
     peer_id: [u8; 32],
     identity: Arc<Identity>,
@@ -170,7 +169,7 @@ pub struct RelayFileTransfer {
 impl RelayFileTransfer {
     pub fn new(
         relay_addr: String,
-        tls_fingerprint: Fingerprint,
+        tls_fingerprint: crate::network::tls::FingerprintSet,
         room_id: [u8; 32],
         peer_id: [u8; 32],
         identity: Arc<Identity>,

@@ -933,7 +933,12 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
         NetEvent::Error(msg) => {
             app.add_msg(MsgDir::System, "", &crate::ui::l10n::tr_fmt1("error", &msg));
         }
-        NetEvent::RoomCreated { room_id, room_name } => {
+        NetEvent::RoomCreated {
+            room_id,
+            room_name,
+            next_tls_fingerprint,
+        } => {
+            crate::service::room::apply_relay_next_fingerprint(app, &room_id, next_tls_fingerprint);
             // 自己建的房：创建者就是本机，后续踢人与密钥分发都以它为准
             let self_peer = app.net.peer_id_hex.clone();
             app.room.room_creators.insert(room_id, self_peer);
@@ -956,7 +961,9 @@ pub fn handle_net_event(app: &mut App, evt: NetEvent) {
             room_id,
             creator_peer_id_hex,
             creator_identity_pk,
+            next_tls_fingerprint,
         } => {
+            crate::service::room::apply_relay_next_fingerprint(app, &room_id, next_tls_fingerprint);
             if !authorize_mls_peer(
                 app,
                 room_id,

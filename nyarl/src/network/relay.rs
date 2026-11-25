@@ -19,7 +19,8 @@ pub use manager::run_manager;
 use crate::crypto::identity::Identity;
 use crate::network::node::AsyncStream;
 use crate::network::tls::{
-    accept_tls_server, connect_tls_pinned, Fingerprint, FingerprintAlgorithm, TlsCertIdentity,
+    accept_tls_server, connect_tls_pinned_set, Fingerprint, FingerprintAlgorithm, FingerprintSet,
+    TlsCertIdentity,
 };
 use crate::room_protocol::{
     DevelopmentRoomCreateCapability, DevelopmentRoomInviteCore, SignedDevelopmentRoomGenesis,
@@ -37,7 +38,7 @@ pub struct FileUploadMeta<'a> {
 /// 中继房间上下文（relay_addr + my_id + room_id 三元组）
 pub struct RelayCtx<'a> {
     pub relay_addr: &'a str,
-    pub tls_fingerprint: Fingerprint,
+    pub tls_fingerprint: FingerprintSet,
     pub my_id: &'a [u8; 32],
     pub room_id: &'a [u8; 32],
     /// 房间的 relay 长期签名公钥，建房/入房时从 genesis 固定。
@@ -83,15 +84,65 @@ pub(crate) async fn connect_relay_tls(
     host: &str,
     port: u16,
     use_tor: bool,
-    tls_fingerprint: Fingerprint,
+    tls_fingerprint: FingerprintSet,
 ) -> Result<Box<dyn AsyncStream>, String> {
     let stream = crate::network::tor::connect_with_tor(host, port, use_tor)
         .await
         .map_err(|e| format!("relay connect: {e}"))?;
-    connect_tls_pinned(stream, host, Some(tls_fingerprint))
+    connect_tls_pinned_set(stream, host, Some(tls_fingerprint))
         .await
         .map(|stream| -> Box<dyn AsyncStream> { Box::new(stream) })
         .map_err(|e| format!("relay tls connect: {e}"))
+}
+
+/// manager 创建/查询响应的定长前缀：状态字节 + 房间端口 + 房间 TLS 指纹。
+const MANAGER_ROOM_RESPONSE_BASE_LEN: usize = 1 + 2 + 32;
+/// 房间子进程创建响应前缀：状态字节 + 历史条数。
+const ROOM_CREATE_RESPONSE_BASE_LEN: usize = 1 + 2;
+/// 房间子进程加入响应前缀：状态字节 + 历史条数 + 创建者 peer id + 创建者身份公钥。
+const ROOM_JOIN_RESPONSE_BASE_LEN: usize = 1 + 2 + 32 + 32;
+
+/// 从 manager 响应里取「下一张证书指纹」通告。
+///
+/// 通告紧跟定长前缀，签名必须由 relay 长期签名身份签出（链到 genesis 里的锚点）；
+/// 无尾部字节返回 `None`，有尾部但格式或签名不对则失败关闭。
+fn parse_tls_next_fingerprint_announcement(
+    response: &[u8],
+    base_len: usize,
+    relay_signing_public_key: &[u8; 32],
+    room_id: &[u8; 32],
+) -> Result<Option<[u8; 32]>, String> {
+    let Some(announcement) = response.get(base_len..) else {
+        return Ok(None);
+    };
+    if announcement.is_empty() {
+        return Ok(None);
+    }
+    if announcement.len() != crate::network::relay::crypto::TLS_NEXT_FINGERPRINT_ANNOUNCEMENT_LEN
+        || announcement[0] != crate::network::relay::crypto::TLS_NEXT_FINGERPRINT_ANNOUNCE_TAG
+    {
+        return Err("manager TLS fingerprint announcement is malformed".into());
+    }
+    let next: [u8; 32] = announcement
+        .get(1..33)
+        .ok_or("bad next TLS fingerprint")?
+        .try_into()
+        .map_err(|_e| "next TLS fingerprint parse")?;
+    if next.iter().all(|byte| *byte == 0) {
+        return Err("manager TLS fingerprint announcement is all zero".into());
+    }
+    // 与 cert_identity 的前缀一致：签名区从标签后第 33 字节开始。
+    let signature: [u8; 64] = announcement
+        .get(33..97)
+        .ok_or("bad announcement signature")?
+        .try_into()
+        .map_err(|_e| "announcement signature parse")?;
+    let key = ed25519_dalek::VerifyingKey::from_bytes(relay_signing_public_key)
+        .map_err(|_| "relay signing public key is invalid".to_owned())?;
+    let message = crate::network::relay::crypto::tls_next_fingerprint_message(room_id, &next);
+    key.verify_strict(&message, &ed25519_dalek::Signature::from_bytes(&signature))
+        .map_err(|_| "manager TLS fingerprint announcement has a bad signature".to_owned())?;
+    Ok(Some(next))
 }
 
 fn format_relay_endpoint(host: &str, port: u16) -> String {
@@ -209,7 +260,7 @@ fn room_join_request(
 #[allow(clippy::too_many_arguments)]
 pub async fn relay_create_room(
     relay_addr: &str,
-    tls_fingerprint: Fingerprint,
+    tls_fingerprint: FingerprintSet,
     my_id: &[u8; 32],
     room_id: &[u8; 32],
     identity_pk: &[u8; 32],
@@ -222,6 +273,7 @@ pub async fn relay_create_room(
         Vec<([u8; 32], Vec<u8>)>,
         String,
         crate::network::transport::Channel,
+        Option<[u8; 32]>,
     ),
     String,
 > {
@@ -229,8 +281,8 @@ pub async fn relay_create_room(
     let now_ms = crate::room_protocol::unix_time_ms()?;
     capability.validate_at(now_ms)?;
     if &genesis.core.room_id != room_id
-        || genesis.core.relay_tls_fingerprint != tls_fingerprint
-        || genesis.core.relay_tls_fingerprint != capability.relay_tls_fingerprint
+        || !tls_fingerprint.matches(&genesis.core.primary_relay_tls_fingerprint())
+        || genesis.core.relay_tls_fingerprints != capability.relay_tls_fingerprints
         || genesis.core.transport_policy != capability.transport_policy
     {
         return Err("room creation request does not match its capability and genesis".into());
@@ -253,6 +305,8 @@ pub async fn relay_create_room(
     }
 
     let room_port: u16;
+    // 中继在认证握手成功后通告的「下一张证书」指纹（签名覆盖，验不过不采纳）。
+    let mut announced: Option<[u8; 32]>;
     {
         let mut mgr_stream = connect_relay_tls(relay_host, relay_port, use_tor, tls_fingerprint)
             .await
@@ -268,8 +322,7 @@ pub async fn relay_create_room(
         let ok = relay_decrypt_recv(&mut mgr_stream, &tk).await?;
         if ok.first() != Some(&0x00) {
             return Err("manager create failed".into());
-        }
-        if ok.len() < 35 {
+        }        if ok.len() < 35 {
             return Err("manager response too short".into());
         }
         room_port = u16::from_le_bytes(
@@ -283,9 +336,15 @@ pub async fn relay_create_room(
             .ok_or("bad fingerprint")?
             .try_into()
             .map_err(|_e| "fingerprint parse")?;
-        if room_fp != tls_fingerprint {
+        if !tls_fingerprint.matches(&room_fp) {
             return Err("manager returned unexpected TLS fingerprint".into());
         }
+        announced = parse_tls_next_fingerprint_announcement(
+            &ok,
+            MANAGER_ROOM_RESPONSE_BASE_LEN,
+            &genesis.core.relay_signing_public_key,
+            room_id,
+        )?;
     } // mgr_stream dropped here
 
     // -- 阶段2: 连接已由 manager 显式确认 TLS-ready 的房间子进程完成创建 --
@@ -304,8 +363,16 @@ pub async fn relay_create_room(
     if ok.first() != Some(&0x00) {
         return Err("room create failed".into());
     }
-    if ok.len() < 3 {
+    if ok.len() < ROOM_CREATE_RESPONSE_BASE_LEN {
         return Err("room create response too short".into());
+    }
+    if let Some(next) = parse_tls_next_fingerprint_announcement(
+        &ok,
+        ROOM_CREATE_RESPONSE_BASE_LEN,
+        &genesis.core.relay_signing_public_key,
+        room_id,
+    )? {
+        announced = Some(next);
     }
     let history_count = usize::from(u16::from_le_bytes(
         ok.get(1..3)
@@ -327,6 +394,7 @@ pub async fn relay_create_room(
         history,
         format_relay_endpoint(relay_host, room_port),
         tk,
+        announced,
     ))
 }
 
@@ -336,7 +404,7 @@ pub async fn relay_create_room(
 #[allow(clippy::too_many_arguments)]
 pub async fn relay_join_room(
     relay_addr: &str,
-    tls_fingerprint: Fingerprint,
+    tls_fingerprint: FingerprintSet,
     my_id: &[u8; 32],
     room_id: &[u8; 32],
     identity_pk: &[u8; 32],
@@ -351,11 +419,14 @@ pub async fn relay_join_room(
         [u8; 32],
         [u8; 32],
         crate::network::transport::Channel,
+        Option<[u8; 32]>,
     ),
     String,
 > {
     genesis.verify()?;
-    if &genesis.core.room_id != room_id || genesis.core.relay_tls_fingerprint != tls_fingerprint {
+    if &genesis.core.room_id != room_id
+        || !tls_fingerprint.matches(&genesis.core.primary_relay_tls_fingerprint())
+    {
         return Err("room join request does not match its genesis".into());
     }
     let genesis_hash = genesis.hash();
@@ -373,6 +444,8 @@ pub async fn relay_join_room(
 
     // -- 阶段1: 向 Manager 查询房间子进程端口 --
     let room_port: u16;
+    // 中继在认证握手成功后通告的「下一张证书」指纹（签名覆盖，验不过不采纳）。
+    let mut announced: Option<[u8; 32]>;
     {
         let mut mgr_stream = connect_relay_tls(relay_host, relay_port, use_tor, tls_fingerprint)
             .await
@@ -403,9 +476,15 @@ pub async fn relay_join_room(
             .ok_or("bad fingerprint")?
             .try_into()
             .map_err(|_e| "fingerprint parse")?;
-        if room_fp != tls_fingerprint {
+        if !tls_fingerprint.matches(&room_fp) {
             return Err("manager returned unexpected TLS fingerprint".into());
         }
+        announced = parse_tls_next_fingerprint_announcement(
+            &ok,
+            MANAGER_ROOM_RESPONSE_BASE_LEN,
+            &genesis.core.relay_signing_public_key,
+            room_id,
+        )?;
     } // mgr_stream dropped
 
     // -- 阶段2: 连接房间子进程加入 --
@@ -424,8 +503,16 @@ pub async fn relay_join_room(
     if ok.first() != Some(&0x00) {
         return Err("room join failed".into());
     }
-    if ok.len() < 67 {
+    if ok.len() < ROOM_JOIN_RESPONSE_BASE_LEN {
         return Err("join response too short".into());
+    }
+    if let Some(next) = parse_tls_next_fingerprint_announcement(
+        &ok,
+        ROOM_JOIN_RESPONSE_BASE_LEN,
+        &genesis.core.relay_signing_public_key,
+        room_id,
+    )? {
+        announced = Some(next);
     }
     let history_count = usize::from(u16::from_le_bytes(
         ok.get(1..3)
@@ -459,6 +546,7 @@ pub async fn relay_join_room(
         creator_peer_id,
         creator_identity_pk,
         tk,
+        announced,
     ))
 }
 
@@ -466,7 +554,7 @@ pub async fn relay_join_room(
 #[allow(clippy::too_many_arguments)]
 pub async fn relay_rejoin_room(
     room_endpoint: &str,
-    tls_fingerprint: Fingerprint,
+    tls_fingerprint: FingerprintSet,
     relay_signing_public_key: &[u8; 32],
     my_id: &[u8; 32],
     room_id: &[u8; 32],
@@ -541,7 +629,7 @@ pub async fn relay_rejoin_room(
 /// 网络或协议错误时返回。
 pub async fn relay_send_room_msg(
     relay_addr: &str,
-    tls_fingerprint: Fingerprint,
+    tls_fingerprint: FingerprintSet,
     relay_signing_public_key: &[u8; 32],
     sender: &[u8; 32],
     room_id: &[u8; 32],
@@ -694,7 +782,7 @@ pub async fn relay_file_upload_data(
 /// 网络或协议错误时返回。
 pub async fn relay_file_upload_done(
     relay_addr: &str,
-    tls_fingerprint: Fingerprint,
+    tls_fingerprint: FingerprintSet,
     relay_signing_public_key: &[u8; 32],
     my_id: &[u8; 32],
     room_id: &[u8; 32],
@@ -738,7 +826,7 @@ pub async fn relay_file_upload_done(
 /// 数据切片不完整时可能 panic。
 pub async fn relay_file_list(
     relay_addr: &str,
-    tls_fingerprint: Fingerprint,
+    tls_fingerprint: FingerprintSet,
     relay_signing_public_key: &[u8; 32],
     my_id: &[u8; 32],
     room_id: &[u8; 32],
@@ -790,7 +878,7 @@ pub async fn relay_file_list(
 #[allow(clippy::too_many_arguments)]
 pub async fn relay_file_download(
     relay_addr: &str,
-    tls_fingerprint: Fingerprint,
+    tls_fingerprint: FingerprintSet,
     relay_signing_public_key: &[u8; 32],
     my_id: &[u8; 32],
     room_id: &[u8; 32],
@@ -837,7 +925,7 @@ pub async fn relay_file_download(
 /// 数据切片不完整时可能 panic。
 pub async fn relay_file_resume(
     relay_addr: &str,
-    tls_fingerprint: Fingerprint,
+    tls_fingerprint: FingerprintSet,
     relay_signing_public_key: &[u8; 32],
     my_id: &[u8; 32],
     room_id: &[u8; 32],
@@ -898,7 +986,7 @@ pub async fn relay_file_resume(
 /// 网络或协议错误时返回。
 pub async fn relay_file_delete(
     relay_addr: &str,
-    tls_fingerprint: Fingerprint,
+    tls_fingerprint: FingerprintSet,
     relay_signing_public_key: &[u8; 32],
     my_id: &[u8; 32],
     room_id: &[u8; 32],
@@ -942,7 +1030,7 @@ pub async fn relay_file_delete(
 /// 网络或协议错误时返回。
 pub async fn relay_config_update(
     relay_addr: &str,
-    tls_fingerprint: Fingerprint,
+    tls_fingerprint: FingerprintSet,
     relay_signing_public_key: &[u8; 32],
     my_id: &[u8; 32],
     room_id: &[u8; 32],
@@ -987,7 +1075,7 @@ pub async fn relay_config_update(
 pub async fn relay_generate_room_invite_core(
     room_endpoint: &str,
     manager_addr: &str,
-    tls_fingerprint: Fingerprint,
+    tls_fingerprint: FingerprintSet,
     my_id: &[u8; 32],
     room_id: &[u8; 32],
     identity: &Identity,
@@ -996,7 +1084,10 @@ pub async fn relay_generate_room_invite_core(
     endpoints: Vec<(String, [u8; 32])>,
 ) -> Result<DevelopmentRoomInviteCore, String> {
     genesis.verify()?;
-    if &genesis.core.room_id != room_id || genesis.core.relay_tls_fingerprint != tls_fingerprint {
+    if &genesis.core.room_id != room_id
+        || !tls_fingerprint.matches(&genesis.core.primary_relay_tls_fingerprint())
+        || genesis.core.relay_tls_fingerprints != tls_fingerprint
+    {
         return Err("invite generation request does not match its genesis".into());
     }
     let genesis_hash = genesis.hash();
@@ -1045,7 +1136,7 @@ pub async fn relay_generate_room_invite_core(
     );
     let (manager_host, manager_port) = crate::network::tor::parse_host_port(manager_addr)
         .map_err(|e| format!("manager parse: {e}"))?;
-    let core = DevelopmentRoomInviteCore::new(
+    let core = DevelopmentRoomInviteCore::new_with_fingerprints(
         genesis,
         manager_host.to_owned(),
         manager_port,
@@ -1063,5 +1154,101 @@ pub async fn relay_generate_room_invite_core(
                 Err("direct endpoints require the creator identity key".into())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn signed_announcement(
+        signing: &ed25519_dalek::SigningKey,
+        room_id: &[u8; 32],
+        next: &[u8; 32],
+    ) -> Vec<u8> {
+        let message = crate::network::relay::crypto::tls_next_fingerprint_message(room_id, next);
+        let signature = ed25519_dalek::Signer::sign(signing, &message).to_bytes();
+        let mut out = vec![crate::network::relay::crypto::TLS_NEXT_FINGERPRINT_ANNOUNCE_TAG];
+        out.extend_from_slice(next);
+        out.extend_from_slice(&signature);
+        out
+    }
+
+    #[test]
+    fn signed_next_fingerprint_announcement_fills_the_backup_slot() {
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[0x91; 32]);
+        let anchor = signing.verifying_key().to_bytes();
+        let room_id = [0x41u8; 32];
+        let primary = [0x51u8; 32];
+        let next = [0x52u8; 32];
+
+        let mut response = vec![0x00u8; MANAGER_ROOM_RESPONSE_BASE_LEN];
+        response.extend_from_slice(&signed_announcement(&signing, &room_id, &next));
+        let announced = parse_tls_next_fingerprint_announcement(
+            &response,
+            MANAGER_ROOM_RESPONSE_BASE_LEN,
+            &anchor,
+            &room_id,
+        )
+        .expect("signed announcement must verify");
+        assert_eq!(announced, Some(next));
+
+        // 通告只写备用位，主指纹保持当前生效证书。
+        let set = FingerprintSet::single(primary)
+            .with_backup(announced)
+            .expect("backup slot");
+        assert_eq!(set.primary(), primary);
+        assert_eq!(set.backup(), Some(next));
+        assert!(set.matches(&primary) && set.matches(&next));
+
+        // 没有尾部字节 = 没有通告。
+        assert_eq!(
+            parse_tls_next_fingerprint_announcement(
+                &vec![0x00u8; MANAGER_ROOM_RESPONSE_BASE_LEN],
+                MANAGER_ROOM_RESPONSE_BASE_LEN,
+                &anchor,
+                &room_id,
+            )
+            .expect("absent announcement"),
+            None
+        );
+    }
+
+    #[test]
+    fn forged_next_fingerprint_announcement_is_rejected() {
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[0x91; 32]);
+        let anchor = signing.verifying_key().to_bytes();
+        let room_id = [0x41u8; 32];
+        let next = [0x52u8; 32];
+        let base = MANAGER_ROOM_RESPONSE_BASE_LEN;
+
+        // 换掉指纹但保留原签名：签名不再覆盖内容，必须拒绝。
+        let mut tampered = vec![0x00u8; base];
+        let mut announcement = signed_announcement(&signing, &room_id, &next);
+        announcement[1] = 0x53;
+        tampered.extend_from_slice(&announcement);
+        assert!(parse_tls_next_fingerprint_announcement(&tampered, base, &anchor, &room_id).is_err());
+
+        // 别人的长期签名私钥签出的通告：锚点对不上，必须拒绝。
+        let attacker = ed25519_dalek::SigningKey::from_bytes(&[0x92; 32]);
+        let mut forged = vec![0x00u8; base];
+        forged.extend_from_slice(&signed_announcement(&attacker, &room_id, &next));
+        let error = parse_tls_next_fingerprint_announcement(&forged, base, &anchor, &room_id)
+            .expect_err("forged announcement must be rejected");
+        assert!(error.contains("bad signature"), "{error}");
+
+        // 在别的房间名下重用通告：签名的消息里绑定了 room_id。
+        let mut replayed = vec![0x00u8; base];
+        replayed.extend_from_slice(&signed_announcement(&signing, &room_id, &next));
+        assert!(
+            parse_tls_next_fingerprint_announcement(&replayed, base, &anchor, &[0x42u8; 32]).is_err()
+        );
+
+        // 全零指纹没有任何意义，直接拒绝。
+        let mut zero = vec![0x00u8; base];
+        zero.extend_from_slice(
+            &signed_announcement(&signing, &room_id, &[0u8; 32]),
+        );
+        assert!(parse_tls_next_fingerprint_announcement(&zero, base, &anchor, &room_id).is_err());
     }
 }

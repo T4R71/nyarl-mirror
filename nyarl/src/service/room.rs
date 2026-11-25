@@ -37,6 +37,55 @@ fn relay_endpoint(host: &str, port: u16) -> String {
 }
 
 /// 创建 MLS 群聊房间
+/// 把中继签名通告的「下一张证书」指纹写进备用位，并持久化。
+///
+/// 通告只改备用位：当前生效的主指纹永远保留，直到运维真的换证。
+/// 主备相同、全零或空通告一律忽略（`with_backup` 负责判定），不影响连接。
+pub fn apply_relay_next_fingerprint(app: &mut App, room_id: &[u8; 32], next: Option<[u8; 32]>) {
+    let Some(next) = next else {
+        return;
+    };
+    let Some(current) = app.room.room_relay_fingerprints.get(room_id).copied() else {
+        return;
+    };
+    let updated = match current.with_backup(Some(next)) {
+        Ok(updated) => updated,
+        Err(error) => {
+            app.add_msg(
+                MsgDir::System,
+                "",
+                &format!("中继备用证书指纹无效，已忽略: {error}"),
+            );
+            return;
+        }
+    };
+    if updated == current {
+        return;
+    }
+    app.room.room_relay_fingerprints.insert(*room_id, updated);
+    let persisted = match app.storage.as_deref() {
+        Some(storage) => {
+            crate::store::config::set_room_relay_fingerprints(storage, room_id, &updated)
+        }
+        None => Err(crate::error::PqcError::Storage(
+            "application storage is unavailable".into(),
+        )),
+    };
+    if let Err(error) = persisted {
+        app.add_msg(
+            MsgDir::System,
+            "",
+            &format!("中继备用证书指纹未持久化: {error}"),
+        );
+        return;
+    }
+    app.add_msg(
+        MsgDir::System,
+        "",
+        &format!("中继备用证书指纹已登记: {}", hex::encode(next)),
+    );
+}
+
 pub fn create_room(
     app: &mut App,
     capability: &DevelopmentRoomCreateCapability,
@@ -64,9 +113,9 @@ pub fn create_room(
         approval,
     ) {
         Ok(mut state) => {
-            let genesis = match DevelopmentRoomGenesisCore::new(
+            let genesis = match DevelopmentRoomGenesisCore::new_with_fingerprints(
                 rid,
-                capability.relay_tls_fingerprint,
+                capability.relay_tls_fingerprints,
                 capability.relay_signing_public_key,
                 transport_policy,
                 state.room_auth_public_key(),
@@ -98,6 +147,11 @@ pub fn create_room(
                         &rid,
                         &data,
                         transport_policy,
+                    )?;
+                    crate::store::config::set_room_relay_fingerprints(
+                        storage,
+                        &rid,
+                        &capability.relay_tls_fingerprints,
                     )
                 },
             );
@@ -115,10 +169,10 @@ pub fn create_room(
             app.room.room_relays.insert(rid, relay_addr.clone());
             app.room
                 .room_relay_fingerprints
-                .insert(rid, capability.relay_tls_fingerprint);
+                .insert(rid, capability.relay_tls_fingerprints);
             app.send_cmd(NetCmd::CreateRoom {
                 relay: relay_addr,
-                tls_fingerprint: capability.relay_tls_fingerprint,
+                tls_fingerprint: capability.relay_tls_fingerprints,
                 room_name: room_name.to_owned(),
                 room_id: rid,
                 capability: capability.clone(),
@@ -206,6 +260,11 @@ pub fn join_room(
                         &rid,
                         &data,
                         transport_policy,
+                    )?;
+                    crate::store::config::set_room_relay_fingerprints(
+                        storage,
+                        &rid,
+                        &invite.core.relay_tls_fingerprints,
                     )
                 },
             );
@@ -226,13 +285,13 @@ pub fn join_room(
             app.room.room_relays.insert(rid, relay_addr.clone());
             app.room
                 .room_relay_fingerprints
-                .insert(rid, invite.core.relay_tls_fingerprint);
+                .insert(rid, invite.core.relay_tls_fingerprints);
             // 直连优先：先按邀请码里的地址逐条尝试与创建者建 1v1 会话（失败逐条上报），
             // 房间本身仍需经中继加入，因此这里的路径状态随后会被中继路径覆盖为可见值。
             dial_invite_endpoints(app, &invite, &relay_addr);
             app.send_cmd(NetCmd::JoinRoom {
                 relay: relay_addr,
-                tls_fingerprint: invite.core.relay_tls_fingerprint,
+                tls_fingerprint: invite.core.relay_tls_fingerprints,
                 room_id: rid,
                 invite_token: invite.core.invite_token,
                 room_genesis: invite.genesis,
@@ -589,7 +648,8 @@ pub fn generate_room_invite(app: &mut App) {
                 return;
             };
             if room_genesis.core.transport_policy != transport_policy
-                || room_genesis.core.relay_tls_fingerprint != tls_fingerprint
+                || !tls_fingerprint.matches(&room_genesis.core.primary_relay_tls_fingerprint())
+                || room_genesis.core.relay_tls_fingerprints != tls_fingerprint
             {
                 app.add_msg(
                     MsgDir::System,

@@ -13,11 +13,15 @@ static LOG_FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
 pub fn init_debug_log() {
     #[cfg(debug_assertions)]
     {
-        if let Err(error) = crate::brand::migrate_legacy_log(std::path::Path::new(".")) {
+        // 日志跟着数据根走：--data-root 之后日志不再落进进程当前目录。
+        let data_root = crate::brand::data_root();
+        if let Err(error) = crate::brand::migrate_legacy_log(&data_root) {
             eprintln!("log migration failed: {error}");
         }
-        let log_path = std::path::Path::new(crate::brand::LOG_FILE_NAME);
-        if let Ok(f) = std::fs::File::create(log_path) {
+        // 数据根可能还不存在（--data-root 指向新建目录）：先建目录再落日志。
+        _ = std::fs::create_dir_all(&data_root);
+        let log_path = crate::brand::log_path();
+        if let Ok(f) = std::fs::File::create(&log_path) {
             *LOG_FILE.lock() = Some(f);
             LOG_ENABLED.store(true, Ordering::Release);
         }

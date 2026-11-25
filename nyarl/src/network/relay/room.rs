@@ -309,6 +309,7 @@ pub(crate) async fn handle_room_create_with_payload(
     rooms: RoomRegistry,
     db: &RelayDb,
     rk: &[u8; 32],
+    signing: &crate::network::relay::RelaySigningIdentity,
 ) -> Result<(), String> {
     let request = parse_room_create_wire(payload)?;
     let creator = request.peer_id;
@@ -321,7 +322,7 @@ pub(crate) async fn handle_room_create_with_payload(
     let genesis = SignedDevelopmentRoomGenesis::decode(request.genesis)?;
     if capability.token != create_token
         || genesis.core.room_id != rid
-        || genesis.core.relay_tls_fingerprint != capability.relay_tls_fingerprint
+        || genesis.core.relay_tls_fingerprints != capability.relay_tls_fingerprints
         || genesis.core.transport_policy != capability.transport_policy
     {
         return Err("room creation capability or genesis binding mismatch".into());
@@ -413,6 +414,7 @@ pub(crate) async fn handle_room_create_with_payload(
 
     let mut resp = vec![0x00u8];
     resp.extend_from_slice(&0u16.to_le_bytes());
+    resp.extend_from_slice(&crate::network::relay::crypto::tls_next_fingerprint_announcement_from_file(signing, &rid)?);
     transport::send(&mut stream, &tk, &resp)
         .await
         .map_err(|e| e.to_string())?;
@@ -476,6 +478,7 @@ pub(crate) async fn handle_room_join_with_payload(
     rooms: RoomRegistry,
     db: &RelayDb,
     rk: &[u8; 32],
+    signing: &crate::network::relay::RelaySigningIdentity,
 ) -> Result<(), String> {
     let request = parse_room_join_wire(payload)?;
     let joiner = request.peer_id;
@@ -559,6 +562,7 @@ pub(crate) async fn handle_room_join_with_payload(
     resp.extend_from_slice(&history_count.to_le_bytes());
     resp.extend_from_slice(&creator);
     resp.extend_from_slice(&creator_identity_pk);
+    resp.extend_from_slice(&crate::network::relay::crypto::tls_next_fingerprint_announcement_from_file(signing, &rid)?);
     transport::send(&mut stream, &tk, &resp)
         .await
         .map_err(|e| e.to_string())?;
@@ -1256,11 +1260,11 @@ async fn dispatch_room(
     match cmd {
         CMD_ROOM_CREATE => {
             // 创建者首次连接，作为成员加入房间
-            handle_room_create_with_payload(stream, tk, payload, rooms, db, rk).await?;
+            handle_room_create_with_payload(stream, tk, payload, rooms, db, rk, signing).await?;
         }
         CMD_ROOM_JOIN => {
             // 受邀者加入房间
-            handle_room_join_with_payload(stream, tk, payload, rooms, db, rk).await?;
+            handle_room_join_with_payload(stream, tk, payload, rooms, db, rk, signing).await?;
         }
         CMD_ROOM_MSG => handle_room_msg(stream, tk, payload, rooms, db, rk).await?,
         CMD_FILE_UPLOAD_INIT => {

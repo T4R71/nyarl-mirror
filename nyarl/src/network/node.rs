@@ -163,12 +163,16 @@ impl P2PNode {
                             tokio::spawn(async move {
                                 let use_tor = room_genesis.core.transport_policy.requires_tor();
                                 match crate::network::relay::relay_create_room(&relay, tls_fingerprint, &pid, &room_id, &identity_pk, &capability, &id, &room_genesis).await {
-                                    Ok((stream, history, endpoint, tk)) => {
+                                    Ok((stream, history, endpoint, tk, next_tls_fingerprint)) => {
                                         endpoints.write().insert(room_id, endpoint.clone());
                                         trust
                                             .write()
                                             .insert(room_id, room_genesis.core.relay_signing_public_key);
-                                        _ = tx.send(NetEvent::RoomCreated { room_id, room_name });
+                                        _ = tx.send(NetEvent::RoomCreated {
+                                            room_id,
+                                            room_name,
+                                            next_tls_fingerprint,
+                                        });
                                         for (sender, ct) in history {
                                             _ = tx.send(NetEvent::RoomMessage {
                                                 room_id,
@@ -192,7 +196,7 @@ impl P2PNode {
                             tokio::spawn(async move {
                                 let use_tor = room_genesis.core.transport_policy.requires_tor();
                                 match crate::network::relay::relay_join_room(&relay, tls_fingerprint, &pid, &room_id, &identity_pk, &invite_token, &id, &room_genesis).await {
-                                    Ok((stream, history, endpoint, creator_peer_id, creator_identity_pk, tk)) => {
+                                    Ok((stream, history, endpoint, creator_peer_id, creator_identity_pk, tk, next_tls_fingerprint)) => {
                                         endpoints.write().insert(room_id, endpoint.clone());
                                         trust
                                             .write()
@@ -201,6 +205,7 @@ impl P2PNode {
                                             room_id,
                                             creator_peer_id_hex: hex::encode(creator_peer_id),
                                             creator_identity_pk,
+                                            next_tls_fingerprint,
                                         });
                                         // 房间走中继：路径必须显式可见，不允许静默
                                         _ = tx.send(NetEvent::PathChanged {

@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use nyarl::app::{App, MsgDir};
 use nyarl::network::node::NetCmd;
+use nyarl::network::tls::FingerprintSet;
 use nyarl::store::storage::AppStorage;
 use nyarl::ui::term::{input, layout, PanelFocus, TuiState};
 use nyarl::ui::{dialogs, l10n};
@@ -120,6 +121,8 @@ fn main_screen_renders_core_panels() {
     fx.app.room.selected_room = Some(0);
     fx.tui.show_rooms_view = true;
 
+    // 当前用哪把设备锚必须常驻在仪表盘上：降级得看得见
+    fx.app.cfg.cfg_device_anchor = "software".to_owned();
     let screen = render_to_string(&mut fx.app, &mut fx.tui, 120, 32);
 
     assert_screen_contains(&screen, "导航");
@@ -127,6 +130,12 @@ fn main_screen_renders_core_panels() {
     assert_screen_contains(&screen, "仪表");
     assert_screen_contains(&screen, "本地群组");
     assert_screen_contains(&screen, "端口 45555");
+    assert_screen_contains(&screen, "软件锚");
+
+    fx.app.cfg.cfg_device_anchor = "hardware".to_owned();
+    let screen = render_to_string(&mut fx.app, &mut fx.tui, 120, 32);
+    assert_screen_contains(&screen, "硬件锚");
+    assert!(!screen.contains("软件锚"), "用硬件锚时不该显示降级标签");
 }
 
 #[test]
@@ -439,7 +448,7 @@ fn missing_room_transport_policy_blocks_network_commands() {
     fx.app
         .room
         .room_relay_fingerprints
-        .insert(room_id, [0x92; 32]);
+        .insert(room_id, FingerprintSet::single([0x92; 32]));
 
     nyarl::service::room::generate_room_invite(&mut fx.app);
 

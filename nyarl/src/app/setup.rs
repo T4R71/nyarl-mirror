@@ -100,6 +100,7 @@ impl App {
                 cfg_username: cfg.username.clone(),
                 cfg_download_dir: cfg.download_dir.clone(),
                 cfg_storage_dir: cfg.storage_dir.clone(),
+                cfg_device_anchor: String::new(),
             },
             mirror: AppMirror::default(),
         }
@@ -181,6 +182,7 @@ impl App {
                 cfg_username: cfg.username.clone(),
                 cfg_download_dir: cfg.download_dir.clone(),
                 cfg_storage_dir: cfg.storage_dir.clone(),
+                cfg_device_anchor: String::new(),
             },
             mirror: AppMirror {
                 remote: true,
@@ -448,6 +450,39 @@ impl App {
                         &rid_hex[..16],
                         rid == default_rid
                     );
+                    // 指纹集合记录优先；老房间没有记录时退回 genesis 里的主指纹并补写记录。
+                    let stored_fingerprints =
+                        crate::store::config::room_relay_fingerprints(storage, &rid);
+                    let fingerprints = match &stored_fingerprints {
+                        Ok(Some(set)) => Some(*set),
+                        Ok(None) => state
+                            .development_room_genesis()
+                            .map(|genesis| genesis.core.relay_tls_fingerprints),
+                        Err(error) => {
+                            crate::dlog!(
+                                "[room-load] room {} fingerprint record unreadable: {}",
+                                &rid_hex[..16],
+                                error
+                            );
+                            None
+                        }
+                    };
+                    if let Some(fingerprints) = fingerprints {
+                        let needs_persist = matches!(stored_fingerprints, Ok(None));
+                        self.room.room_relay_fingerprints.insert(rid, fingerprints);
+                        if needs_persist {
+                            if let Err(error) = crate::store::config::set_room_relay_fingerprints(
+                                storage,
+                                &rid,
+                                &fingerprints,
+                            ) {
+                                crate::dlog!(
+                                    "[room-load] FAILED to persist room fingerprints: {:?}",
+                                    error
+                                );
+                            }
+                        }
+                    }
                     self.room.rooms.push((rid, name));
                     self.room.room_keys.insert(rid, state);
                 }

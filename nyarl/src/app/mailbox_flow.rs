@@ -29,7 +29,7 @@ pub struct MailboxRoute {
     /// 中继管理端口地址
     pub relay_addr: String,
     /// 中继 TLS 指纹
-    pub tls_fingerprint: [u8; 32],
+    pub tls_fingerprint: crate::network::tls::FingerprintSet,
     /// 该房间是否要求走 Tor
     pub use_tor: bool,
 }

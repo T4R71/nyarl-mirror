@@ -1,4 +1,5 @@
 use crate::error::PqcError;
+use crate::network::tls::{FingerprintSet, FINGERPRINT_SET_SLOT_LEN};
 use crate::store::storage::AppStorage;
 use crate::store::container::PersistMode;
 use rand::RngCore as _;
@@ -15,6 +16,9 @@ const SEALED_BOX_MIN_LEN: usize = 40;
 const MAX_CONFIG_JSON_LEN: usize = 64 * 1024;
 const MAX_CONFIG_RECORD_LEN: usize =
     CONFIG_RECORD_PREFIX.len() + CONFIG_SALT_LEN + SEALED_BOX_MIN_LEN + MAX_CONFIG_JSON_LEN;
+/// 房间指纹集合记录：主指纹 + 备用位。策略记录不可变，指纹随续期可原子更新。
+const ROOM_FINGERPRINTS_RECORD_PREFIX: &[u8] = b"nyarl-room-fingerprints-record-v1\0";
+
 const ROOM_TRANSPORT_RECORD_PREFIX: &[u8] = b"nyarl-room-transport-record-v2\0";
 
 /// 全局 AppStorage 句柄，由 main.rs 初始化
@@ -672,6 +676,79 @@ pub fn set_room_transport_policy(
     })
 }
 
+fn room_fingerprints_storage_key(rid: &[u8; 32]) -> String {
+    format!("room_fingerprints_v1:{}", hex::encode(rid))
+}
+
+fn room_fingerprints_record(
+    rid: &[u8; 32],
+    fingerprints: &FingerprintSet,
+) -> Result<Vec<u8>, PqcError> {
+    let data_key = crate::auth::passphrase::get_data_key()?;
+    let record_key = crate::crypto::kdf::derive_room_transport_policy_key(&data_key, rid)?;
+    let mut plaintext =
+        Vec::with_capacity(ROOM_FINGERPRINTS_RECORD_PREFIX.len() + FINGERPRINT_SET_SLOT_LEN);
+    plaintext.extend_from_slice(ROOM_FINGERPRINTS_RECORD_PREFIX);
+    plaintext.extend_from_slice(&fingerprints.encode_slot());
+    Ok(crate::crypto::sealed_box::seal(&record_key, &plaintext))
+}
+
+/// Read a room's pinned relay TLS fingerprint set.
+///
+/// `Ok(None)` 表示这条记录还没写过（老房间：指纹只存在于 genesis 里）。
+/// 记录存在但解不开、长度或前缀不对时是错误，调用方不能把它当成「没有指纹」。
+///
+/// # Errors
+///
+/// 存储失败、数据密钥未解锁、或记录不可认证时返回错误。
+pub fn room_relay_fingerprints(
+    storage: &AppStorage,
+    rid: &[u8; 32],
+) -> Result<Option<FingerprintSet>, PqcError> {
+    let storage_key = room_fingerprints_storage_key(rid);
+    let record: Option<Vec<u8>> =
+        AppStorage::ks_read(&storage.db, &storage.config_ks, |snapshot, ks| {
+            Ok(snapshot
+                .get(ks, storage_key.as_bytes())
+                .map_err(|e| PqcError::Storage(format!("get room relay fingerprints: {e}")))?
+                .map(|value| value.as_ref().to_vec()))
+        })?;
+    let Some(record) = record else {
+        return Ok(None);
+    };
+    let data_key = crate::auth::passphrase::get_data_key()?;
+    let record_key = crate::crypto::kdf::derive_room_transport_policy_key(&data_key, rid)?;
+    let plaintext = crate::crypto::sealed_box::open(&record_key, &record)?;
+    let expected_len = ROOM_FINGERPRINTS_RECORD_PREFIX.len() + FINGERPRINT_SET_SLOT_LEN;
+    if plaintext.len() != expected_len || !plaintext.starts_with(ROOM_FINGERPRINTS_RECORD_PREFIX) {
+        return Err(PqcError::Crypto(
+            "invalid room relay fingerprints record".into(),
+        ));
+    }
+    let slot = plaintext
+        .get(ROOM_FINGERPRINTS_RECORD_PREFIX.len()..)
+        .ok_or_else(|| PqcError::Crypto("room relay fingerprints slot missing".into()))?;
+    FingerprintSet::decode_slot(slot).map(Some)
+}
+
+/// 写入房间的指纹集合（主 + 备用）。整体覆盖写，记录自带认证前缀。
+///
+/// # Errors
+///
+/// 存储失败、数据密钥未解锁，或指纹集合非法（全零、主备相同）时返回错误。
+pub fn set_room_relay_fingerprints(
+    storage: &AppStorage,
+    rid: &[u8; 32],
+    fingerprints: &FingerprintSet,
+) -> Result<(), PqcError> {
+    let storage_key = room_fingerprints_storage_key(rid);
+    let record = room_fingerprints_record(rid, fingerprints)?;
+    AppStorage::ks_write(&storage.db, &storage.config_ks, |tx, ks| {
+        tx.insert(ks, storage_key.as_bytes(), record.as_slice());
+        Ok(())
+    })
+}
+
 /// Atomically persist a newly created local room state and its immutable
 /// transport policy before any network command is queued.
 ///
@@ -973,6 +1050,54 @@ mod plain_config_tests {
             set_room_transport_policy(&storage, &room_id, TransportPolicy::DirectLocalOnly)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn room_fingerprint_set_record_roundtrips_and_rejects_tampering() {
+        let _guard = crate::auth::passphrase::cached_key_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let storage = AppStorage::open(dir.path().to_str().unwrap()).unwrap();
+        let room_id = [0x75; 32];
+        crate::auth::passphrase::set_cached_key_for_test([0x86; 32]);
+        let storage_key = room_fingerprints_storage_key(&room_id);
+
+        // 老房间没写过这条记录：缺失不是错误，调用方退回 genesis 里的主指纹。
+        assert_eq!(room_relay_fingerprints(&storage, &room_id).unwrap(), None);
+
+        let primary = [0x91; 32];
+        let backup = [0x92; 32];
+        let set = FingerprintSet::new(primary, Some(backup)).unwrap();
+        set_room_relay_fingerprints(&storage, &room_id, &set).unwrap();
+        assert_eq!(
+            room_relay_fingerprints(&storage, &room_id).unwrap(),
+            Some(set)
+        );
+
+        // 旧记录（只有主指纹的槽）读成单元素集合。
+        let legacy_record =
+            room_fingerprints_record(&room_id, &FingerprintSet::single(primary)).unwrap();
+        AppStorage::ks_write(&storage.db, &storage.config_ks, |tx, ks| {
+            tx.insert(ks, storage_key.as_bytes(), legacy_record.as_slice());
+            Ok(())
+        })
+        .unwrap();
+        let legacy = room_relay_fingerprints(&storage, &room_id)
+            .unwrap()
+            .expect("legacy record");
+        assert_eq!(legacy, FingerprintSet::single(primary));
+        assert_eq!(legacy.len(), 1);
+        assert!(legacy.backup().is_none());
+
+        // 密文改一位：解不开就是错误，不能当成「没有指纹」放行。
+        let mut record = room_fingerprints_record(&room_id, &set).unwrap();
+        let last = record.last_mut().unwrap();
+        *last ^= 0x80;
+        AppStorage::ks_write(&storage.db, &storage.config_ks, |tx, ks| {
+            tx.insert(ks, storage_key.as_bytes(), record.as_slice());
+            Ok(())
+        })
+        .unwrap();
+        assert!(room_relay_fingerprints(&storage, &room_id).is_err());
     }
 
     #[test]

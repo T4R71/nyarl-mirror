@@ -730,6 +730,62 @@ pub(super) fn room_history_cleanup(db: &RelayDb, key: &[u8], ttl_secs: u64) {
 /// relay 长期签名私钥：与 TLS 私钥同目录、同权限（unix 0600）。
 pub(crate) const RELAY_SIGNING_KEY_FILE: &str = "relay-manager-data/relay-signing-key.bin";
 
+/// 「下一张证书指纹」文件：续期前由运维写入新证书的 SHA-256 指纹（64 位 hex）。
+/// 文件不存在表示中继没有可通告的下一张证书。
+pub(crate) const RELAY_NEXT_TLS_FINGERPRINT_FILE: &str =
+    "relay-manager-data/relay-next-tls-fingerprint.hex";
+
+/// 通告块标签字节。
+pub(crate) const TLS_NEXT_FINGERPRINT_ANNOUNCE_TAG: u8 = 0x54;
+/// 通告块长度：标签 + 指纹 + Ed25519 签名。
+pub(crate) const TLS_NEXT_FINGERPRINT_ANNOUNCEMENT_LEN: usize = 1 + 32 + 64;
+const TLS_NEXT_FINGERPRINT_LABEL: &[u8; 32] = b"NYARL-TLS-NEXT-FP\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+
+/// 通告签名覆盖的字节：域标签 ‖ room_id ‖ 下一张指纹。
+pub(crate) fn tls_next_fingerprint_message(room_id: &[u8; 32], next: &[u8; 32]) -> Vec<u8> {
+    let mut message = Vec::with_capacity(TLS_NEXT_FINGERPRINT_LABEL.len() + 64);
+    message.extend_from_slice(TLS_NEXT_FINGERPRINT_LABEL);
+    message.extend_from_slice(room_id);
+    message.extend_from_slice(next);
+    message
+}
+
+/// 中继手上的「下一张证书」通告字节；未安排续期时为空。
+///
+/// 指纹文件存在但格式不对时失败关闭，让运维看到问题而不是静默跳过。
+pub(crate) fn tls_next_fingerprint_announcement_from_file(
+    signing: &RelaySigningIdentity,
+    room_id: &[u8; 32],
+) -> Result<Vec<u8>, String> {
+    let next = load_next_tls_fingerprint(RELAY_NEXT_TLS_FINGERPRINT_FILE)?;
+    Ok(signing.tls_next_fingerprint_announcement(room_id, next.as_ref()))
+}
+
+/// 读取已安排的下一张证书指纹；文件缺失返 `None`，格式不合法失败关闭。
+pub(crate) fn load_next_tls_fingerprint(path: &str) -> Result<Option<[u8; 32]>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("read relay next TLS fingerprint {path}: {error}")),
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() != 64 {
+        return Err(format!(
+            "relay next TLS fingerprint {path} must be 64 hex characters"
+        ));
+    }
+    let bytes = hex::decode(trimmed)
+        .map_err(|_| format!("relay next TLS fingerprint {path} is not hex"))?;
+    let fingerprint: [u8; 32] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| format!("relay next TLS fingerprint {path} has an invalid length"))?;
+    Ok(Some(fingerprint))
+}
+
 /// relay 的长期 Ed25519 签名身份。
 ///
 /// 内层握手用它给 `transcript` 签名；公钥写进 genesis 与邀请码，客户端据此固定
@@ -754,6 +810,24 @@ impl RelaySigningIdentity {
 
     fn sign(&self, message: &[u8]) -> [u8; 64] {
         self.signing_key.sign(message).to_bytes()
+    }
+
+    /// 「下一张证书指纹」通告字节（已签名）：`tag ‖ next ‖ sig`。
+    ///
+    /// 中继手上没有下一张证书时返回空字节（客户端按「无通告」处理）。
+    pub(crate) fn tls_next_fingerprint_announcement(
+        &self,
+        room_id: &[u8; 32],
+        next: Option<&[u8; 32]>,
+    ) -> Vec<u8> {
+        let Some(next) = next else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(TLS_NEXT_FINGERPRINT_ANNOUNCEMENT_LEN);
+        out.push(TLS_NEXT_FINGERPRINT_ANNOUNCE_TAG);
+        out.extend_from_slice(next);
+        out.extend_from_slice(&self.sign(&tls_next_fingerprint_message(room_id, next)));
+        out
     }
 
     fn from_stored_seed(path: &str, mut data: Vec<u8>) -> Result<Self, String> {

@@ -318,6 +318,9 @@ static TRANSLATIONS_ZH: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "settings_tpm_bind" => "TPM 绑定:",
     "settings_tpm_available" => "(可用)",
     "settings_tpm_na" => "(不可用)",
+    "anchor_hardware" => "硬件锚",
+    "anchor_software" => "软件锚·降级",
+    "anchor_unknown" => "未选择",
     "settings_use_tor_1v1" => "一对一 Tor",
     "settings_use_tor_relay" => "中继走 Tor",
     "settings_use_tor_na" => "Tor 不可用",
@@ -780,6 +783,9 @@ static TRANSLATIONS_EN: phf::Map<&'static str, &'static str> = phf::phf_map! {
     "settings_tpm_bind" => "TPM Bind:",
     "settings_tpm_available" => "(available)",
     "settings_tpm_na" => "(N/A)",
+    "anchor_hardware" => "HW anchor",
+    "anchor_software" => "SW anchor (degraded)",
+    "anchor_unknown" => "not chosen",
     "settings_use_tor_1v1" => "1v1 via Tor",
     "settings_use_tor_relay" => "Relay via Tor",
     "settings_use_tor_na" => "Tor not available",
@@ -949,6 +955,15 @@ pub fn path_label(path: crate::network::node::PathKind) -> &'static str {
         crate::network::node::PathKind::Direct => tr("path_direct"),
         crate::network::node::PathKind::Relay => tr("path_relay"),
         crate::network::node::PathKind::Unknown => tr("path_unknown"),
+    }
+}
+
+/// 设备锚标签：短码来自 daemon 快照（前端不探测 TPM，判据只在 daemon 侧）。
+pub fn anchor_label(code: &str) -> &'static str {
+    match crate::auth::anchor::AnchorKind::from_code(code) {
+        Some(crate::auth::anchor::AnchorKind::Hardware) => tr("anchor_hardware"),
+        Some(crate::auth::anchor::AnchorKind::Software) => tr("anchor_software"),
+        None => tr("anchor_unknown"),
     }
 }
 

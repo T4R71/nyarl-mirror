@@ -340,7 +340,15 @@ async fn dispatch_manager(
             .await?;
         }
         CMD_ROOM_JOIN => {
-            handle_query_room(&mut stream, &tk, payload, &state.rooms, tls_fingerprint).await?;
+            handle_query_room(
+                &mut stream,
+                &tk,
+                payload,
+                &state.rooms,
+                tls_fingerprint,
+                signing,
+            )
+            .await?;
         }
         // 信箱命令：只存字节，不写访日志、不记来源地址
         CMD_MAILBOX_PUT | CMD_MAILBOX_FETCH | CMD_MAILBOX_ACK => {
@@ -389,9 +397,9 @@ async fn handle_create_room(
     capability.validate_at(now_ms)?;
     if capability.token != create_token
         || capability.relay_port != manager_port
-        || capability.relay_tls_fingerprint != tls_fingerprint
+        || !capability.relay_tls_fingerprints.matches(&tls_fingerprint)
         || genesis.core.room_id != room_id
-        || genesis.core.relay_tls_fingerprint != capability.relay_tls_fingerprint
+        || genesis.core.relay_tls_fingerprints != capability.relay_tls_fingerprints
         || genesis.core.transport_policy != capability.transport_policy
         // 能力与 genesis 必须指名本中继的长期签名公钥。
         || capability.relay_signing_public_key != signing.public_key()
@@ -551,6 +559,7 @@ async fn handle_create_room(
     let mut resp = vec![STATUS_OK];
     resp.extend_from_slice(&room_port.to_le_bytes());
     resp.extend_from_slice(&tls_fingerprint);
+    resp.extend_from_slice(&crate::network::relay::crypto::tls_next_fingerprint_announcement_from_file(signing, &room_id)?);
     transport::send(stream, tk, &resp)
         .await
         .map_err(|e| e.to_string())?;
@@ -571,6 +580,7 @@ async fn handle_query_room(
     payload: &[u8],
     rooms: &Arc<Mutex<HashMap<[u8; 32], RoomInfo>>>,
     tls_fingerprint: [u8; 32],
+    signing: &RelaySigningIdentity,
 ) -> Result<(), String> {
     let request = parse_room_join_wire(payload)?;
     let my_id = request.peer_id;
@@ -610,6 +620,7 @@ async fn handle_query_room(
             let mut resp = vec![STATUS_OK];
             resp.extend_from_slice(&port.to_le_bytes());
             resp.extend_from_slice(&tls_fingerprint);
+            resp.extend_from_slice(&crate::network::relay::crypto::tls_next_fingerprint_announcement_from_file(signing, &room_id)?);
             transport::send(stream, tk, &resp)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -855,7 +866,8 @@ async fn cli_loop(
                                 let capability = DevelopmentRoomCreateCapability {
                                     relay_host: "127.0.0.1".to_owned(),
                                     relay_port: port,
-                                    relay_tls_fingerprint: tls_fingerprint,
+                                    relay_tls_fingerprints:
+                                        crate::network::tls::FingerprintSet::single(tls_fingerprint),
                                     transport_policy: TransportPolicy::DirectLocalOnly,
                                     relay_signing_public_key: signing.public_key(),
                                     issued_at_ms,
@@ -878,10 +890,10 @@ async fn cli_loop(
                                     eprintln!("[CLI] cannot persist room capability: {error}");
                                     break;
                                 }
-                                let code = match crate::format::format_room_create_code(
+                                let code = match crate::room_protocol::format_room_create_code_with_fingerprints(
                                     &capability.relay_host,
                                     capability.relay_port,
-                                    &capability.relay_tls_fingerprint,
+                                    &capability.relay_tls_fingerprints,
                                     &capability.relay_signing_public_key,
                                     capability.transport_policy,
                                     capability.issued_at_ms,

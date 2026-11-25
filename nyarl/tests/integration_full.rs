@@ -3,7 +3,7 @@
 use nyarl::crypto::identity::Identity;
 use nyarl::network::relay::crypto::RelayDb;
 use nyarl::network::tls::{
-    fingerprint_from_certificate_der, FingerprintAlgorithm, TlsCertIdentity,
+    fingerprint_from_certificate_der, FingerprintAlgorithm, FingerprintSet, TlsCertIdentity,
 };
 use nyarl::room_protocol::{
     DevelopmentCreateCapabilityRecord, DevelopmentRoomCreateCapability,
@@ -156,7 +156,7 @@ async fn run_relay_scenario(
         Duration::from_secs(5),
         nyarl::network::relay::relay_create_room(
             &relay_addr,
-            wrong_fingerprint,
+            FingerprintSet::single(wrong_fingerprint),
             &my_id,
             &room_id,
             &identity_pk,
@@ -171,11 +171,11 @@ async fn run_relay_scenario(
         return Err("relay accepted an incorrect TLS fingerprint".to_owned());
     }
 
-    let (stream, history, endpoint, _tk) = tokio::time::timeout(
+    let (stream, history, endpoint, _tk, _announced) = tokio::time::timeout(
         Duration::from_secs(20),
         nyarl::network::relay::relay_create_room(
             &relay_addr,
-            fingerprint,
+            FingerprintSet::single(fingerprint),
             &my_id,
             &room_id,
             &identity_pk,
@@ -200,7 +200,7 @@ async fn run_relay_scenario(
         Duration::from_secs(5),
         nyarl::network::relay::relay_create_room(
             &relay_addr,
-            fingerprint,
+            FingerprintSet::single(fingerprint),
             &my_id,
             &second_room_id,
             &identity_pk,
@@ -248,7 +248,7 @@ async fn manager_uses_pinned_tls_and_authorized_room_creation() {
     let capability = DevelopmentRoomCreateCapability {
         relay_host: "127.0.0.1".to_owned(),
         relay_port: manager_port,
-        relay_tls_fingerprint: tls_identity.fingerprint(),
+        relay_tls_fingerprints: FingerprintSet::single(tls_identity.fingerprint()),
         transport_policy: TransportPolicy::DirectLocalOnly,
         relay_signing_public_key,
         issued_at_ms,

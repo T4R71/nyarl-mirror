@@ -4,7 +4,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 
-use crate::network::tls::Fingerprint;
+use crate::network::tls::FingerprintSet;
 use crate::room_protocol::{
     DevelopmentRoomCreateCapability, DevelopmentRoomInviteCore, SignedDevelopmentRoomGenesis,
 };
@@ -255,11 +255,15 @@ pub enum NetEvent {
     RoomCreated {
         room_id: [u8; 32],
         room_name: String,
+        /// 中继在认证握手成功后签名通告的「下一张证书」指纹；无通告为 `None`。
+        next_tls_fingerprint: Option<[u8; 32]>,
     },
     RoomJoined {
         room_id: [u8; 32],
         creator_peer_id_hex: String,
         creator_identity_pk: [u8; 32],
+        /// 中继在认证握手成功后签名通告的「下一张证书」指纹；无通告为 `None`。
+        next_tls_fingerprint: Option<[u8; 32]>,
     },
     RoomMemberJoined {
         room_id: [u8; 32],
@@ -330,7 +334,7 @@ pub enum NetCmd {
     },
     CreateRoom {
         relay: String,
-        tls_fingerprint: Fingerprint,
+        tls_fingerprint: FingerprintSet,
         room_name: String,
         room_id: [u8; 32],
         capability: DevelopmentRoomCreateCapability,
@@ -338,14 +342,14 @@ pub enum NetCmd {
     },
     JoinRoom {
         relay: String,
-        tls_fingerprint: Fingerprint,
+        tls_fingerprint: FingerprintSet,
         room_id: [u8; 32],
         invite_token: [u8; 16],
         room_genesis: SignedDevelopmentRoomGenesis,
     },
     RoomMsg {
         relay: String,
-        tls_fingerprint: Fingerprint,
+        tls_fingerprint: FingerprintSet,
         room_id: [u8; 32],
         text: Vec<u8>,
         use_tor: bool,
@@ -353,7 +357,7 @@ pub enum NetCmd {
     /// 房间文件上传
     RoomFileUpload {
         relay: String,
-        tls_fingerprint: Fingerprint,
+        tls_fingerprint: FingerprintSet,
         room_id: [u8; 32],
         path: std::path::PathBuf,
         file_id: [u8; 16],
@@ -368,14 +372,14 @@ pub enum NetCmd {
     /// 请求文件列表
     RoomFileList {
         relay: String,
-        tls_fingerprint: Fingerprint,
+        tls_fingerprint: FingerprintSet,
         room_id: [u8; 32],
         use_tor: bool,
     },
     /// 下载文件块
     RoomFileDownload {
         relay: String,
-        tls_fingerprint: Fingerprint,
+        tls_fingerprint: FingerprintSet,
         room_id: [u8; 32],
         file_id: [u8; 16],
         chunk_idx: u32,
@@ -384,7 +388,7 @@ pub enum NetCmd {
     /// 更新房间配置
     RoomConfigUpdate {
         relay: String,
-        tls_fingerprint: Fingerprint,
+        tls_fingerprint: FingerprintSet,
         room_id: [u8; 32],
         config_json: String,
         use_tor: bool,
@@ -392,14 +396,14 @@ pub enum NetCmd {
     /// 删除房间文件
     RoomFileDelete {
         relay: String,
-        tls_fingerprint: Fingerprint,
+        tls_fingerprint: FingerprintSet,
         room_id: [u8; 32],
         file_id: [u8; 16],
         use_tor: bool,
     },
     RoomInviteGen {
         relay: String,
-        tls_fingerprint: Fingerprint,
+        tls_fingerprint: FingerprintSet,
         room_id: [u8; 32],
         room_genesis: SignedDevelopmentRoomGenesis,
         /// 要写进邀请码的可达地址；节点会把每条绑定到自己的 peer_id
@@ -414,7 +418,7 @@ pub enum NetCmd {
         /// 与对端共享的房间：决定中继信任锚（长期签名公钥）
         room_id: [u8; 32],
         relay_addr: String,
-        tls_fingerprint: Fingerprint,
+        tls_fingerprint: FingerprintSet,
         plaintext: Vec<u8>,
         use_tor: bool,
     },
@@ -425,7 +429,7 @@ pub enum NetCmd {
     MailboxSendRoom {
         room_id: [u8; 32],
         relay_addr: String,
-        tls_fingerprint: Fingerprint,
+        tls_fingerprint: FingerprintSet,
         /// 收件人 `(peer_id, PMK)`，长度已由 app 限在扇出上限内
         recipients: Vec<([u8; 32], [u8; 32])>,
         /// 房间密文（MLS）
@@ -436,7 +440,7 @@ pub enum NetCmd {
     MailboxPollRoom {
         room_id: [u8; 32],
         relay_addr: String,
-        tls_fingerprint: Fingerprint,
+        tls_fingerprint: FingerprintSet,
         /// 已知成员 `(peer_id, PMK)`：标签按它们逐个派生
         peers: Vec<([u8; 32], [u8; 32])>,
         use_tor: bool,
@@ -447,7 +451,7 @@ pub enum NetCmd {
         pmk: [u8; 32],
         room_id: [u8; 32],
         relay_addr: String,
-        tls_fingerprint: Fingerprint,
+        tls_fingerprint: FingerprintSet,
         use_tor: bool,
     },
 }

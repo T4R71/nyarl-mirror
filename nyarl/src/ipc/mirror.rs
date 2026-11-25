@@ -70,6 +70,7 @@ pub fn capture(app: &App, tui: &TuiState) -> UiSnapshot {
                 download_dir: app.cfg.cfg_download_dir.clone(),
                 storage_dir: app.cfg.cfg_storage_dir.clone(),
                 tor_bridge: app.cfg.cfg_tor_bridge.clone(),
+                device_anchor: app.cfg.cfg_device_anchor.clone(),
             },
         },
         tui: TuiSnapshot {
@@ -152,6 +153,7 @@ pub fn apply(snapshot: &UiSnapshot, app: &mut App, tui: &mut TuiState) {
     app.cfg.cfg_download_dir.clone_from(&cfg.download_dir);
     app.cfg.cfg_storage_dir.clone_from(&cfg.storage_dir);
     app.cfg.cfg_tor_bridge.clone_from(&cfg.tor_bridge);
+    app.cfg.cfg_device_anchor.clone_from(&cfg.device_anchor);
 
     let tui_snap = &snapshot.tui;
     tui.dialogs = tui_snap.dialogs.clone();

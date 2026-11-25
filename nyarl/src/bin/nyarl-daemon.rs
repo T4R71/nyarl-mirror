@@ -27,11 +27,38 @@ fn init_log() {
     }));
 }
 
+/// 除 `--data-root` 之外还有没有别的参数（daemon 只认这一个开关）。
+fn has_unknown_args(args: &[String], skip: usize) -> bool {
+    let mut iter = args.iter().skip(skip);
+    while let Some(arg) = iter.next() {
+        if arg == "--data-root" {
+            _ = iter.next();
+        } else if !arg.starts_with("--data-root=") {
+            return true;
+        }
+    }
+    false
+}
+
 fn main() {
     nyarl::network::secure::secure_init();
-    init_log();
 
     let args: Vec<String> = std::env::args().collect();
+    // 数据根：--data-root → NYARL_DATA_ROOT → 当前目录。所有落盘路径（容器、token
+    // 状态文件、日志、临时产物、设备锚密钥）都拼在它下面。
+    let explicit_root = nyarl::brand::data_root_from_args(args.iter().skip(1).cloned());
+    let root = nyarl::brand::resolve_data_root(explicit_root);
+    nyarl::brand::set_data_root(&root);
+    std::env::set_var(nyarl::brand::DATA_ROOT_ENV, &root);
+
+    init_log();
+    if has_unknown_args(&args, 1) {
+        eprintln!(
+            "Usage: {} [--data-root DIR]",
+            nyarl::brand::DAEMON_BINARY_NAME
+        );
+        std::process::exit(2);
+    }
 
     // 聊天窗口子进程模式：daemon 派生的子窗口复用同一个二进制
     if args.iter().any(|a| a == "--chat-window") {
@@ -65,9 +92,10 @@ fn main() {
     }
 
     log!(
-        "=== {} started (pid {}) ===",
+        "=== {} started (pid {}), data root {} ===",
         nyarl::brand::DISPLAY_NAME,
-        std::process::id()
+        std::process::id(),
+        root.display()
     );
     match nyarl::daemon::server::run() {
         Ok(()) => log!("=== {} stopped ===", nyarl::brand::DISPLAY_NAME),

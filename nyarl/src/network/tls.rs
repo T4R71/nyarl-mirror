@@ -17,6 +17,174 @@ pub const FINGERPRINT_LEN: usize = 32;
 
 pub type Fingerprint = [u8; FINGERPRINT_LEN];
 
+/// 一个中继最多固定两张证书：当前生效 + 下一张（续期备用）。
+pub const MAX_PINNED_FINGERPRINTS: usize = 2;
+
+/// 载荷里固定预留的指纹槽：主指纹 + 备用位（备用位全零表示未设置）。
+pub const FINGERPRINT_SET_SLOT_LEN: usize = FINGERPRINT_LEN * MAX_PINNED_FINGERPRINTS;
+
+/// 可接受的中继证书指纹集合：1–2 个，任一匹配即通过。
+///
+/// `primary` 是当前生效证书的指纹，`backup` 是下一张证书（续期）的指纹。
+/// 备用位只由中继签名通告写入；匹配走常量时间，不因命中位置不同而提前返回。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FingerprintSet {
+    primary: Fingerprint,
+    backup: Option<Fingerprint>,
+}
+
+impl FingerprintSet {
+    /// # Errors
+    ///
+    /// 主指纹或备用指纹全零时返回 [`PqcError::Format`]。
+    pub fn new(primary: Fingerprint, backup: Option<Fingerprint>) -> Result<Self, PqcError> {
+        if primary.iter().all(|byte| *byte == 0) {
+            return Err(PqcError::Format(
+                "relay TLS fingerprint must not be all zero".into(),
+            ));
+        }
+        let backup = match backup {
+            // 备用位与主指纹相同视为未设置：同一张证书只有一种表达。
+            Some(backup) if backup == primary => None,
+            Some(backup) => {
+                if backup.iter().all(|byte| *byte == 0) {
+                    return Err(PqcError::Format(
+                        "relay backup TLS fingerprint must not be all zero".into(),
+                    ));
+                }
+                Some(backup)
+            }
+            None => None,
+        };
+        Ok(Self { primary, backup })
+    }
+
+    /// 单指纹集合。调用方负责保证 `primary` 非全零。
+    #[must_use]
+    pub const fn single(primary: Fingerprint) -> Self {
+        Self {
+            primary,
+            backup: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn primary(&self) -> Fingerprint {
+        self.primary
+    }
+
+    #[must_use]
+    pub const fn backup(&self) -> Option<Fingerprint> {
+        self.backup
+    }
+
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        if self.backup.is_some() {
+            2
+        } else {
+            1
+        }
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// 依次给出主指纹与（若存在）备用指纹。
+    pub fn fingerprints(&self) -> impl Iterator<Item = Fingerprint> + '_ {
+        std::iter::once(self.primary).chain(self.backup)
+    }
+
+    /// 写入或清除备用位（`None` 表示清除）。
+    ///
+    /// # Errors
+    ///
+    /// 备用指纹全零时返回错误。
+    pub fn with_backup(self, backup: Option<Fingerprint>) -> Result<Self, PqcError> {
+        Self::new(self.primary, backup)
+    }
+
+    /// 常量时间成员判定：两个槽都参与比较，命中位置不影响耗时。
+    #[must_use]
+    pub fn matches(&self, candidate: &Fingerprint) -> bool {
+        use subtle::ConstantTimeEq as _;
+        let backup_slot = self.backup.unwrap_or([0u8; FINGERPRINT_LEN]);
+        let primary_hit = candidate.ct_eq(&self.primary);
+        // 备用位未设置时按「不命中」计算，但比较本身照常执行。
+        let backup_hit = candidate.ct_eq(&backup_slot)
+            & subtle::Choice::from(u8::from(self.backup.is_some()));
+        bool::from(primary_hit | backup_hit)
+    }
+
+    /// 固定长度槽：主指纹 + 备用位（全零表示无备用）。
+    #[must_use]
+    pub fn encode_slot(&self) -> [u8; FINGERPRINT_SET_SLOT_LEN] {
+        let mut slot = [0u8; FINGERPRINT_SET_SLOT_LEN];
+        slot[..FINGERPRINT_LEN].copy_from_slice(&self.primary);
+        if let Some(backup) = self.backup {
+            slot[FINGERPRINT_LEN..].copy_from_slice(&backup);
+        }
+        slot
+    }
+
+    /// # Errors
+    ///
+    /// 槽长度不符、主指纹全零或备用位格式非法时返回错误。
+    pub fn decode_slot(slot: &[u8]) -> Result<Self, PqcError> {
+        if slot.len() != FINGERPRINT_SET_SLOT_LEN {
+            return Err(PqcError::Format(format!(
+                "relay TLS fingerprint slot must be {FINGERPRINT_SET_SLOT_LEN} bytes"
+            )));
+        }
+        let mut primary = [0u8; FINGERPRINT_LEN];
+        primary.copy_from_slice(&slot[..FINGERPRINT_LEN]);
+        let rest = &slot[FINGERPRINT_LEN..];
+        let backup = if rest.iter().all(|byte| *byte == 0) {
+            None
+        } else {
+            let mut backup = [0u8; FINGERPRINT_LEN];
+            backup.copy_from_slice(rest);
+            Some(backup)
+        };
+        Self::new(primary, backup)
+    }
+
+    /// `主指纹` 或 `主指纹,备用指纹`，均为 64 位 hex。
+    #[must_use]
+    pub fn format_hex(&self) -> String {
+        match self.backup {
+            Some(backup) => format!("{},{}", hex::encode(self.primary), hex::encode(backup)),
+            None => hex::encode(self.primary),
+        }
+    }
+
+    /// # Errors
+    ///
+    /// hex 长度不合法或条目超过两条时返回错误。
+    pub fn parse_hex(input: &str) -> Result<Self, PqcError> {
+        let mut parts = input.split(',');
+        let primary = parse_fingerprint_hex(parts.next().unwrap_or_default())?;
+        let backup = match parts.next() {
+            Some(backup) => Some(parse_fingerprint_hex(backup)?),
+            None => None,
+        };
+        if parts.next().is_some() {
+            return Err(PqcError::Format(
+                "relay TLS fingerprint list carries more than two entries".into(),
+            ));
+        }
+        Self::new(primary, backup)
+    }
+}
+
+impl From<Fingerprint> for FingerprintSet {
+    fn from(fingerprint: Fingerprint) -> Self {
+        Self::single(fingerprint)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum FingerprintAlgorithm {
     #[default]
@@ -134,14 +302,14 @@ impl TlsCertIdentity {
 
 #[derive(Debug)]
 struct PinnedFingerprintVerifier {
-    expected_fingerprint: Fingerprint,
+    expected_fingerprints: FingerprintSet,
     algorithm: FingerprintAlgorithm,
 }
 
 impl PinnedFingerprintVerifier {
-    fn new(expected_fingerprint: Fingerprint, algorithm: FingerprintAlgorithm) -> Self {
+    fn new(expected_fingerprints: FingerprintSet, algorithm: FingerprintAlgorithm) -> Self {
         Self {
-            expected_fingerprint,
+            expected_fingerprints,
             algorithm,
         }
     }
@@ -157,7 +325,7 @@ impl ServerCertVerifier for PinnedFingerprintVerifier {
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
         let actual = fingerprint_from_certificate_der(end_entity.as_ref(), self.algorithm);
-        if actual != self.expected_fingerprint {
+        if !self.expected_fingerprints.matches(&actual) {
             return Err(rustls::Error::General(
                 "TLS pinned fingerprint mismatch".into(),
             ));
@@ -221,7 +389,19 @@ pub async fn connect_tls_pinned<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let expected = expected_fingerprint
+    connect_tls_pinned_set(stream, host, expected_fingerprint.map(FingerprintSet::single)).await
+}
+
+/// 用 1–2 个固定指纹建立客户端 TLS 连接；任一指纹匹配即通过。
+pub async fn connect_tls_pinned_set<S>(
+    stream: S,
+    host: &str,
+    expected_fingerprints: Option<FingerprintSet>,
+) -> Result<tokio_rustls::client::TlsStream<S>, PqcError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let expected = expected_fingerprints
         .ok_or_else(|| PqcError::Network("TLS 连接缺少固定指纹 生产路径默认拒绝".into()))?;
     let verifier = Arc::new(PinnedFingerprintVerifier::new(
         expected,
@@ -330,5 +510,93 @@ mod tests {
         );
         assert_eq!(a, b);
         assert_eq!(a, identity.fingerprint());
+    }
+
+    fn verify_with_set(
+        identity: &TlsCertIdentity,
+        set: FingerprintSet,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let verifier = PinnedFingerprintVerifier::new(set, FingerprintAlgorithm::Sha256);
+        let cert = CertificateDer::from(identity.certificate_der().to_vec());
+        verifier.verify_server_cert(
+            &cert,
+            &[],
+            &ServerName::try_from("localhost").unwrap(),
+            &[],
+            UnixTime::now(),
+        )
+    }
+
+    #[test]
+    fn fingerprint_set_accepts_either_pinned_certificate() {
+        let identity = TlsCertIdentity::generate_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let live = identity.fingerprint();
+        let next = [0x22u8; FINGERPRINT_LEN];
+        // 主指纹命中
+        let set = FingerprintSet::new(live, Some(next)).unwrap();
+        assert_eq!(set.len(), 2);
+        assert!(verify_with_set(&identity, set).is_ok());
+        // 备用位命中（中继已换到下一张证书）
+        let set = FingerprintSet::new(next, Some(live)).unwrap();
+        assert!(verify_with_set(&identity, set).is_ok());
+        // 单元素集合仍然可用
+        assert!(verify_with_set(&identity, FingerprintSet::single(live)).is_ok());
+    }
+
+    #[test]
+    fn fingerprint_set_rejects_unpinned_certificate() {
+        let identity = TlsCertIdentity::generate_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let mut other = identity.fingerprint();
+        other[0] ^= 0xff;
+        let set = FingerprintSet::new(other, Some([0x33u8; FINGERPRINT_LEN])).unwrap();
+        assert!(verify_with_set(&identity, set).is_err());
+        let single = FingerprintSet::single(other);
+        assert!(verify_with_set(&identity, single).is_err());
+    }
+
+    #[test]
+    fn fingerprint_set_slot_roundtrips_and_rejects_bad_input() {
+        let primary = [0x11u8; FINGERPRINT_LEN];
+        let backup = [0x22u8; FINGERPRINT_LEN];
+        let set = FingerprintSet::new(primary, Some(backup)).unwrap();
+        let slot = set.encode_slot();
+        assert_eq!(slot.len(), FINGERPRINT_SET_SLOT_LEN);
+        assert_eq!(FingerprintSet::decode_slot(&slot).unwrap(), set);
+        assert_eq!(FingerprintSet::decode_slot(&slot).unwrap().backup(), Some(backup));
+
+        // 备用位全零 → 单元素集合
+        let single = FingerprintSet::single(primary);
+        let slot = single.encode_slot();
+        assert_eq!(&slot[FINGERPRINT_LEN..], &[0u8; FINGERPRINT_LEN]);
+        assert_eq!(FingerprintSet::decode_slot(&slot).unwrap(), single);
+        assert!(FingerprintSet::decode_slot(&slot[..FINGERPRINT_LEN]).is_err());
+
+        // 主指纹全零、备用指纹全零、与主指纹重复都按既定语义处理
+        assert!(FingerprintSet::new([0u8; FINGERPRINT_LEN], None).is_err());
+        assert!(FingerprintSet::new(primary, Some([0u8; FINGERPRINT_LEN])).is_err());
+        assert_eq!(
+            FingerprintSet::new(primary, Some(primary)).unwrap(),
+            single
+        );
+        assert!(FingerprintSet::decode_slot(&[0u8; FINGERPRINT_SET_SLOT_LEN]).is_err());
+    }
+
+    #[test]
+    fn fingerprint_set_hex_carries_primary_and_backup() {
+        let primary = [0x11u8; FINGERPRINT_LEN];
+        let backup = [0x22u8; FINGERPRINT_LEN];
+        let set = FingerprintSet::new(primary, Some(backup)).unwrap();
+        assert_eq!(FingerprintSet::parse_hex(&set.format_hex()).unwrap(), set);
+        assert_eq!(
+            FingerprintSet::parse_hex(&hex::encode(primary)).unwrap(),
+            FingerprintSet::single(primary)
+        );
+        let three = format!(
+            "{},{},{}",
+            hex::encode(primary),
+            hex::encode(backup),
+            hex::encode([0x33u8; FINGERPRINT_LEN])
+        );
+        assert!(FingerprintSet::parse_hex(&three).is_err());
     }
 }

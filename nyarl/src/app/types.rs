@@ -232,7 +232,8 @@ pub struct AppRoom {
     pub peer_key_packages: HashMap<String, Vec<u8>>,
     pub message_cache: HashMap<[u8; 32], Vec<Message>>,
     pub room_relays: HashMap<[u8; 32], String>, // room_id → relay_addr
-    pub room_relay_fingerprints: HashMap<[u8; 32], [u8; 32]>, // room_id → tls fingerprint
+    /// room_id → 中继 TLS 指纹集合（主 + 备用位）。
+    pub room_relay_fingerprints: HashMap<[u8; 32], crate::network::tls::FingerprintSet>,
     /// Relay-authenticated identities allowed to complete the room's MLS join flow.
     pub authorized_mls_peers: HashMap<([u8; 32], String), [u8; 32]>,
     /// MLS control messages waiting for a matching authenticated 1v1 session.
@@ -280,6 +281,8 @@ pub struct AppCfg {
     pub cfg_username: String,
     pub cfg_download_dir: String,
     pub cfg_storage_dir: String,
+    /// 本轮设备锚短码（daemon 采集，前端只读渲染）：`hardware` / `software`。
+    pub cfg_device_anchor: String,
 }
 
 pub struct App {
