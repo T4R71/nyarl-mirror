@@ -26,15 +26,6 @@ pub const MSG_SENT_BG: Color = Color::Rgb(60, 60, 68);
 pub const MSG_RECEIVED_BG: Color = Color::Rgb(36, 36, 40);
 pub const MSG_SYSTEM: Color = Color::Rgb(100, 100, 110);
 
-/// 模糊占位字符（反 OCR）
-pub const OBFUSCATION_CHAR: char = '▓';
-
-/// 返回等长模糊占位字符串
-pub fn obfuscate_message(text: &str) -> String {
-    let width = unicode_width::UnicodeWidthStr::width(text);
-    std::iter::repeat_n(OBFUSCATION_CHAR, width).collect()
-}
-
 /// 简单哈希（用于消息 ID 稳定排序）
 pub fn simple_hash(s: &str) -> u32 {
     let mut h: u32 = 0x811C_9DC5;

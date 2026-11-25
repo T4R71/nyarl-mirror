@@ -75,7 +75,9 @@ pub fn render_messages(
         } else {
             let sender = &msg.sender;
 
-            let text_display = theme::obfuscate_message(&msg.text);
+            // 消息正文直接显示：此前无条件过 theme::obfuscate_message，
+            // 导致所有非系统消息在界面上永远是 ▓，用户看不到任何内容。
+            let text_display = msg.text.clone();
 
             let is_me = msg.dir == "Sent";
             let sender_color = if is_me {

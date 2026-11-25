@@ -87,6 +87,25 @@ pub fn render_ui(f: &mut Frame, app: &mut App, tui: &mut TuiState) {
         dialogs::render_room_file_list_inline(f, rooms_area, app, tui, rooms_focused);
     } else if tui.show_rooms_view {
         rooms::render_rooms(f, rooms_area, app, tui, rooms_focused);
+    } else {
+        // 聊天主视图：消息列表 + 输入框。
+        // 缺这条分支时右侧整块空白：消息与输入框都不会出现在界面上。
+        let chat_layout = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(3), Constraint::Length(3)])
+            .split(rooms_area);
+        let messages_area = *chat_layout.first().expect("chat layout has 2 rows");
+        let input_area = *chat_layout.get(1).expect("chat layout has 2 rows");
+        let messages_focused = matches!(
+            tui.focused_panel,
+            crate::ui::term::state::PanelFocus::Messages
+        );
+        let input_focused = matches!(
+            tui.focused_panel,
+            crate::ui::term::state::PanelFocus::Input
+        );
+        chat::render_messages(f, messages_area, app, tui, messages_focused);
+        chat::render_input(f, input_area, app, tui, input_focused);
     }
 
     // ── 仪表面板 ──

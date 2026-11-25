@@ -536,3 +536,24 @@ fn representative_tui_states_render_on_small_viewports() {
         fx.tui.login.show_login = false;
     }
 }
+
+/// 默认主视图必须真的画出消息区与输入框。
+///
+/// 回归用例：layout::render_ui 曾经漏掉「普通聊天视图」这条 else 分支，
+/// chat::render_messages 与 chat::render_input 在生产代码里没有任何调用点，
+/// 打开软件后右侧整块空白。
+#[test]
+fn default_view_renders_message_panel_and_input_box() {
+    let _guard = lock_ui_tests();
+    let mut fx = fixture();
+    fx.app.add_msg(MsgDir::Sent, "", "hello-from-regression-test");
+
+    let screen = render_to_string(&mut fx.app, &mut fx.tui, 100, 30);
+    assert_screen_contains(&screen, l10n::tr("messages"));
+    assert_screen_contains(&screen, l10n::tr("input_label"));
+    // 消息区不能是空面板：至少要出现刚加进去的那条消息正文
+    assert!(
+        screen.contains("hello-from-regression-test"),
+        "聊天主视图没有渲染消息正文（曾被无条件打码成 ▓）:\n{screen}"
+    );
+}
