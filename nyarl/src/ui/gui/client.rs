@@ -1,130 +1,25 @@
 //! 语义通道的客户端。
 //!
-//! 界面只认 [`Backend`] 这一层：发命令、收事件，不关心对面是假后端还是真 daemon。
-//! 现在接的是 [`FakeBackend`]（本地生成示例数据），真实 TCP 客户端等 daemon 侧的语义
-//! 协议落地后再照下面 `TODO(协议对接)` 那段写的对接点补上。
+//! 界面只认 [`Backend`] 这一层：发命令、收事件，不关心对面是谁。
 //!
-//! 契约：`I:\K\.plan\20261126-semantic-ipc.md` 第二章。
+//! - [`IpcBackend`]：真客户端。后台线程按契约（`I:\K\.plan\20261126-semantic-ipc.md`
+//!   §2.2–§2.6）连 `nyarl-daemon`：首帧 `Hello { kind: Some("semantic") }`，
+//!   命令经发件队列写进 socket，事件经 `std::sync::mpsc` 回界面，断线自动重连。
+//! - [`FakeBackend`]：本地假数据，给无窗口的界面测试用。
+//!
+//! 契约类型就是 `crate::ipc::semantic` 那一份（daemon 侧同一份定义），这里不再镜像。
 
 use std::collections::VecDeque;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
+use crate::brand;
+use crate::daemon::client::DaemonClient;
+use crate::ipc::proto::{ClientMsg, DaemonMsg};
+use crate::ipc::token;
 
-// ── 契约 §2.4 的类型（镜像） ──
-//
-// TODO(协议对接): daemon 侧把类型写进 `src/ipc/semantic.rs` 之后，删掉这一组镜像，
-// 改成 `use crate::ipc::semantic::{PeerInfo, RoomInfo, SemanticCmd, SemanticEvt, SemanticState};`。
-// 字段名、顺序与 serde 属性与契约逐字一致，届时界面与假后端都不用改。
-
-/// 前端 → daemon（契约 §2.4）。`id` 由前端自增，随 `Cmd { id, cmd }` 发出，
-/// daemon 在 [`SemanticEvt::Done`] 里原样回传。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[allow(dead_code)] // 部分变体（Kick/Leave/Quit…）等界面接上对应操作后才构造
-pub enum SemanticCmd {
-    SendText {
-        room: Option<String>,
-        text: String,
-    },
-    CreateRoom {
-        name: String,
-    },
-    JoinRoom {
-        invite: String,
-    },
-    GenerateInvite {
-        room: String,
-    },
-    Kick {
-        room: String,
-        peer: String,
-    },
-    Leave {
-        room: String,
-    },
-    Pin {
-        room: String,
-        pinned: bool,
-    },
-    SetConfig {
-        key: String,
-        value: String,
-    },
-    Connect {
-        target: String,
-    },
-    Disconnect,
-    Refresh,
-    Quit,
-}
-
-/// daemon → 前端（契约 §2.4）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[allow(dead_code)] // 见 `SemanticCmd` 上的说明
-pub enum SemanticEvt {
-    Ready {
-        state: SemanticState,
-    },
-    State {
-        state: SemanticState,
-    },
-    Message {
-        room: String,
-        sender: String,
-        text: String,
-        ts: u64,
-        mine: bool,
-    },
-    System {
-        text: String,
-    },
-    Error {
-        code: String,
-        message: String,
-    },
-    Done {
-        id: u64,
-        ok: bool,
-        detail: String,
-    },
-}
-
-/// 一份完整状态（契约 §2.4）。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SemanticState {
-    pub peer_id: String,
-    pub port: u16,
-    /// `"hardware"` / `"software"` / `"unknown"`
-    pub anchor: String,
-    pub connected: bool,
-    /// `"direct"` / `"relay"` / `"none"`
-    pub current_path: String,
-    pub rooms: Vec<RoomInfo>,
-    pub peers: Vec<PeerInfo>,
-}
-
-/// 房间（契约 §2.4）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RoomInfo {
-    pub id: String,
-    pub name: String,
-    pub members: u32,
-    pub pinned: bool,
-    /// `"direct"` / `"relay"` / `"none"`
-    pub path: String,
-    pub unread: u32,
-}
-
-/// 连接（契约 §2.4）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeerInfo {
-    pub id: String,
-    /// `"direct"` / `"relay"` / `"none"`
-    pub path: String,
-    pub online: bool,
-}
-
+pub use crate::ipc::semantic::{PeerInfo, RoomInfo, SemanticCmd, SemanticEvt, SemanticState};
 // ── 界面与后端之间的接口 ──
 
 /// 界面与后端之间唯一的接口。
@@ -133,29 +28,168 @@ pub struct PeerInfo {
 ///   （`Done` / `State` / `Error`），调用方据此立刻反馈；
 /// - [`Backend::poll`]：取走异步到达的事件（对方的消息、路径切换、连接断开）。
 ///
-/// 两者都由界面每帧各调一次，因此都不许阻塞。真实实现把命令写进 socket、
-/// 从 mpsc 里 `try_recv` 排空，见下面 `TODO(协议对接)` 那段。
+/// 两者都由界面每帧各调一次，因此都不许阻塞（[`IpcBackend`] 只是塞队列、排空 mpsc）。
 pub trait Backend {
     fn dispatch(&mut self, id: u64, cmd: SemanticCmd) -> Vec<SemanticEvt>;
     fn poll(&mut self) -> Vec<SemanticEvt>;
 }
 
-// TODO(协议对接): 真实 TCP 客户端（第一版不做，写在这里给下一支照做）。
-//
-// `src/ipc/semantic.rs` 与 daemon 侧的 `Hello.kind` 就绪后新建 `TcpBackend`
-// 实现 [`Backend`]，要点：
-//
-// - 地址来源：`crate::ipc::token::read_state(&brand::data_dir_for_port(port))`
-//   取出 `DaemonState { port, token, pid }`（与 `crate::daemon::client::connect_or_spawn`
-//   同一套路径逻辑），连 `127.0.0.1:<port>`。
-// - 握手：首帧写 `ClientMsg::Hello { token, kind: Some("semantic".into()) }`，
-//   5 秒内要收到 `Ready`；daemon 没在跑就按 `connect_or_spawn` 的思路拉起再重试。
-// - 收发：一行一帧 JSON、单帧上限 8 MiB；读端按 LF 切行并容忍 CR，
-//   写端用 `ClientMsg::Cmd { id, cmd }`。
-// - 线程：`std::thread` 里跑阻塞 `TcpStream`，收到 `DaemonMsg::Evt(evt)` 就经
-//   `std::sync::mpsc` 交给界面；界面每帧在 `poll()` 里 `try_recv` 排空后重绘，
-//   读端 `set_read_timeout` 用短超时以便响应退出信号。
-// - `dispatch` 只把帧塞进发件队列，不在界面线程里写 socket，避免界面卡在写上。
+// ── 真客户端 ──
+
+/// 读循环的轮转间隔：收帧、发件、看界面还在不在都靠它。
+const POLL_INTERVAL: Duration = Duration::from_millis(15);
+/// 断线后第一次重试前等多久；之后逐次翻倍到 [`MAX_RETRY`]。
+const FIRST_RETRY: Duration = Duration::from_millis(500);
+const MAX_RETRY: Duration = Duration::from_secs(10);
+/// 拉起 daemon 后等它就绪的上限（daemon 要打开存储、起 Tor 后台任务）。
+const SPAWN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 真客户端：连 `nyarl-daemon` 的语义通道。
+///
+/// 界面线程只做两件不阻塞的事：把命令塞进发件队列（[`Backend::dispatch`]）、
+/// 从 mpsc 里排空事件（[`Backend::poll`]）；连接、握手、收帧、重连都在一个后台线程里。
+pub struct IpcBackend {
+    commands: Sender<ClientMsg>,
+    events: Receiver<SemanticEvt>,
+}
+
+impl IpcBackend {
+    /// 连 `port` 对应的 daemon；没在跑就按 `daemon::client` 的逻辑拉起。
+    ///
+    /// 立刻返回：界面第一帧就能画出来，连接进展与失败都以 `System` / `Error` 事件到达。
+    #[must_use]
+    pub fn start(port: u16) -> Self {
+        let (commands, command_rx) = mpsc::channel();
+        let (event_tx, events) = mpsc::channel();
+        if let Err(error) = thread::Builder::new()
+            .name("gui-ipc".to_owned())
+            .spawn(move || supervise(port, command_rx, event_tx))
+        {
+            // 线程都起不来就别撑着了：发件队列对端已挂，dispatch 会回一条 io 错误
+            eprintln!("起 IPC 线程失败: {error}");
+        }
+        Self { commands, events }
+    }
+}
+
+impl Backend for IpcBackend {
+    fn dispatch(&mut self, id: u64, cmd: SemanticCmd) -> Vec<SemanticEvt> {
+        match self.commands.send(ClientMsg::Cmd { id, cmd }) {
+            Ok(()) => Vec::new(),
+            Err(_) => vec![SemanticEvt::Error {
+                code: "io".to_owned(),
+                message: "与守护进程的连接已经断开，这条命令没有发出去".to_owned(),
+            }],
+        }
+    }
+
+    fn poll(&mut self) -> Vec<SemanticEvt> {
+        self.events.try_iter().collect()
+    }
+}
+
+/// 连接管理：连上就跑读循环，断了等一会儿重连（界面在就继续，界面没了就退出）。
+fn supervise(port: u16, commands: Receiver<ClientMsg>, events: Sender<SemanticEvt>) {
+    let mut backoff = FIRST_RETRY;
+    let mut last_notice: Option<String> = None;
+    loop {
+        let reason = match connect(port) {
+            Ok(mut client) => {
+                // 连上了：重试间隔与「同一句提示不刷屏」都归零
+                backoff = FIRST_RETRY;
+                last_notice = None;
+                match session(&mut client, &commands, &events) {
+                    None => return,
+                    Some(reason) => reason,
+                }
+            }
+            Err(error) => error,
+        };
+        if !notice(&events, &mut last_notice, &reason) {
+            return;
+        }
+        thread::sleep(backoff);
+        backoff = (backoff * 2).min(MAX_RETRY);
+    }
+}
+
+/// 连一次：状态文件在就直接握语义通道，不行就拉起 daemon 再等它就绪。
+fn connect(port: u16) -> Result<DaemonClient, String> {
+    let data_dir = brand::data_dir_for_port(port);
+    if let Some(state) = token::read_state(&data_dir) {
+        if let Ok(client) = DaemonClient::connect_semantic(&state) {
+            return Ok(client);
+        }
+    }
+
+    crate::daemon::client::spawn_daemon(port)?;
+    let deadline = Instant::now() + SPAWN_TIMEOUT;
+    let mut last = String::from("状态文件未出现");
+    while Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(100));
+        let Some(state) = token::read_state(&data_dir) else {
+            continue;
+        };
+        match DaemonClient::connect_semantic(&state) {
+            Ok(client) => return Ok(client),
+            Err(error) => last = error,
+        }
+    }
+    Err(format!("守护进程未在 {SPAWN_TIMEOUT:?} 内就绪: {last}"))
+}
+
+/// 一条连接的读循环：发件、收帧、把 `Evt` 交给界面。
+///
+/// 返回 `None` 表示界面已经不听了（渠道断了），`Some(reason)` 是这条连接结束的原因。
+fn session(
+    client: &mut DaemonClient,
+    commands: &Receiver<ClientMsg>,
+    events: &Sender<SemanticEvt>,
+) -> Option<String> {
+    loop {
+        // 发件：界面线程塞进来的帧在这里落到 socket
+        while let Ok(frame) = commands.try_recv() {
+            if let Err(error) = client.send(&frame) {
+                return Some(error);
+            }
+        }
+        match client.poll() {
+            Ok(frames) => {
+                for frame in frames {
+                    match frame {
+                        DaemonMsg::Evt(evt) => {
+                            if events.send(*evt).is_err() {
+                                return None;
+                            }
+                        }
+                        // 语义客户端不发空 Ready，也不该收到快照；收到就忽略
+                        DaemonMsg::Ready | DaemonMsg::Snapshot(_) => {}
+                        DaemonMsg::Error { message } => {
+                            return Some(format!("守护进程拒绝这条连接: {message}"));
+                        }
+                        DaemonMsg::Exit { message } => {
+                            return Some(format!("守护进程结束了会话: {message}"));
+                        }
+                    }
+                }
+            }
+            Err(error) => return Some(error),
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// 把一条连接结束的原因变成界面上的系统行；同一句不重复刷屏。
+///
+/// 返回 `false` 表示界面那边已经没人听了（渠道断了）。
+fn notice(events: &Sender<SemanticEvt>, last: &mut Option<String>, reason: &str) -> bool {
+    let text = format!("{reason}；正在重连");
+    if last.as_deref() == Some(text.as_str()) {
+        return true;
+    }
+    *last = Some(text.clone());
+    events.send(SemanticEvt::System { text }).is_ok()
+}
 
 /// 每多少次 `poll` 模拟一次路径切换（60 fps 下约 2 秒）。
 const PATH_SWITCH_EVERY: u64 = 120;

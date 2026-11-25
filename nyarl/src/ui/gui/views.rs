@@ -139,6 +139,13 @@ fn message_area(app: &mut GuiApp, ui: &mut egui::Ui) -> MessageOut {
             });
             ui.separator();
 
+            // 没有可用身份（未初始化 / 需要口令）：写清要在哪里补什么，不要让用户猜
+            if let Some(hint) = app.init_hint.clone() {
+                ui.label(egui::RichText::new(hint).color(ERROR_COLOR));
+                ui.separator();
+            }
+            invite_box(app, ui);
+
             let list_height = (ui.available_height() - 60.0).max(60.0);
             egui::ScrollArea::vertical()
                 .max_height(list_height)
@@ -211,7 +218,11 @@ fn draw_line(ui: &mut egui::Ui, line: &ChatLine) {
 fn status_bar(app: &GuiApp, ui: &mut egui::Ui) {
     egui::Panel::bottom("status").show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(format!("本机 {}", short_id(&app.state.peer_id)));
+            if app.state.peer_id.is_empty() {
+                ui.label(egui::RichText::new("本机 未初始化").color(ERROR_COLOR));
+            } else {
+                ui.label(format!("本机 {}", short_id(&app.state.peer_id)));
+            }
             ui.separator();
             ui.label(format!("端口 {}", app.state.port));
             ui.separator();
@@ -354,6 +365,37 @@ fn dialogs(ctx: &egui::Context, app: &mut GuiApp) {
         if dismiss {
             app.error = None;
         }
+    }
+}
+
+/// 生成邀请码的结果框：内容来自 daemon 的 `Done.detail`，可选中、可一键复制。
+///
+/// 当前语义通道只能把「生成邀请码的结果」当文本返回（完整邀请码在 daemon 的剪贴板队列里，
+/// 契约里还没有对应事件），所以这里只展示 daemon 实际给的那段文字。
+fn invite_box(app: &mut GuiApp, ui: &mut egui::Ui) {
+    let Some(code) = app.invite_text.clone() else {
+        return;
+    };
+    let mut shown = code;
+    let mut dismiss = false;
+    ui.horizontal(|ui| {
+        ui.label("邀请码");
+        let width = (ui.available_width() - 130.0).max(160.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut shown)
+                .desired_width(width)
+                .hint_text("守护进程还没有返回邀请码"),
+        );
+        if ui.button("复制").clicked() {
+            ui.ctx().copy_text(shown.clone());
+        }
+        if ui.button("收起").clicked() {
+            dismiss = true;
+        }
+    });
+    ui.separator();
+    if dismiss {
+        app.invite_text = None;
     }
 }
 

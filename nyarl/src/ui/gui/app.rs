@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::brand;
+
 use super::client::{
     anchor_label, path_label, Backend, SemanticCmd, SemanticEvt, SemanticState,
 };
@@ -17,6 +19,8 @@ use super::views::{self, FrameOut};
 
 /// 截图那一帧的序号：窗口起来、字体装好、排版稳定之后再截。
 const SHOT_FRAME: u64 = 10;
+/// 等真数据（真实 peer id / 房间）最多再等这么多帧：到点按现状截，不无限等。
+const SHOT_WAIT_FRAMES: u64 = 240;
 
 /// 提交后可以关掉弹窗的命令（其它命令成功不关弹窗，比如设置里的开关）。
 const DIALOG_COMMANDS: [&str; 2] = ["创建房间", "加入房间"];
@@ -80,6 +84,10 @@ pub(super) struct GuiApp {
     pub(super) allow_public_endpoint: bool,
     /// `(code, message)`：非空就弹错误提示
     pub(super) error: Option<(String, String)>,
+    /// 守护进程没有可用身份时的提示（数据根还没初始化 / 还没过口令）
+    pub(super) init_hint: Option<String>,
+    /// 生成邀请码后要显示在可复制框里的文本（daemon 给了什么就显什么）
+    pub(super) invite_text: Option<String>,
     /// 系统字体里找不到中文字体：状态栏挂一行小字
     pub(super) font_missing: bool,
     /// 已发出、还没收到 `Done` 的命令：id → 命令名（结果提示里用）
@@ -105,6 +113,8 @@ impl GuiApp {
             join_invite: String::new(),
             allow_public_endpoint: false,
             error: None,
+            init_hint: None,
+            invite_text: None,
             font_missing: false,
             pending_cmds: HashMap::new(),
             next_cmd: 0,
@@ -150,7 +160,14 @@ impl GuiApp {
         }
     }
 
+    /// 整份状态覆盖：房间、状态栏字段、当前房间、未初始化提示。
     fn apply_state(&mut self, state: SemanticState) {
+        // `peer_id` 为空 = daemon 那边没有可用身份（没初始化，或初始化了但还没过口令）
+        self.init_hint = if state.peer_id.is_empty() {
+            Some(missing_identity_hint())
+        } else {
+            None
+        };
         self.state = state;
         let still_there = self
             .current_room
@@ -213,6 +230,9 @@ impl GuiApp {
             // 只有弹窗自身提交的命令才关弹窗；设置里的开关成功也留在弹窗里
             if DIALOG_COMMANDS.contains(&name) {
                 self.dialog = None;
+            }
+            if name == "生成邀请码" {
+                self.invite_text = Some(detail.to_owned());
             }
             if !detail.is_empty() {
                 self.push_system(&format!("{name}：{detail}"));
@@ -378,6 +398,11 @@ impl GuiApp {
         path_label(&self.state.current_path)
     }
 
+    /// 后端是否已经给过真数据（截图用：没有真数据时多等几帧）。
+    fn has_backend_data(&self) -> bool {
+        !self.state.peer_id.is_empty() || !self.state.rooms.is_empty()
+    }
+
     pub(super) fn status_anchor(&self) -> &'static str {
         anchor_label(&self.state.anchor)
     }
@@ -386,7 +411,11 @@ impl GuiApp {
         let Some(plan) = self.shot.clone() else {
             return;
         };
-        if self.frames != SHOT_FRAME || self.shot_requested {
+        if self.frames < SHOT_FRAME || self.shot_requested {
+            return;
+        }
+        // 真后端的数据是异步来的：等一会儿再截，否则截到的是空界面
+        if self.frames < SHOT_FRAME + SHOT_WAIT_FRAMES && !self.has_backend_data() {
             return;
         }
         self.shot_requested = true;
@@ -423,10 +452,24 @@ impl eframe::App for GuiApp {
         if self.shot.is_some() {
             ctx.request_repaint();
         } else {
-            // 假后端的事件是按帧数推进的，80 ms 一次就够，不用满帧空转
-            ctx.request_repaint_after(Duration::from_millis(80));
+            // 事件是从后台线程经 mpsc 来的，25 ms 轮询一次就够跟手，不用满帧空转
+            ctx.request_repaint_after(Duration::from_millis(25));
         }
     }
+}
+
+/// 没有可用身份时的提示：写清要在哪个数据根、用什么命令补一次口令。
+///
+/// 语义状态里只有 `peer_id` 一个可用信号，「没初始化」与「初始化了但还没过口令」
+/// 在这份状态里长得一样（见 `SemanticState`），所以这句谎不能说得比事实更具体。
+fn missing_identity_hint() -> String {
+    let root = brand::data_root();
+    let exe = format!("{}{}", brand::BINARY_NAME, std::env::consts::EXE_SUFFIX);
+    format!(
+        "守护进程还没有可用身份（数据根 {} 未初始化，或已初始化但需要口令）。请先在终端运行一次：\n{exe} --data-root={} 完成初始化/登录，然后重开这个界面。",
+        root.display(),
+        root.display()
+    )
 }
 
 #[cfg(test)]
@@ -545,6 +588,26 @@ mod tests {
             .current_transcript()
             .iter()
             .any(|line| matches!(line, ChatLine::System { text } if text.contains("已创建"))));
+    }
+
+    #[test]
+    fn state_without_identity_asks_for_a_terminal_setup() {
+        let mut app = GuiApp::new(Box::new(FakeBackend::new()));
+        assert!(app.init_hint.is_none(), "有 peer id 时不该有未初始化提示");
+        app.apply_evt(SemanticEvt::Ready {
+            state: SemanticState::default(),
+        });
+        let hint = app.init_hint.clone().expect("peer id 为空要有提示");
+        assert!(hint.contains("--data-root="), "提示要给出初始化命令: {hint}");
+        assert!(hint.contains("nyarl"), "提示要指名前端可执行文件: {hint}");
+    }
+
+    #[test]
+    fn invite_result_lands_in_the_copyable_box() {
+        let mut app = GuiApp::new(Box::new(FakeBackend::new()));
+        app.generate_invite();
+        let text = app.invite_text.clone().expect("生成邀请码后要有可复制文本");
+        assert!(text.starts_with("邀请码 "), "{text}");
     }
 
     #[test]

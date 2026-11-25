@@ -28,23 +28,7 @@ impl DaemonClient {
     ///
     /// 连接失败、认证失败或对方在握手完成前断开时返回错误。
     pub fn connect(state: &DaemonState) -> Result<(Self, UiSnapshot), String> {
-        let stream = TcpStream::connect(("127.0.0.1", state.port))
-            .map_err(|e| format!("连接 127.0.0.1:{} 失败: {e}", state.port))?;
-        stream
-            .set_read_timeout(Some(Duration::from_millis(50)))
-            .map_err(|e| format!("设置读超时失败: {e}"))?;
-        stream
-            .set_nodelay(true)
-            .map_err(|e| format!("设置 no-delay 失败: {e}"))?;
-
-        let mut client = Self {
-            stream,
-            buffer: Vec::new(),
-        };
-        client.send(&ClientMsg::Hello {
-            token: state.token.clone(),
-            kind: None,
-        })?;
+        let mut client = Self::open(state, None)?;
 
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
         while Instant::now() < deadline {
@@ -63,6 +47,41 @@ impl DaemonClient {
             std::thread::sleep(Duration::from_millis(10));
         }
         Err("等待 daemon 首个快照超时".to_owned())
+    }
+
+    /// 语义通道：连上并按契约 §2.2 发 `Hello { kind: Some("semantic") }`。
+    ///
+    /// 不等首个快照：语义客户端的第一帧是 `Evt(Ready { state })`，由调用方的读循环收。
+    ///
+    /// # Errors
+    ///
+    /// 连接失败或首帧写不出去时返回错误。
+    pub fn connect_semantic(state: &DaemonState) -> Result<Self, String> {
+        Self::open(state, Some("semantic"))
+    }
+
+    /// 建连、设置读写超时、写下首帧 `Hello`。
+    ///
+    /// `kind` 决定这条连接走哪条通道（`None` = 镜像，`Some("semantic")` = 语义）。
+    fn open(state: &DaemonState, kind: Option<&str>) -> Result<Self, String> {
+        let stream = TcpStream::connect(("127.0.0.1", state.port))
+            .map_err(|e| format!("连接 127.0.0.1:{} 失败: {e}", state.port))?;
+        stream
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .map_err(|e| format!("设置读超时失败: {e}"))?;
+        stream
+            .set_nodelay(true)
+            .map_err(|e| format!("设置 no-delay 失败: {e}"))?;
+
+        let mut client = Self {
+            stream,
+            buffer: Vec::new(),
+        };
+        client.send(&ClientMsg::Hello {
+            token: state.token.clone(),
+            kind: kind.map(str::to_owned),
+        })?;
+        Ok(client)
     }
 
     /// 尝试确认某份状态文件背后是否真有 daemon 在跑
@@ -187,7 +206,7 @@ fn data_dir(port: u16) -> PathBuf {
     PathBuf::from(crate::daemon::data_dir_for_port(port))
 }
 
-fn daemon_exe() -> PathBuf {
+pub(crate) fn daemon_exe() -> PathBuf {
     if let Ok(current) = std::env::current_exe() {
         let sibling =
             current.with_file_name(format!("nyarl-daemon{}", std::env::consts::EXE_SUFFIX));
@@ -198,7 +217,10 @@ fn daemon_exe() -> PathBuf {
     PathBuf::from("nyarl-daemon")
 }
 
-fn spawn_daemon(port: u16) -> Result<(), String> {
+/// 拉起 daemon：数据根与 `--data-root` 都从 [`crate::brand`] 取，端口走 `NYARL_PORT`。
+///
+/// 前端（TUI 与 GUI）共用这一份启动逻辑，不各写一份。
+pub(crate) fn spawn_daemon(port: u16) -> Result<(), String> {
     let exe = daemon_exe();
     let mut command = std::process::Command::new(&exe);
     // 显式把数据根交给 daemon：不依赖子进程的工作目录，也不依赖环境继承。
