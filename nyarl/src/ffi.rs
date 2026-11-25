@@ -259,12 +259,13 @@ fn find_state(root: &Path) -> Option<DaemonState> {
 ///
 /// `data_root` 必须是以 `\0` 结尾的合法 C 字符串，且在调用期间保持有效。
 #[no_mangle]
-pub extern "C" fn nl_start(data_root: *const c_char) -> i32 {
+pub unsafe extern "C" fn nl_start(data_root: *const c_char) -> i32 {
     guard(|| {
         if data_root.is_null() {
             return NL_E_NULL;
         }
         let root = PathBuf::from(
+            // SAFETY: 调用方契约（见上方 Safety 段）要求非空且以 \0 结尾、调用期间有效。
             unsafe { CStr::from_ptr(data_root) }
                 .to_string_lossy()
                 .into_owned(),
@@ -360,7 +361,7 @@ pub extern "C" fn nl_start(data_root: *const c_char) -> i32 {
 ///
 /// `bytes` 必须指向至少 `len` 个可读字节。
 #[no_mangle]
-pub extern "C" fn nl_feed(bytes: *const u8, len: usize) -> i32 {
+pub unsafe extern "C" fn nl_feed(bytes: *const u8, len: usize) -> i32 {
     guard(|| {
         if bytes.is_null() {
             return NL_E_NULL;
@@ -371,6 +372,7 @@ pub extern "C" fn nl_feed(bytes: *const u8, len: usize) -> i32 {
         if len > NL_MAX_FRAME_BYTES {
             return NL_E_TOO_LARGE;
         }
+        // SAFETY: 调用方契约（见上方 Safety 段）保证 bytes 指向至少 len 个可读字节。
         let frame = strip_newline(unsafe { std::slice::from_raw_parts(bytes, len) });
         if frame.is_empty() {
             return NL_E_EMPTY;
@@ -408,7 +410,7 @@ pub extern "C" fn nl_feed(bytes: *const u8, len: usize) -> i32 {
 ///
 /// `buf` 必须指向至少 `cap` 个可写字节，`out_len` 必须指向一个可写的 `usize`。
 #[no_mangle]
-pub extern "C" fn nl_poll(buf: *mut u8, cap: usize, out_len: *mut usize) -> i32 {
+pub unsafe extern "C" fn nl_poll(buf: *mut u8, cap: usize, out_len: *mut usize) -> i32 {
     guard(|| {
         if buf.is_null() || out_len.is_null() {
             return NL_E_NULL;

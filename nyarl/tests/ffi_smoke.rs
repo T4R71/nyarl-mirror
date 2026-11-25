@@ -35,12 +35,12 @@ fn poll_frame(deadline: Instant) -> Vec<u8> {
     loop {
         let mut probe = [0u8; 1];
         let mut needed = 0usize;
-        match nl_poll(probe.as_mut_ptr(), probe.len(), &mut needed) {
+        match unsafe { nl_poll(probe.as_mut_ptr(), probe.len(), &mut needed) } {
             NL_OK => return probe[..needed].to_vec(),
             NL_E_BUFFER_TOO_SMALL => {
                 let mut buf = vec![0u8; needed];
                 let mut written = 0usize;
-                let code = nl_poll(buf.as_mut_ptr(), buf.len(), &mut written);
+                let code = unsafe { nl_poll(buf.as_mut_ptr(), buf.len(), &mut written) };
                 assert_eq!(code, NL_OK, "按 out_len={needed} 重新取同一帧");
                 assert_eq!(written, needed, "同一帧长度不变");
                 buf.truncate(written);
@@ -66,10 +66,11 @@ fn ffi_start_feed_poll_stop_free_round_trip() {
     );
 
     // 没启动时：喂帧与取帧都明确报 NOT_STARTED 之前的错误，不 panic。
-    assert_eq!(nl_feed(std::ptr::null(), 8), NL_E_NULL);
+    assert_eq!(unsafe { nl_feed(std::ptr::null(), 8) }, NL_E_NULL);
 
     // ① 启动
-    assert_eq!(nl_start(root.as_ptr()), NL_OK, "宿主内 daemon 应就绪");
+    // SAFETY: root 由 CString 持有且调用期间有效；其余指针同。
+    assert_eq!(unsafe { nl_start(root.as_ptr()) }, NL_OK, "宿主内 daemon 应就绪");
     // 就绪的证据：daemon 自己写了状态文件（端口 + token + 本进程 pid）
     let sessions = session_files(temp.path());
     assert_eq!(sessions.len(), 1, "daemon 就绪后应写下一份状态文件");
@@ -78,12 +79,12 @@ fn ffi_start_feed_poll_stop_free_round_trip() {
     assert_eq!(state.pid, std::process::id(), "daemon 跑在本进程里");
     assert!(state.port > 0 && state.token.len() >= 32);
     // 重复启动明确报错，且不影响已经在跑的那个
-    assert_eq!(nl_start(root.as_ptr()), NL_E_ALREADY_STARTED);
-    assert_eq!(nl_start(std::ptr::null()), NL_E_NULL);
+    assert_eq!(unsafe { nl_start(root.as_ptr()) }, NL_E_ALREADY_STARTED);
+    assert_eq!(unsafe { nl_start(std::ptr::null()) }, NL_E_NULL);
 
     // ② 喂一帧
     assert_eq!(
-        nl_feed(QUERY_FRAME.as_ptr(), QUERY_FRAME.len()),
+        unsafe { nl_feed(QUERY_FRAME.as_ptr(), QUERY_FRAME.len()) },
         NL_OK,
         "合法帧应被写进 daemon 的 IPC"
     );
@@ -92,14 +93,14 @@ fn ffi_start_feed_poll_stop_free_round_trip() {
     let mut tiny = [0u8; 8];
     let mut needed = 0usize;
     assert_eq!(
-        nl_poll(tiny.as_mut_ptr(), tiny.len(), &mut needed),
+        unsafe { nl_poll(tiny.as_mut_ptr(), tiny.len(), &mut needed) },
         NL_E_BUFFER_TOO_SMALL,
         "缓冲不足必须返回明确错误码"
     );
     assert!(needed > tiny.len(), "out_len 应给出一帧所需的字节数");
     let mut buf = vec![0u8; needed];
     let mut written = 0usize;
-    assert_eq!(nl_poll(buf.as_mut_ptr(), buf.len(), &mut written), NL_OK);
+    assert_eq!(unsafe { nl_poll(buf.as_mut_ptr(), buf.len(), &mut written) }, NL_OK);
     assert_eq!(written, needed, "装不下的帧没被截断，也没有丢");
     let first = String::from_utf8(buf[..written].to_vec()).expect("utf-8 frame");
     assert!(
@@ -128,7 +129,7 @@ fn ffi_start_feed_poll_stop_free_round_trip() {
     assert_eq!(nl_stop(), NL_OK, "重复停止是空操作");
     // 停止之后取帧明确报没在跑
     assert_eq!(
-        nl_poll(tiny.as_mut_ptr(), tiny.len(), &mut needed),
+        unsafe { nl_poll(tiny.as_mut_ptr(), tiny.len(), &mut needed) },
         nyarl::ffi::NL_E_NOT_STARTED
     );
 
@@ -137,7 +138,7 @@ fn ffi_start_feed_poll_stop_free_round_trip() {
     nl_free();
 
     // 同一进程内再来一轮：停止位与全局状态都复位了，能重新拉起并正常收尾。
-    assert_eq!(nl_start(root.as_ptr()), NL_OK, "nl_free 之后应能重新启动");
+    assert_eq!(unsafe { nl_start(root.as_ptr()) }, NL_OK, "nl_free 之后应能重新启动");
     assert_eq!(nl_stop(), NL_OK);
     nl_free();
 }
