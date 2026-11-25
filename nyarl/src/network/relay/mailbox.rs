@@ -6,18 +6,26 @@
 //!
 //! - bucket 取**中继自身时钟**的小时桶，客户端无法把条目钉在某个桶里；
 //! - 条目存活 23–24 小时：整桶清理 `bucket + 24 <= current` 的桶，不逐条记时间；
-//! - 标签不存在与已过期返回同一个响应（都是空结果），不可区分。
+//! - 标签不存在与已过期返回同一个响应（都是空结果），不可区分；
+//! - 存储配额：单标签 64 条 / 1 MiB，整体 26 万条 / 2 GiB。超限**拒绝上传**并回
+//!   `STATUS_QUOTA_EXCEEDED` + 一句不带标签/身份/房间的原因文字，旧条目一条不删；
+//!   计数以键空间为准，重启后扫盘重建，整桶清理同一趟重新校准。
 
 use crate::network::mailbox::{
-    encode_count_response, encode_error_response, encode_fetch_response, hour_bucket,
-    live_buckets, parse_ack, parse_fetch, parse_put, parse_storage_key, storage_key, tag_prefix,
-    Entry, KEY_PREFIX, MAX_ENTRIES_PER_FETCH, MAX_ENTRIES_PER_TAG, MAX_TAG_QUERIES_PER_SECOND,
-    TAG_LEN, TTL_BUCKETS,
+    encode_count_response, encode_error_response, encode_fetch_response, encode_quota_response,
+    hour_bucket, live_buckets, parse_ack, parse_fetch, parse_put, parse_storage_key, storage_key,
+    tag_prefix, Entry, PutRequest, KEY_PREFIX, MAX_ENTRIES_PER_FETCH, MAX_ENTRIES_PER_TAG,
+    MAX_STORED_BYTES, MAX_STORED_BYTES_PER_TAG, MAX_STORED_ENTRIES, MAX_STORED_ENTRIES_PER_TAG,
+    MAX_TAG_QUERIES_PER_SECOND, TAG_LEN, TTL_BUCKETS,
 };
 use crate::network::relay::crypto::{RelayDb, RelaySigningIdentity};
-use crate::network::relay::protocol::{bind_authenticated_peer, CMD_MAILBOX_ACK, CMD_MAILBOX_FETCH, CMD_MAILBOX_PUT};
+use crate::network::relay::protocol::{
+    bind_authenticated_peer, CMD_MAILBOX_ACK, CMD_MAILBOX_FETCH, CMD_MAILBOX_PUT,
+};
 use crate::network::relay::{relay_auth_handshake, HandshakeRole, RelayChannel};
 use crate::network::transport;
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -112,19 +120,281 @@ pub(crate) async fn read_channel_selector(
     ))
 }
 
-/// 中继侧把一段密文写到某个标签下。
+// ── 存储配额 ──
+
+/// 一次投递被拒的原因。只用来选错误文字，不带任何标识。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuotaKind {
+    /// 单标签未 ACK 条目数到顶
+    TagEntries,
+    /// 单标签未 ACK 字节数到顶
+    TagBytes,
+    /// 中继整体条目数到顶
+    TotalEntries,
+    /// 中继整体字节数到顶
+    TotalBytes,
+}
+
+impl QuotaKind {
+    /// 回给客户端的公开原因：不含标签、peer id、房间号。
+    #[must_use]
+    pub(crate) const fn message(self) -> &'static str {
+        match self {
+            Self::TagEntries => "信箱存储已达单标签条目上限",
+            Self::TagBytes => "信箱存储已达单标签字节上限",
+            Self::TotalEntries => "信箱存储已达中继条目总量上限",
+            Self::TotalBytes => "信箱存储已达中继总量上限",
+        }
+    }
+}
+
+/// 投递失败：配额拒绝（有明确错误码）或存储故障。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PutFailure {
+    /// 配额不够，一个字节都没写
+    Quota(QuotaKind),
+    /// 底层存储失败
+    Storage(String),
+}
+
+impl From<QuotaKind> for PutFailure {
+    fn from(kind: QuotaKind) -> Self {
+        Self::Quota(kind)
+    }
+}
+
+impl From<String> for PutFailure {
+    fn from(message: String) -> Self {
+        Self::Storage(message)
+    }
+}
+
+/// 配额数值。生产用 [`QuotaLimits::default`]（就是 `network::mailbox` 里的常量），
+/// 测试用小数值把四种拒绝路径都走一遍。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QuotaLimits {
+    /// 单标签条目数
+    pub per_tag_entries: u64,
+    /// 单标签字节数
+    pub per_tag_bytes: u64,
+    /// 整体条目数
+    pub total_entries: u64,
+    /// 整体字节数
+    pub total_bytes: u64,
+}
+
+impl Default for QuotaLimits {
+    fn default() -> Self {
+        Self {
+            per_tag_entries: MAX_STORED_ENTRIES_PER_TAG,
+            per_tag_bytes: MAX_STORED_BYTES_PER_TAG,
+            total_entries: MAX_STORED_ENTRIES,
+            total_bytes: MAX_STORED_BYTES,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct TagUsage {
+    entries: u64,
+    bytes: u64,
+}
+
+/// 计数本体：总量 + 每个标签一份。
+#[derive(Default)]
+struct UsageState {
+    entries: u64,
+    bytes: u64,
+    tags: HashMap<[u8; TAG_LEN], TagUsage>,
+}
+
+impl UsageState {
+    fn add(&mut self, tag: [u8; TAG_LEN], bytes: u64) {
+        self.entries = self.entries.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(bytes);
+        let slot = self.tags.entry(tag).or_default();
+        slot.entries = slot.entries.saturating_add(1);
+        slot.bytes = slot.bytes.saturating_add(bytes);
+    }
+
+    fn drop_one(&mut self, tag: [u8; TAG_LEN], bytes: u64) {
+        self.entries = self.entries.saturating_sub(1);
+        self.bytes = self.bytes.saturating_sub(bytes);
+        if let Some(slot) = self.tags.get_mut(&tag) {
+            slot.entries = slot.entries.saturating_sub(1);
+            slot.bytes = slot.bytes.saturating_sub(bytes);
+            if slot.entries == 0 && slot.bytes == 0 {
+                self.tags.remove(&tag);
+            }
+        }
+    }
+
+    /// 写入一条：`previous` 是同一个键已经占的字节数（覆盖写时用来抵消）。
+    fn replace(&mut self, tag: [u8; TAG_LEN], previous: Option<u64>, payload: u64) {
+        match previous {
+            None => self.add(tag, payload),
+            Some(old) => {
+                self.bytes = self.bytes.saturating_sub(old).saturating_add(payload);
+                let slot = self.tags.entry(tag).or_default();
+                slot.bytes = slot.bytes.saturating_sub(old).saturating_add(payload);
+            }
+        }
+    }
+
+    fn tag_usage(&self, tag: [u8; TAG_LEN]) -> TagUsage {
+        self.tags.get(&tag).copied().unwrap_or_default()
+    }
+}
+
+/// 中继侧信箱用量计数。
+///
+/// 唯一可信来源是 `b"m1"` 键空间本身：这里的数字只是索引，进程重启后由
+/// [`MailboxUsage::rebuild`] 扫盘重建；每次投递前的整桶清理也会用同一趟扫描
+/// 重新校准，所以不存在“重启后计数对不上”的易失状态。
+pub(crate) struct MailboxUsage {
+    limits: QuotaLimits,
+    state: Mutex<UsageState>,
+}
+
+impl MailboxUsage {
+    /// 测试用：给一套自定义上限的空计数（生产走 MailboxUsage::rebuild）
+    #[cfg(test)]
+    pub(crate) fn with_limits(limits: QuotaLimits) -> Self {
+        Self {
+            limits,
+            state: Mutex::new(UsageState::default()),
+        }
+    }
+
+    /// 启动时从磁盘重建计数。
+    ///
+    /// # Errors
+    ///
+    /// 键空间扫描失败时返回错误；调用方应当拒绝启动，而不是带着零计数开门。
+    pub(crate) fn rebuild(db: &RelayDb) -> Result<Self, String> {
+        Self::rebuild_with_limits(db, QuotaLimits::default())
+    }
+
+    /// 带自定义上限的重建（测试用）
+    ///
+    /// # Errors
+    ///
+    /// 键空间扫描失败时返回错误。
+    pub(crate) fn rebuild_with_limits(db: &RelayDb, limits: QuotaLimits) -> Result<Self, String> {
+        let mut state = UsageState::default();
+        for (key, size) in db.scan_prefix_sizes(KEY_PREFIX)? {
+            if let Some((_bucket, tag, _nonce)) = parse_storage_key(&key) {
+                state.add(tag, byte_count(size));
+            }
+        }
+        Ok(Self {
+            limits,
+            state: Mutex::new(state),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, UsageState> {
+        // 持锁期间只有存储读写，不跑可能 panic 的逻辑；真中毒了也继续用现有数字，
+        // 下一次整桶清理会把计数重新算成磁盘内容。
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 当前条目总数
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn entries(&self) -> u64 {
+        self.lock().entries
+    }
+
+    /// 当前密文字节总数
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn bytes(&self) -> u64 {
+        self.lock().bytes
+    }
+
+    /// 某个标签的 `(条目数, 字节数)`
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn tag_usage(&self, tag: &[u8; TAG_LEN]) -> (u64, u64) {
+        let usage = self.lock().tag_usage(*tag);
+        (usage.entries, usage.bytes)
+    }
+}
+
+fn byte_count(size: usize) -> u64 {
+    u64::try_from(size).unwrap_or(u64::MAX)
+}
+
+/// 投递一份密文：先整桶清理，再按配额判定，最后逐标签写入。
+///
+/// 判定在**任何写入之前**一次做完：只要有一个标签或整体不够，整次投递都不写，
+/// 已存条目一条不删，客户端拿到明确的配额错误码与文字。
 ///
 /// # Errors
 ///
-/// 底层存储失败时返回错误。
-pub(crate) fn store(
+/// 配额不够返回 [`PutFailure::Quota`]；底层存储失败返回 [`PutFailure::Storage`]。
+pub(crate) fn deposit(
     db: &RelayDb,
-    bucket: u64,
-    tag: &[u8; TAG_LEN],
-    nonce: &[u8; 16],
-    ciphertext: &[u8],
-) -> Result<(), String> {
-    db.insert(&storage_key(bucket, tag, nonce), ciphertext)
+    usage: &MailboxUsage,
+    current_bucket: u64,
+    request: &PutRequest<'_>,
+) -> Result<u16, PutFailure> {
+    let payload = byte_count(request.ciphertext.len());
+    let limits = usage.limits;
+    let mut state = usage.lock();
+    // 过期条目不该占配额：先整桶清理，同一趟扫描把计数校准到磁盘真实内容
+    purge_locked(db, &mut state, current_bucket)?;
+
+    // 同一 (tag, nonce) 在一帧里重复出现只算一条：重复写入覆盖同一个键
+    let mut tags: Vec<[u8; TAG_LEN]> = Vec::with_capacity(request.tags.len());
+    for tag in &request.tags {
+        if !tags.contains(tag) {
+            tags.push(*tag);
+        }
+    }
+
+    // 判定阶段只读长度、不复制值：内存占用与密文大小、库大小都无关
+    let mut plan: Vec<([u8; TAG_LEN], Option<u64>)> = Vec::with_capacity(tags.len());
+    let mut delta_entries = 0i128;
+    let mut delta_bytes = 0i128;
+    for tag in &tags {
+        let previous = db
+            .value_len(&storage_key(current_bucket, tag, &request.nonce))?
+            .map(byte_count);
+        let current = state.tag_usage(*tag);
+        let entries_after = current.entries.saturating_add(u64::from(previous.is_none()));
+        let bytes_after = current
+            .bytes
+            .saturating_sub(previous.unwrap_or(0))
+            .saturating_add(payload);
+        if entries_after > limits.per_tag_entries {
+            return Err(PutFailure::Quota(QuotaKind::TagEntries));
+        }
+        if bytes_after > limits.per_tag_bytes {
+            return Err(PutFailure::Quota(QuotaKind::TagBytes));
+        }
+        delta_entries += i128::from(u64::from(previous.is_none()));
+        delta_bytes += i128::from(payload) - i128::from(previous.unwrap_or(0));
+        plan.push((*tag, previous));
+    }
+    if i128::from(state.entries) + delta_entries > i128::from(limits.total_entries) {
+        return Err(PutFailure::Quota(QuotaKind::TotalEntries));
+    }
+    if i128::from(state.bytes) + delta_bytes > i128::from(limits.total_bytes) {
+        return Err(PutFailure::Quota(QuotaKind::TotalBytes));
+    }
+
+    let mut stored = 0u16;
+    for (tag, previous) in plan {
+        db.insert(
+            &storage_key(current_bucket, &tag, &request.nonce),
+            request.ciphertext,
+        )?;
+        state.replace(tag, previous, payload);
+        stored = stored.saturating_add(1);
+    }
+    Ok(stored)
 }
 
 /// 按标签取回全部仍在存活窗口里的条目（不删除）。
@@ -176,18 +446,22 @@ pub(crate) fn fetch(
 /// 底层存储失败时返回错误。
 pub(crate) fn ack(
     db: &RelayDb,
+    usage: &MailboxUsage,
     current_bucket: u64,
     items: &[([u8; TAG_LEN], [u8; 16])],
 ) -> Result<u16, String> {
+    let mut state = usage.lock();
     let mut removed = 0u16;
     for (tag, nonce) in items {
         for bucket in live_buckets(current_bucket) {
             let key = storage_key(bucket, tag, nonce);
-            if db.get(&key)?.is_some() {
-                db.remove(&key)?;
-                removed = removed.saturating_add(1);
-                break;
-            }
+            let Some(size) = db.value_len(&key)? else {
+                continue;
+            };
+            db.remove(&key)?;
+            state.drop_one(*tag, byte_count(size));
+            removed = removed.saturating_add(1);
+            break;
         }
     }
     Ok(removed)
@@ -196,24 +470,45 @@ pub(crate) fn ack(
 /// 整桶清理过期条目，返回删掉的条数。
 ///
 /// 只扫 `b"m1"` 前缀，按桶号聚合后整批删除；每个键的存活时间由它所在的桶决定，
-/// 所以不需要逐条记时间戳。
+/// 所以不需要逐条记时间戳。同一趟扫描顺带把用量计数重算成磁盘的真实内容：
+/// 计数不会因为漏记或中途失败而长期漂移。
+///
+/// 扫描只要键与值长度（[`RelayDb::scan_prefix_sizes`]），不复制值本体：
+/// 开销随条目数线性增长，与已存密文总字节数无关。
 ///
 /// # Errors
 ///
-/// 底层存储失败时返回错误。
-pub(crate) fn purge_expired(db: &RelayDb, current_bucket: u64) -> Result<usize, String> {
+/// 底层存储失败时返回错误；失败时计数保持原值（只会偏大，不会让配额放水）。
+pub(crate) fn purge_expired(
+    db: &RelayDb,
+    usage: &MailboxUsage,
+    current_bucket: u64,
+) -> Result<usize, String> {
+    let mut state = usage.lock();
+    purge_locked(db, &mut state, current_bucket)
+}
+
+fn purge_locked(
+    db: &RelayDb,
+    state: &mut UsageState,
+    current_bucket: u64,
+) -> Result<usize, String> {
     let expired_before = current_bucket.saturating_add(1).saturating_sub(TTL_BUCKETS);
-    let keys = db.scan_prefix(KEY_PREFIX)?;
+    let keys = db.scan_prefix_sizes(KEY_PREFIX)?;
+    let mut recount = UsageState::default();
     let mut removed = 0usize;
-    for (key, _value) in keys {
-        let Some((bucket, _tag, _nonce)) = parse_storage_key(&key) else {
+    for (key, size) in keys {
+        let Some((bucket, tag, _nonce)) = parse_storage_key(&key) else {
             continue;
         };
         if bucket < expired_before {
             db.remove(&key)?;
             removed = removed.saturating_add(1);
+        } else {
+            recount.add(tag, byte_count(size));
         }
     }
+    *state = recount;
     Ok(removed)
 }
 
@@ -265,6 +560,7 @@ pub(crate) async fn serve_mailbox_commands(
     first_frame: Vec<u8>,
     authenticated_peer: &[u8; 32],
     db: &RelayDb,
+    usage: &MailboxUsage,
 ) -> Result<(), String> {
     let mut budget = TagBudget::new(crate::room_protocol::unix_time_ms()?);
     let mut frame = first_frame;
@@ -297,14 +593,13 @@ pub(crate) async fn serve_mailbox_commands(
                         .map_err(|e| e.to_string())?;
                         return Ok(());
                     }
-                    // 投递顺带做一次整桶清理，避免过期条目一直占着空间
-                    purge_expired(db, current_bucket)?;
-                    let mut stored = 0u16;
-                    for tag in &request.tags {
-                        store(db, current_bucket, tag, &request.nonce, request.ciphertext)?;
-                        stored = stored.saturating_add(1);
+                    // 配额判定与整桶清理都在 deposit 里：判定不过时一个字节都不写，
+                    // 已存条目一条不删，回明确错误码 + 不带标签/身份/房间的原因
+                    match deposit(db, usage, current_bucket, &request) {
+                        Ok(stored) => encode_count_response(stored),
+                        Err(PutFailure::Quota(kind)) => encode_quota_response(kind.message()),
+                        Err(PutFailure::Storage(e)) => return Err(e),
                     }
-                    encode_count_response(stored)
                 }
                 Err(_e) => encode_error_response("投递格式非法"),
             },
@@ -340,7 +635,7 @@ pub(crate) async fn serve_mailbox_commands(
                         .map_err(|e| e.to_string())?;
                         return Ok(());
                     }
-                    match ack(db, current_bucket, &request.items) {
+                    match ack(db, &usage, current_bucket, &request.items) {
                         Ok(removed) => encode_count_response(removed),
                         Err(_e) => encode_count_response(0),
                     }
@@ -370,6 +665,7 @@ pub(crate) async fn serve_mailbox_commands(
 pub(crate) async fn serve_mailbox_connection(
     mut stream: Box<dyn crate::network::node::AsyncStream>,
     db: &RelayDb,
+    usage: &MailboxUsage,
     signing: &RelaySigningIdentity,
 ) -> Result<(), String> {
     let handshake = tokio::time::timeout(
@@ -395,6 +691,7 @@ pub(crate) async fn serve_mailbox_connection(
         first_frame,
         &handshake.peer_signing_key,
         db,
+        usage,
     )
     .await
 }
@@ -453,12 +750,62 @@ mod tests {
             .collect()
     }
 
+    /// 默认配额下的计数；每个用例各拿一份，互不影响
+    fn usage() -> MailboxUsage {
+        MailboxUsage::with_limits(QuotaLimits::default())
+    }
+
+    /// 磁盘上的真实用量：条目数与密文字节数（测试用来对照内存计数）
+    fn disk_usage(db: &RelayDb) -> (u64, u64) {
+        let mut entries = 0u64;
+        let mut bytes = 0u64;
+        for (_key, value) in db.scan_prefix(KEY_PREFIX).unwrap() {
+            entries = entries.saturating_add(1);
+            bytes = bytes.saturating_add(u64::try_from(value.len()).unwrap_or(u64::MAX));
+        }
+        (entries, bytes)
+    }
+
+    /// 绕过配额与计数的原始写入：只用来预置“已过期但还没被清”的数据，
+    /// 模拟整桶清理尚未跑过的那一刻。计数由 purge 那一趟扫描重建，不靠它。
+    fn seed(
+        db: &RelayDb,
+        bucket: u64,
+        tag: &[u8; TAG_LEN],
+        nonce: &[u8; NONCE_LEN],
+        ciphertext: &[u8],
+    ) -> Result<(), String> {
+        db.insert(&storage_key(bucket, tag, nonce), ciphertext)
+    }
+
+    /// 测试用单标签投递：走的正是线上那条 deposit 路径
+    fn store(
+        db: &RelayDb,
+        usage: &MailboxUsage,
+        bucket: u64,
+        tag: &[u8; TAG_LEN],
+        nonce: &[u8; NONCE_LEN],
+        ciphertext: &[u8],
+    ) -> Result<u16, PutFailure> {
+        deposit(
+            db,
+            usage,
+            bucket,
+            &PutRequest {
+                tags: vec![*tag],
+                nonce: *nonce,
+                ciphertext,
+            },
+        )
+    }
+
     #[test]
     fn fetch_keeps_entries_and_ack_removes_them() {
         let temp = TempDb::new("fetch-ack");
         let db = &temp.db;
+        let usage = usage();
         let current = 500u64;
-        store(db, current, &tag(1), &nonce(9), b"cipher-a").unwrap();
+        store(db, &usage, current, &tag(1), &nonce(9), b"cipher-a").unwrap();
         assert_eq!(mailbox_keys(db).len(), 1);
 
         let entries = fetch(db, current, &[tag(1)]).unwrap();
@@ -470,21 +817,22 @@ mod tests {
         assert_eq!(mailbox_keys(db).len(), 1);
         assert_eq!(fetch(db, current, &[tag(1)]).unwrap().len(), 1);
 
-        assert_eq!(ack(db, current, &[(tag(1), nonce(9))]).unwrap(), 1);
+        assert_eq!(ack(db, &usage, current, &[(tag(1), nonce(9))]).unwrap(), 1);
         assert!(mailbox_keys(db).is_empty());
         assert!(fetch(db, current, &[tag(1)]).unwrap().is_empty());
         // 重复 ACK 是空操作，不报错
-        assert_eq!(ack(db, current, &[(tag(1), nonce(9))]).unwrap(), 0);
+        assert_eq!(ack(db, &usage, current, &[(tag(1), nonce(9))]).unwrap(), 0);
     }
 
     #[test]
     fn missing_and_expired_tags_are_indistinguishable() {
         let temp = TempDb::new("indistinguishable");
         let db = &temp.db;
+        let usage = usage();
         let current = 900u64;
         // 已过期：存放在 current - 24 桶里
         let expired_bucket = current - TTL_BUCKETS;
-        store(db, expired_bucket, &tag(0xAA), &nonce(1), b"old").unwrap();
+        store(db, &usage, expired_bucket, &tag(0xAA), &nonce(1), b"old").unwrap();
 
         let never_existed = fetch(db, current, &[tag(0xBB)]).unwrap();
         let expired = fetch(db, current, &[tag(0xAA)]).unwrap();
@@ -503,16 +851,17 @@ mod tests {
     fn ttl_purge_removes_whole_expired_buckets_only() {
         let temp = TempDb::new("ttl");
         let db = &temp.db;
+        let usage = usage();
         let current = 700u64;
         let expired = current.saturating_sub(TTL_BUCKETS);
         let oldest_live = current.saturating_sub(TTL_BUCKETS - 1);
-        store(db, expired, &tag(1), &nonce(1), b"expired").unwrap();
-        store(db, expired, &tag(2), &nonce(1), b"expired-too").unwrap();
-        store(db, oldest_live, &tag(1), &nonce(2), b"live").unwrap();
-        store(db, current, &tag(3), &nonce(3), b"fresh").unwrap();
+        seed(db, expired, &tag(1), &nonce(1), b"expired").unwrap();
+        seed(db, expired, &tag(2), &nonce(1), b"expired-too").unwrap();
+        seed(db, oldest_live, &tag(1), &nonce(2), b"live").unwrap();
+        seed(db, current, &tag(3), &nonce(3), b"fresh").unwrap();
         assert_eq!(mailbox_keys(db).len(), 4);
 
-        assert_eq!(purge_expired(db, current).unwrap(), 2);
+        assert_eq!(purge_expired(db, &usage, current).unwrap(), 2);
         let remaining = mailbox_keys(db);
         assert_eq!(remaining.len(), 2);
         let buckets: Vec<u64> = remaining
@@ -524,20 +873,21 @@ mod tests {
         assert!(!buckets.contains(&expired));
 
         // 再清一次没有可删的
-        assert_eq!(purge_expired(db, current).unwrap(), 0);
+        assert_eq!(purge_expired(db, &usage, current).unwrap(), 0);
         // 存活窗口的最老桶在下一小时后才过期
-        assert_eq!(purge_expired(db, current + 1).unwrap(), 1);
+        assert_eq!(purge_expired(db, &usage, current + 1).unwrap(), 1);
     }
 
     #[test]
     fn fetch_respects_per_tag_and_total_limits() {
         let temp = TempDb::new("limits");
         let db = &temp.db;
+        let usage = usage();
         let current = 40u64;
         for index in 0..(MAX_ENTRIES_PER_TAG + 4) {
             let mut value = [0u8; NONCE_LEN];
             value[0] = u8::try_from(index).unwrap();
-            store(db, current, &tag(1), &value, b"x").unwrap();
+            store(db, &usage, current, &tag(1), &value, b"x").unwrap();
         }
         let entries = fetch(db, current, &[tag(1)]).unwrap();
         assert_eq!(entries.len(), MAX_ENTRIES_PER_TAG);
@@ -547,13 +897,14 @@ mod tests {
     fn fetch_skips_excess_of_one_tag_but_keeps_following_tags() {
         let temp = TempDb::new("multi-tag-limits");
         let db = &temp.db;
+        let usage = usage();
         let current = 60u64;
         for index in 0..(MAX_ENTRIES_PER_TAG + 4) {
             let mut value = [0u8; NONCE_LEN];
             value[0] = u8::try_from(index).unwrap();
-            store(db, current, &tag(1), &value, b"x").unwrap();
+            store(db, &usage, current, &tag(1), &value, b"x").unwrap();
         }
-        store(db, current, &tag(2), &nonce(9), b"y").unwrap();
+        store(db, &usage, current, &tag(2), &nonce(9), b"y").unwrap();
         let entries = fetch(db, current, &[tag(1), tag(2)]).unwrap();
         assert_eq!(
             entries.iter().filter(|entry| entry.tag == tag(1)).count(),
@@ -571,6 +922,7 @@ mod tests {
     fn fetch_stops_at_total_entry_cap_across_tags() {
         let temp = TempDb::new("total-cap");
         let db = &temp.db;
+        let usage = usage();
         let current = 70u64;
         let tags: Vec<[u8; TAG_LEN]> = (1..=8u8).map(tag).collect();
         for (index, tag_value) in tags.iter().enumerate() {
@@ -578,7 +930,7 @@ mod tests {
                 let mut value = [0u8; NONCE_LEN];
                 value[0] = u8::try_from(inner).unwrap_or(0);
                 value[1] = u8::try_from(index).unwrap_or(0);
-                store(db, current, tag_value, &value, b"z").unwrap();
+                store(db, &usage, current, tag_value, &value, b"z").unwrap();
             }
         }
         assert_eq!(
@@ -593,12 +945,13 @@ mod tests {
         // 同一个 (tag, nonce) 在不同桶里是不同键，所以客户端无法把条目固定在某个桶。
         let temp = TempDb::new("bucket");
         let db = &temp.db;
-        store(db, 10, &tag(1), &nonce(1), b"a").unwrap();
-        store(db, 11, &tag(1), &nonce(1), b"b").unwrap();
+        let usage = usage();
+        store(db, &usage, 10, &tag(1), &nonce(1), b"a").unwrap();
+        store(db, &usage, 11, &tag(1), &nonce(1), b"b").unwrap();
         assert_eq!(mailbox_keys(db).len(), 2);
         // 拉取只看存活窗口；ACK 删除存活窗口内的那一份
         assert_eq!(fetch(db, 11, &[tag(1)]).unwrap().len(), 2);
-        assert_eq!(ack(db, 11, &[(tag(1), nonce(1))]).unwrap(), 1);
+        assert_eq!(ack(db, &usage, 11, &[(tag(1), nonce(1))]).unwrap(), 1);
         assert_eq!(mailbox_keys(db).len(), 1);
     }
 
@@ -619,6 +972,7 @@ mod tests {
     fn group_tags_fan_out_one_entry_per_member() {
         let temp = TempDb::new("fanout");
         let db = &temp.db;
+        let usage = usage();
         let current = hour_bucket(1_700_000_000_000);
         let sender = [0x11u8; 32];
         let room = [0x22u8; 32];
@@ -636,7 +990,7 @@ mod tests {
         for peer in &recipients {
             let tag = derive_tag(&[0x33u8; 32], day, MailboxKind::Room, &sender, peer, Some(&room))
                 .unwrap();
-            store(db, current, &tag, &nonce(7), ciphertext).unwrap();
+            store(db, &usage, current, &tag, &nonce(7), ciphertext).unwrap();
         }
         assert_eq!(mailbox_keys(db).len(), 5);
 
@@ -650,7 +1004,7 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].ciphertext, ciphertext);
         // 同一段密文在多个标签下各存一份
-        assert_eq!(ack(db, current, &[(tag0, nonce(7))]).unwrap(), 1);
+        assert_eq!(ack(db, &usage, current, &[(tag0, nonce(7))]).unwrap(), 1);
         assert_eq!(mailbox_keys(db).len(), 4);
     }
 
@@ -673,10 +1027,11 @@ mod tests {
 
         let temp = TempDb::new("one-to-one");
         let db = &temp.db;
+        let usage = usage();
 
         // 发送方（alice）写：sender = alice, recipient = bob
         let alice_tag = derive_tag(&alice_pmk, day, MailboxKind::Direct, &alice, &bob, None).unwrap();
-        store(db, bucket, &alice_tag, &nonce(0x31), &envelope).unwrap();
+        store(db, &usage, bucket, &alice_tag, &nonce(0x31), &envelope).unwrap();
 
         // 接收方（bob）算：sender = 对端 alice, recipient = 自己 bob
         let bob_tag = derive_tag(&bob_pmk, day, MailboxKind::Direct, &alice, &bob, None).unwrap();
@@ -691,7 +1046,7 @@ mod tests {
         );
         // 拉取不删；ACK 后消失
         assert_eq!(mailbox_keys(db).len(), 1);
-        assert_eq!(ack(db, bucket, &[(entries[0].tag, entries[0].nonce)]).unwrap(), 1);
+        assert_eq!(ack(db, &usage, bucket, &[(entries[0].tag, entries[0].nonce)]).unwrap(), 1);
         assert!(fetch(db, bucket, &[bob_tag]).unwrap().is_empty());
     }
 
@@ -710,11 +1065,12 @@ mod tests {
     fn purged_entries_leave_no_keyspace_residue() {
         let temp = TempDb::new("residue");
         let db = &temp.db;
+        let usage = usage();
         let current = 30u64;
         for bucket in 0..current {
-            store(db, bucket, &tag(u8::try_from(bucket % 250).unwrap()), &nonce(1), b"x").unwrap();
+            seed(db, bucket, &tag(u8::try_from(bucket % 250).unwrap()), &nonce(1), b"x").unwrap();
         }
-        let removed = purge_expired(db, current).unwrap();
+        let removed = purge_expired(db, &usage, current).unwrap();
         let expired_before = current + 1 - TTL_BUCKETS;
         let expected = usize::try_from(expired_before).unwrap();
         assert_eq!(removed, expected);
@@ -761,14 +1117,296 @@ mod tests {
         assert_ne!(CHANNEL_SELECTOR_MAILBOX, b'N', "不能与握手 hello 首字节冲突");
     }
 
+    #[test]
+    fn put_is_rejected_when_a_tag_exceeds_its_entry_cap() {
+        let temp = TempDb::new("quota-tag-entries");
+        let db = &temp.db;
+        let usage = MailboxUsage::with_limits(QuotaLimits {
+            per_tag_entries: 3,
+            ..QuotaLimits::default()
+        });
+        let bucket = 900u64;
+        for index in 0..3u8 {
+            store(db, &usage, bucket, &tag(1), &nonce(index), b"payload").unwrap();
+        }
+        assert_eq!(usage.tag_usage(&tag(1)), (3, 21));
+
+        // 满的标签再投一条：明确拒绝，旧条目一条不删
+        let denied = deposit(
+            db,
+            &usage,
+            bucket,
+            &PutRequest {
+                tags: vec![tag(1)],
+                nonce: nonce(9),
+                ciphertext: b"payload",
+            },
+        );
+        assert_eq!(
+            denied.unwrap_err(),
+            PutFailure::Quota(QuotaKind::TagEntries)
+        );
+        assert_eq!(mailbox_keys(db).len(), 3, "被拒的投递不能删旧条目");
+        assert_eq!(usage.tag_usage(&tag(1)), (3, 21), "计数不变");
+
+        // 一帧多标签也一样整帧拒：满的标签排在后面，前面的标签也不能落盘
+        let denied = deposit(
+            db,
+            &usage,
+            bucket,
+            &PutRequest {
+                tags: vec![tag(5), tag(1)],
+                nonce: nonce(10),
+                ciphertext: b"payload",
+            },
+        );
+        assert_eq!(
+            denied.unwrap_err(),
+            PutFailure::Quota(QuotaKind::TagEntries)
+        );
+        assert_eq!(mailbox_keys(db).len(), 3, "被拒的一帧不能留下半份");
+        assert_eq!(usage.tag_usage(&tag(5)), (0, 0));
+    }
+
+    #[test]
+    fn put_is_rejected_when_a_tag_exceeds_its_byte_cap() {
+        let temp = TempDb::new("quota-tag-bytes");
+        let db = &temp.db;
+        let usage = MailboxUsage::with_limits(QuotaLimits {
+            per_tag_bytes: 10,
+            ..QuotaLimits::default()
+        });
+        let bucket = 901u64;
+        store(db, &usage, bucket, &tag(1), &nonce(1), b"123456").unwrap();
+        assert_eq!(usage.tag_usage(&tag(1)), (1, 6));
+
+        let denied = deposit(
+            db,
+            &usage,
+            bucket,
+            &PutRequest {
+                tags: vec![tag(1)],
+                nonce: nonce(2),
+                ciphertext: b"123456",
+            },
+        );
+        assert_eq!(denied.unwrap_err(), PutFailure::Quota(QuotaKind::TagBytes));
+        assert_eq!(mailbox_keys(db).len(), 1, "超字节上限的投递不落盘");
+        assert_eq!(usage.tag_usage(&tag(1)), (1, 6));
+    }
+
+    #[test]
+    fn put_is_rejected_when_the_relay_total_bytes_are_exceeded() {
+        let temp = TempDb::new("quota-total-bytes");
+        let db = &temp.db;
+        let usage = MailboxUsage::with_limits(QuotaLimits {
+            total_bytes: 100,
+            ..QuotaLimits::default()
+        });
+        let bucket = 902u64;
+        store(db, &usage, bucket, &tag(1), &nonce(1), &[0x11; 60]).unwrap();
+
+        let denied = deposit(
+            db,
+            &usage,
+            bucket,
+            &PutRequest {
+                tags: vec![tag(2)],
+                nonce: nonce(1),
+                ciphertext: &[0x22; 60],
+            },
+        );
+        assert_eq!(
+            denied.unwrap_err(),
+            PutFailure::Quota(QuotaKind::TotalBytes)
+        );
+        assert_eq!((usage.entries(), usage.bytes()), (1, 60));
+        assert_eq!(mailbox_keys(db).len(), 1, "整体超限时新标签也不能落盘");
+        assert_eq!(disk_usage(db), (1, 60));
+    }
+
+    #[test]
+    fn put_is_rejected_when_the_relay_total_entries_are_exceeded() {
+        let temp = TempDb::new("quota-total-entries");
+        let db = &temp.db;
+        let usage = MailboxUsage::with_limits(QuotaLimits {
+            total_entries: 2,
+            ..QuotaLimits::default()
+        });
+        let bucket = 903u64;
+        store(db, &usage, bucket, &tag(1), &nonce(1), b"a").unwrap();
+        store(db, &usage, bucket, &tag(2), &nonce(1), b"b").unwrap();
+
+        let denied = deposit(
+            db,
+            &usage,
+            bucket,
+            &PutRequest {
+                tags: vec![tag(3)],
+                nonce: nonce(1),
+                ciphertext: b"c",
+            },
+        );
+        assert_eq!(
+            denied.unwrap_err(),
+            PutFailure::Quota(QuotaKind::TotalEntries)
+        );
+        assert_eq!(usage.entries(), 2);
+        assert_eq!(mailbox_keys(db).len(), 2);
+    }
+
+    #[test]
+    fn ack_releases_quota_for_the_tag() {
+        let temp = TempDb::new("quota-ack-release");
+        let db = &temp.db;
+        let usage = MailboxUsage::with_limits(QuotaLimits {
+            per_tag_entries: 2,
+            ..QuotaLimits::default()
+        });
+        let bucket = 904u64;
+        store(db, &usage, bucket, &tag(1), &nonce(1), b"aaaaa").unwrap();
+        store(db, &usage, bucket, &tag(1), &nonce(2), b"bbbbb").unwrap();
+        assert_eq!(usage.tag_usage(&tag(1)), (2, 10));
+        let denied = deposit(
+            db,
+            &usage,
+            bucket,
+            &PutRequest {
+                tags: vec![tag(1)],
+                nonce: nonce(3),
+                ciphertext: b"ccccc",
+            },
+        );
+        assert_eq!(
+            denied.unwrap_err(),
+            PutFailure::Quota(QuotaKind::TagEntries)
+        );
+
+        assert_eq!(ack(db, &usage, bucket, &[(tag(1), nonce(1))]).unwrap(), 1);
+        assert_eq!(usage.tag_usage(&tag(1)), (1, 5), "ACK 后配额释放");
+        assert_eq!(usage.bytes(), 5);
+        store(db, &usage, bucket, &tag(1), &nonce(3), b"ccccc").unwrap();
+        assert_eq!(usage.tag_usage(&tag(1)), (2, 10));
+        assert_eq!(disk_usage(db), (2, 10));
+    }
+
+    #[test]
+    fn usage_is_rebuilt_from_disk_after_restart() {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "nyarl-mbox-rebuild-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        {
+            let db = RelayDb::open(dir.to_str().unwrap()).unwrap();
+            let usage = MailboxUsage::rebuild(&db).unwrap();
+            store(&db, &usage, 100, &tag(1), &nonce(1), b"aaaa").unwrap();
+            store(&db, &usage, 100, &tag(1), &nonce(2), b"bb").unwrap();
+            store(&db, &usage, 99, &tag(2), &nonce(1), b"cccccc").unwrap();
+            assert_eq!((usage.entries(), usage.bytes()), (3, 12));
+            assert_eq!(disk_usage(&db), (3, 12));
+        }
+
+        // 重新打开同一个库：计数只能来自磁盘，进程里没有任何易失状态留下来
+        let db = RelayDb::open(dir.to_str().unwrap()).unwrap();
+        let rebuilt = MailboxUsage::rebuild(&db).unwrap();
+        let disk = disk_usage(&db);
+        assert_eq!((rebuilt.entries(), rebuilt.bytes()), disk);
+        assert_eq!(disk, (3, 12));
+        assert_eq!(rebuilt.tag_usage(&tag(1)), (2, 6));
+        assert_eq!(rebuilt.tag_usage(&tag(2)), (1, 6));
+        drop(db);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn purging_expired_buckets_returns_usage_to_zero() {
+        let temp = TempDb::new("quota-purge");
+        let db = &temp.db;
+        let usage = usage();
+        let current = 700u64;
+        let expired = current.saturating_sub(TTL_BUCKETS);
+        seed(db, expired, &tag(1), &nonce(1), b"old").unwrap();
+        seed(db, expired, &tag(2), &nonce(1), b"older").unwrap();
+        seed(db, current, &tag(3), &nonce(1), b"live").unwrap();
+        assert_eq!(mailbox_keys(db).len(), 3);
+        // 直接写盘不经过计数：把计数校准回磁盘的是清理那一趟扫描
+        assert_eq!((usage.entries(), usage.bytes()), (0, 0));
+
+        assert_eq!(purge_expired(db, &usage, current).unwrap(), 2);
+        assert_eq!((usage.entries(), usage.bytes()), (1, 4));
+        assert_eq!(usage.tag_usage(&tag(1)), (0, 0));
+        assert_eq!(usage.tag_usage(&tag(2)), (0, 0));
+        assert_eq!(usage.tag_usage(&tag(3)), (1, 4));
+        assert_eq!(disk_usage(db), (1, 4));
+
+        assert_eq!(
+            purge_expired(db, &usage, current.saturating_add(TTL_BUCKETS)).unwrap(),
+            1
+        );
+        assert_eq!((usage.entries(), usage.bytes()), (0, 0));
+        assert_eq!(disk_usage(db), (0, 0));
+        assert!(mailbox_keys(db).is_empty());
+    }
+
+    #[test]
+    fn put_recalibrates_usage_against_disk() {
+        let temp = TempDb::new("quota-recalibrate");
+        let db = &temp.db;
+        let usage = usage();
+        let bucket = 905u64;
+        store(db, &usage, bucket, &tag(1), &nonce(1), b"aaaa").unwrap();
+        store(db, &usage, bucket, &tag(2), &nonce(1), b"bbbb").unwrap();
+        // 绕过计数直接删一条：等价于“进程在两次计数更新之间退出”留下的偏差
+        db.remove(&storage_key(bucket, &tag(1), &nonce(1)))
+            .unwrap();
+        assert_eq!(usage.entries(), 2, "此时内存计数还是旧的");
+
+        store(db, &usage, bucket, &tag(3), &nonce(1), b"cc").unwrap();
+        assert_eq!(disk_usage(db), (2, 6));
+        assert_eq!(
+            (usage.entries(), usage.bytes()),
+            (2, 6),
+            "投递前的整桶清理把计数校准回磁盘"
+        );
+    }
+
+    #[test]
+    fn quota_rejection_is_a_distinct_status_without_identifiers() {
+        let full_tag = tag(0xAB);
+        let response = encode_quota_response(QuotaKind::TagBytes.message());
+        assert_eq!(
+            response.first(),
+            Some(&crate::network::relay::protocol::STATUS_QUOTA_EXCEEDED)
+        );
+        let text = std::str::from_utf8(&response[1..]).unwrap();
+        assert!(
+            !text.contains(&hex::encode(full_tag)),
+            "错误文字不能带标签明文"
+        );
+        assert!(!text.contains("peer"), "错误文字不能带身份");
+        assert!(!text.contains("room"), "错误文字不能带房间");
+
+        let client = crate::network::mailbox::parse_count_response(&response).unwrap_err();
+        assert!(
+            client.contains("配额"),
+            "投递方能看出这是配额拒绝: {client}"
+        );
+    }
+
     #[tokio::test]
     async fn unauthenticated_connection_cannot_put_or_fetch() {
         let temp = TempDb::new("unauth");
         let relay_db = temp.db.clone();
+        let usage = usage();
         let relay = RelaySigningIdentity::from_seed(&[0x71; 32]);
         let (client_io, server_io) = tokio::io::duplex(4096);
         let server = tokio::spawn(async move {
-            serve_mailbox_connection(boxed(server_io), &relay_db, &relay).await
+            serve_mailbox_connection(boxed(server_io), &relay_db, &usage, &relay).await
         });
 
         // 未握手就直接发一条 0x20：既不是握手 hello，也不是可被接受的帧。
@@ -797,8 +1435,9 @@ mod tests {
         let client_peer = crate::crypto::kdf::peer_id_from_pk(client.verifying_key.as_bytes());
         let (client_io, server_io) = tokio::io::duplex(1 << 16);
         let db_for_server = temp.db.clone();
+        let usage = usage();
         let server = tokio::spawn(async move {
-            serve_mailbox_connection(boxed(server_io), &db_for_server, &relay).await
+            serve_mailbox_connection(boxed(server_io), &db_for_server, &usage, &relay).await
         });
 
         let mut cio = boxed(client_io);
@@ -856,6 +1495,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quota_denial_reaches_the_client_as_a_quota_error() {
+        let temp = TempDb::new("quota-wire");
+        let relay = RelaySigningIdentity::from_seed(&[0xC1; 32]);
+        let relay_pk = relay.public_key();
+        let client = crate::crypto::identity::Identity::from_seed(&[0xD1; 32]).unwrap();
+        let client_peer = crate::crypto::kdf::peer_id_from_pk(client.verifying_key.as_bytes());
+        let (client_io, server_io) = tokio::io::duplex(1 << 16);
+        let db_for_server = temp.db.clone();
+        let usage = std::sync::Arc::new(MailboxUsage::with_limits(QuotaLimits {
+            per_tag_entries: 1,
+            ..QuotaLimits::default()
+        }));
+        let usage_for_server = std::sync::Arc::clone(&usage);
+        let server = tokio::spawn(async move {
+            serve_mailbox_connection(boxed(server_io), &db_for_server, &usage_for_server, &relay)
+                .await
+        });
+
+        let mut cio = boxed(client_io);
+        let tk = client_handshake(&mut cio, &client, &relay_pk, RelayChannel::Mailbox)
+            .await
+            .unwrap();
+
+        let first = crate::network::mailbox::encode_put(
+            &client_peer,
+            &[tag(0x31)],
+            &nonce(0x41),
+            b"one",
+        )
+        .unwrap();
+        relay_encrypt_send(&mut cio, &tk, &first).await.unwrap();
+        let response = relay_decrypt_recv(&mut cio, &tk).await.unwrap();
+        assert_eq!(
+            crate::network::mailbox::parse_count_response(&response).unwrap(),
+            1
+        );
+
+        // 同一标签超出条数上限：投递方看到的是配额错误，不是一个笼统的拒绝
+        let second = crate::network::mailbox::encode_put(
+            &client_peer,
+            &[tag(0x31)],
+            &nonce(0x42),
+            b"two",
+        )
+        .unwrap();
+        relay_encrypt_send(&mut cio, &tk, &second).await.unwrap();
+        let response = relay_decrypt_recv(&mut cio, &tk).await.unwrap();
+        let client_error = crate::network::mailbox::parse_count_response(&response).unwrap_err();
+        assert!(client_error.contains("配额"), "错误文字: {client_error}");
+        assert!(
+            client_error.contains("单标签条目"),
+            "错误文字: {client_error}"
+        );
+        assert_eq!(mailbox_keys(&temp.db).len(), 1, "被拒的投递不落盘");
+        assert_eq!(usage.entries(), 1);
+
+        drop(cio);
+        let outcome = server.await.unwrap();
+        assert!(outcome.is_ok(), "配额拒绝不是连接错误: {outcome:?}");
+    }
+
+    #[tokio::test]
     async fn claimed_peer_id_must_match_the_authenticated_key() {
         let temp = TempDb::new("spoof");
         let relay = RelaySigningIdentity::from_seed(&[0xA1; 32]);
@@ -863,8 +1564,9 @@ mod tests {
         let client = crate::crypto::identity::Identity::from_seed(&[0xB1; 32]).unwrap();
         let (client_io, server_io) = tokio::io::duplex(1 << 14);
         let db_for_server = temp.db.clone();
+        let usage = usage();
         let server = tokio::spawn(async move {
-            serve_mailbox_connection(boxed(server_io), &db_for_server, &relay).await
+            serve_mailbox_connection(boxed(server_io), &db_for_server, &usage, &relay).await
         });
 
         let mut cio = boxed(client_io);

@@ -82,6 +82,33 @@ impl RelayDb {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(items)
     }
+
+    /// 只取一个键对应的值长度；键不存在返回 `None`。
+    ///
+    /// 配额判定只关心“这条要占多少字节”，不需要把值复制出来。
+    pub fn value_len(&self, key: &[u8]) -> Result<Option<usize>, String> {
+        let tx = self.db.read_tx();
+        Ok(tx
+            .get(&self.ks, key)
+            .map_err(|e| format!("get: {e}"))?
+            .map(|v| v.len()))
+    }
+
+    /// 前缀扫描只带键与值长度。
+    ///
+    /// 信箱的用量统计与整桶清理只要这两个量：不把值本体复制进内存，
+    /// 因此扫描的峰值内存与库里的数据量无关。
+    pub fn scan_prefix_sizes(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, usize)>, String> {
+        let tx = self.db.read_tx();
+        let items: Vec<(Vec<u8>, usize)> = tx
+            .prefix(&self.ks, prefix)
+            .map(|item| -> Result<_, String> {
+                let (k, v) = item.into_inner().map_err(|e| format!("iter: {e}"))?;
+                Ok((k.to_vec(), v.len()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(items)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]

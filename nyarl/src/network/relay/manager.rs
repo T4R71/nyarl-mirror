@@ -185,6 +185,9 @@ pub async fn run_manager(port: u16) -> Result<(), String> {
     // manager 数据库目录同样拼在数据根下；旧位置的目录在这里就位（幂等）。
     let db_dir = prepare_manager_db_dir()?;
     let db = Arc::new(RelayDb::open(&db_dir)?);
+    // 信箱配额计数从磁盘重建：重启后不依赖任何内存态，也不新增持久化结构。
+    // 扫描失败就不开门：带着零计数接受投递等于把 2 GiB 上限当摆设。
+    let mailbox_usage = Arc::new(crate::network::relay::mailbox::MailboxUsage::rebuild(&db)?);
 
     let rooms: Arc<Mutex<HashMap<[u8; 32], RoomInfo>>> = Arc::new(Mutex::new(HashMap::new()));
     // 创建操作可串行等待子进程 ready，但房间查询仅依赖 `rooms`，不会被该等待阻塞。
@@ -207,6 +210,7 @@ pub async fn run_manager(port: u16) -> Result<(), String> {
 
     // 信箱过期清理：按中继自身时钟的 1 小时桶整批删除，不逐条记时间。
     let purge_db = Arc::clone(&db);
+    let purge_usage = Arc::clone(&mailbox_usage);
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
@@ -215,7 +219,7 @@ pub async fn run_manager(port: u16) -> Result<(), String> {
                 Err(_) => continue,
             };
             let bucket = crate::network::mailbox::hour_bucket(now_ms);
-            match crate::network::relay::mailbox::purge_expired(&purge_db, bucket) {
+            match crate::network::relay::mailbox::purge_expired(&purge_db, &purge_usage, bucket) {
                 Ok(0) => {}
                 Ok(removed) => eprintln!("[Manager] 已清理过期信箱条目 {removed} 条"),
                 Err(e) => eprintln!("[Manager] 信箱清理失败: {e}"),
@@ -236,6 +240,7 @@ pub async fn run_manager(port: u16) -> Result<(), String> {
         };
         let dispatch_state = Arc::clone(&state);
         let dispatch_db = Arc::clone(&db);
+        let dispatch_usage = Arc::clone(&mailbox_usage);
         let tls_identity = Arc::clone(&tls_identity);
         let dispatch_signing = Arc::clone(&signing_identity);
         tokio::spawn(async move {
@@ -263,6 +268,7 @@ pub async fn run_manager(port: u16) -> Result<(), String> {
                         if let Err(e) = crate::network::relay::mailbox::serve_mailbox_connection(
                             stream,
                             &dispatch_db,
+                            &dispatch_usage,
                             &dispatch_signing,
                         )
                         .await
@@ -283,6 +289,7 @@ pub async fn run_manager(port: u16) -> Result<(), String> {
                 stream,
                 dispatch_state,
                 &dispatch_db,
+                &dispatch_usage,
                 room_port_base,
                 port,
                 tls_identity.fingerprint(),
@@ -300,6 +307,7 @@ async fn dispatch_manager(
     mut stream: Box<dyn crate::network::node::AsyncStream>,
     state: Arc<ManagerState>,
     db: &RelayDb,
+    mailbox_usage: &crate::network::relay::mailbox::MailboxUsage,
     room_port_base: u16,
     manager_port: u16,
     tls_fingerprint: [u8; 32],
@@ -366,6 +374,7 @@ async fn dispatch_manager(
                 full_frame,
                 &handshake.peer_signing_key,
                 db,
+                mailbox_usage,
             )
             .await
             .map_err(|_| "mailbox command rejected".to_owned())?;

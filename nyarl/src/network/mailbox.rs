@@ -46,6 +46,27 @@ pub const MAX_ENTRIES_PER_TAG: usize = 8;
 /// 单次拉取返回的条目总上限
 pub const MAX_ENTRIES_PER_FETCH: usize = 32;
 
+/// 中继侧单标签未 ACK 条目数上限。超限拒绝投递，不静默丢弃旧条目。
+///
+/// 依据：标签是“某一天、某一对收发（或某房间某成员）”的粒度，
+/// 24 小时存活窗口内一个人对一个对端留 64 条未取消息已远超正常小圈子。
+pub const MAX_STORED_ENTRIES_PER_TAG: u64 = 64;
+/// 中继侧单标签未 ACK 密文字节上限。
+///
+/// 依据：单帧上限 1 MiB（[`crate::network::transport::MAX_FRAME_SIZE`]），
+/// 小圈子的 MLS 密文在百字节到几 KiB 级，1 MiB 相当于单标签上百条消息。
+pub const MAX_STORED_BYTES_PER_TAG: u64 = 1_048_576;
+/// 中继整体未 ACK 条目上限。
+///
+/// 依据：只卡字节时，1 字节的合法条目也能堆出上千万个键把键空间拖垮；
+/// 26 万条对一个小圈子中继来说仍有数量级余量。
+pub const MAX_STORED_ENTRIES: u64 = 262_144;
+/// 中继整体未 ACK 密文字节上限。
+///
+/// 依据：与房间文件的硬上限同一量级（房间总容量 2 GiB），
+/// 中等规模（几十个房间、百人量级）的中继正常占用量远低于它。
+pub const MAX_STORED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 /// PMK 域标签
 pub const PMK_INFO_LABEL: &[u8] = b"nyarl-mbox-pmk-v1";
 /// 标签域标签
@@ -702,6 +723,9 @@ pub fn encode_count_response(value: u16) -> Vec<u8> {
 /// 状态字节不是 `STATUS_OK`、结构不完整时返回错误。
 pub fn parse_count_response(bytes: &[u8]) -> Result<u16, String> {
     let status = *bytes.first().ok_or("信箱响应为空")?;
+    if status == crate::network::relay::protocol::STATUS_QUOTA_EXCEEDED {
+        return Err(quota_rejection(bytes));
+    }
     if status != crate::network::relay::protocol::STATUS_OK {
         return Err(format!("信箱请求被拒绝 (status=0x{status:02x})"));
     }
@@ -709,11 +733,38 @@ pub fn parse_count_response(bytes: &[u8]) -> Result<u16, String> {
     cursor.u16()
 }
 
+/// 把中继的配额拒绝翻成一句能直接给人看的话。
+///
+/// 中继只送来“哪一项满了”，不送标签与身份；这里也不再补任何标识。
+fn quota_rejection(bytes: &[u8]) -> String {
+    // 原因文字只用来给人看：截断到 64 字符，中继回什么都不让它撑大本地内存
+    let reason: String = String::from_utf8_lossy(bytes.get(1..).unwrap_or(&[]))
+        .chars()
+        .take(64)
+        .collect();
+    if reason.is_empty() {
+        "中继信箱存储配额已满".to_owned()
+    } else {
+        format!("中继信箱存储配额已满: {reason}")
+    }
+}
+
 /// 组一个错误响应：`STATUS_ERR ‖ 原因`
 #[must_use]
 pub fn encode_error_response(reason: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(1 + reason.len());
     out.push(crate::network::relay::protocol::STATUS_ERR);
+    out.extend_from_slice(reason.as_bytes());
+    out
+}
+
+/// 组一个配额拒绝响应：`STATUS_QUOTA_EXCEEDED ‖ 原因`
+///
+/// 原因文字只说哪一项配额满了，不带标签、不带来历、不带房间。
+#[must_use]
+pub fn encode_quota_response(reason: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + reason.len());
+    out.push(crate::network::relay::protocol::STATUS_QUOTA_EXCEEDED);
     out.extend_from_slice(reason.as_bytes());
     out
 }

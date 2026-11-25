@@ -52,6 +52,11 @@ pub(crate) fn room_stream_frame(kind: u8, parts: &[&[u8]]) -> Vec<u8> {
 pub const STATUS_OK: u8 = 0x00;
 pub const STATUS_ERR: u8 = 0x01;
 pub const STATUS_NOT_FOUND: u8 = 0x02;
+/// 中继信箱存储配额已满：后面跟一段可公开的原因文字（不含标签、身份、房间）。
+///
+/// 单独一个码是为了让投递方能与“格式错 / 权限错 / 存储故障”区分开，
+/// 又不至于把内部细节写进错误里。
+pub const STATUS_QUOTA_EXCEEDED: u8 = 0x03;
 
 pub const MAX_ROOM_CONFIG_BYTES: usize = 16 * 1024;
 
