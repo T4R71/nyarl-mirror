@@ -8,22 +8,34 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::brand;
+use crate::ipc::semantic::auth;
 
 use super::client::{
-    anchor_label, path_label, Backend, SemanticCmd, SemanticEvt, SemanticState,
+    anchor_label, path_label, Backend, Passphrase, SemanticCmd, SemanticEvt, SemanticState,
 };
 use super::views::{self, FrameOut};
 
 /// 截图那一帧的序号：窗口起来、字体装好、排版稳定之后再截。
 const SHOT_FRAME: u64 = 10;
-/// 等真数据（真实 peer id / 房间）最多再等这么多帧：到点按现状截，不无限等。
-const SHOT_WAIT_FRAMES: u64 = 240;
+/// 等真数据（口令结果 / 真实 peer id / 房间）最多再等这么久：到点按现状截，不无限等。
+const SHOT_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// 口令命令的命令名：结果提示与「在飞」判断都按它认。
+const AUTH_CMD_SETUP: &str = "创建口令";
+const AUTH_CMD_UNLOCK: &str = "解锁";
 
 /// 提交后可以关掉弹窗的命令（其它命令成功不关弹窗，比如设置里的开关）。
 const DIALOG_COMMANDS: [&str; 2] = ["创建房间", "加入房间"];
+
+/// 口令页：新档案是「创建口令」，老档案是「解锁」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AuthPage {
+    Setup,
+    Unlock,
+}
 
 /// 弹窗。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +70,11 @@ pub(super) struct ShotPlan {
 pub(super) enum ShotScript {
     /// 什么都不做，截当前界面
     None,
+    /// 略过口令页：等后端状态到齐就截（截的是创建口令页 / 解锁页）
+    AuthPage,
+    /// 走一遍口令流程：填 `NYARL_SHOT_PASS`（确认框同值）→ 提交 → 等就绪 →
+    /// 有房间名/创建码时再建一个房间 → 截建成后的主界面
+    SignIn,
     /// 填创建码与房间名 → 提交「创建房间」，截建成后的界面
     Create,
     /// 对当前房间生成邀请码，截邀请码框
@@ -86,6 +103,10 @@ impl ShotPlan {
             "created" => (None, ShotScript::Create),
             "invite" => (None, ShotScript::Invite),
             "sent" => (None, ShotScript::Send),
+            // 口令页：截当前口令页（不填不改），等后端状态到齐
+            "auth" => (None, ShotScript::AuthPage),
+            // 口令流程：填口令 → 就绪 →（给了房间名就）建房 → 截主界面
+            "signin" => (None, ShotScript::SignIn),
             _ => (None, ShotScript::None),
         };
         Some(Self {
@@ -122,8 +143,22 @@ pub(super) struct GuiApp {
     pub(super) allow_public_endpoint: bool,
     /// `(code, message)`：非空就弹错误提示
     pub(super) error: Option<(String, String)>,
-    /// 守护进程没有可用身份时的提示（数据根还没初始化 / 还没过口令）
+    /// 已解锁但没有身份时的提示（身份初始化失败一类的异常）
     pub(super) init_hint: Option<String>,
+    /// 口令页上的就地错误（不弹模态框：解锁前看不到主界面）
+    pub(super) auth_error: Option<String>,
+    /// 「创建口令」页的输入
+    pub(super) auth_passphrase: String,
+    /// 「创建口令」页的确认输入
+    pub(super) auth_confirm: String,
+    /// 口令命令在飞：等后台初始化回来
+    auth_busy: bool,
+    /// 在飞时停在哪个页上（中间态不换页）
+    busy_page: Option<AuthPage>,
+    /// 阶梯锁定到什么时候
+    auth_lock_until: Option<Instant>,
+    /// 后端给过至少一份状态（截图等真数据用）
+    got_state: bool,
     /// 生成邀请码后要显示在可复制框里的文本（daemon 给了什么就显什么）
     pub(super) invite_text: Option<String>,
     /// 系统字体里找不到中文字体：状态栏挂一行小字
@@ -137,6 +172,10 @@ pub(super) struct GuiApp {
     shot_done: Arc<AtomicBool>,
     /// 截图前的动作只做一次
     shot_script_ran: bool,
+    /// 多步脚本走到第几步（口令 → 就绪 → 建房）
+    shot_phase: u8,
+    /// 脚本开始等的时刻（到 #SHOT_TIMEOUT 就不再等，按现状截）
+    shot_started: Instant,
 }
 
 impl GuiApp {
@@ -155,6 +194,13 @@ impl GuiApp {
             allow_public_endpoint: false,
             error: None,
             init_hint: None,
+            auth_error: None,
+            auth_passphrase: String::new(),
+            auth_confirm: String::new(),
+            auth_busy: false,
+            busy_page: None,
+            auth_lock_until: None,
+            got_state: false,
             invite_text: None,
             font_missing: false,
             pending_cmds: HashMap::new(),
@@ -164,6 +210,8 @@ impl GuiApp {
             shot_requested: false,
             shot_done: Arc::new(AtomicBool::new(false)),
             shot_script_ran: false,
+            shot_phase: 0,
+            shot_started: Instant::now(),
         };
         for evt in app.backend.poll() {
             app.apply_evt(evt);
@@ -179,6 +227,9 @@ impl GuiApp {
     pub(super) fn set_shot(&mut self, plan: Option<ShotPlan>) {
         if let Some(plan) = &plan {
             self.dialog = plan.dialog;
+        }
+        if plan.is_some() {
+            self.shot_started = Instant::now();
         }
         self.shot = plan;
     }
@@ -198,19 +249,54 @@ impl GuiApp {
             } => self.push_message(&room, &sender, &text, ts, mine),
             SemanticEvt::System { text } => self.push_system(&text),
             SemanticEvt::Invite { room, code } => self.apply_invite(&room, &code),
-            SemanticEvt::Error { code, message } => self.error = Some((code, message)),
+            SemanticEvt::Error { code, message } => self.apply_error(&code, &message),
             SemanticEvt::Done { id, ok, detail } => self.apply_cmd_result(id, ok, &detail),
         }
     }
 
-    /// 整份状态覆盖：房间、状态栏字段、当前房间、未初始化提示。
+    /// 错误事件：口令页上就地显示，主界面上弹模态框。
+    ///
+    /// 口令相关的错误必须就地显示：解锁前整页都是口令页，弹窗会把它挡住，
+    /// 还会让「锁定还剩几秒」看不见。
+    fn apply_error(&mut self, code: &str, message: &str) {
+        let auth_code = matches!(
+            code,
+            "bad_passphrase" | "locked_out" | "weak_passphrase" | "already_initialized"
+                | "not_initialized"
+        );
+        if auth_code || self.auth_page().is_some() {
+            self.auth_busy = false;
+            if code == "locked_out" {
+                if let Ok(secs) = message.trim().parse::<u64>() {
+                    self.auth_lock_until = Some(Instant::now() + Duration::from_secs(secs));
+                    self.auth_error = Some(format!("尝试次数过多，锁定 {secs} 秒"));
+                    return;
+                }
+            }
+            self.auth_error = Some(message.to_owned());
+            return;
+        }
+        self.error = Some((code.to_owned(), message.to_owned()));
+    }
+
+    /// 整份状态覆盖：房间、状态栏字段、当前房间、口令状态。
     fn apply_state(&mut self, state: SemanticState) {
-        // `peer_id` 为空 = daemon 那边没有可用身份（没初始化，或初始化了但还没过口令）
-        self.init_hint = if state.peer_id.is_empty() {
+        self.got_state = true;
+        // 口令页负责「没初始化 / 没过口令」，这里只留「报告已就绪但身份是空的」这种异常
+        self.init_hint = if state.auth == auth::READY && state.peer_id.is_empty() {
             Some(missing_identity_hint())
         } else {
             None
         };
+        if state.auth == auth::READY {
+            // 进主界面就把口令丢掉：它只该活在口令页的输入框与发送帧里
+            self.auth_busy = false;
+            self.busy_page = None;
+            self.auth_error = None;
+            self.auth_lock_until = None;
+            self.auth_passphrase.clear();
+            self.auth_confirm.clear();
+        }
         self.state = state;
         let still_there = self
             .current_room
@@ -269,6 +355,12 @@ impl GuiApp {
     /// `id` 对上 [`GuiApp::dispatch`] 时记下的命令名，所以提示里能写清是哪条命令的结果。
     pub(super) fn apply_cmd_result(&mut self, id: u64, ok: bool, detail: &str) {
         let name = self.pending_cmds.remove(&id).unwrap_or("命令");
+        // 口令页上的失败就地显示（不换模态框）
+        if !ok && self.auth_page().is_some() {
+            self.auth_busy = false;
+            self.auth_error = Some(detail.to_owned());
+            return;
+        }
         if ok {
             // 只有弹窗自身提交的命令才关弹窗；设置里的开关成功也留在弹窗里
             if DIALOG_COMMANDS.contains(&name) {
@@ -441,6 +533,12 @@ impl GuiApp {
 
     /// 画一帧：`views` 只画不决，操作折成 [`FrameOut`] 回来由 [`GuiApp::route`] 执行。
     fn frame(&mut self, ui: &mut egui::Ui) {
+        self.auth_tick();
+        if self.auth_page().is_some() {
+            // 口令页是整页的：没有房间列表、没有输入框，也就没有可路由的主界面操作
+            views::render_auth(self, ui);
+            return;
+        }
         let out = views::render(self, ui);
         self.route(out);
     }
@@ -473,6 +571,99 @@ impl GuiApp {
         path_label(&self.state.current_path)
     }
 
+    // ── 口令页（创建口令 / 解锁） ──
+
+    /// 现在该画哪个口令页；`None` = 已就绪，走主界面。
+    pub(super) fn auth_page(&self) -> Option<AuthPage> {
+        if self.state.auth == auth::READY {
+            return None;
+        }
+        // 命令在飞时留在原来那一页上：中间态（口令已落盘、身份还在后台）不该换页
+        if self.auth_busy {
+            if let Some(page) = self.busy_page {
+                return Some(page);
+            }
+        }
+        Some(if self.state.auth == auth::NEEDS_SETUP {
+            AuthPage::Setup
+        } else {
+            AuthPage::Unlock
+        })
+    }
+
+    /// 阶梯锁定还剩几秒（0 = 没锁）。
+    pub(super) fn lockout_remaining(&self) -> u64 {
+        let Some(until) = self.auth_lock_until else {
+            return 0;
+        };
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            0
+        } else {
+            left.as_secs() + 1
+        }
+    }
+
+    /// 每帧清掉过期的锁定截止时刻（倒计时走完按钮自己就活了）。
+    fn auth_tick(&mut self) {
+        if self
+            .auth_lock_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.auth_lock_until = None;
+        }
+    }
+
+    /// 「创建口令」页的确定：两次输入一致且过规则才发命令。
+    pub(super) fn setup_submit(&mut self) {
+        if self.auth_busy {
+            return;
+        }
+        if self.auth_passphrase != self.auth_confirm {
+            self.auth_error = Some("两次输入的口令不一致".to_owned());
+            return;
+        }
+        if let Err(reason) = passphrase_rule(&self.auth_passphrase) {
+            self.auth_error = Some(reason);
+            return;
+        }
+        self.auth_error = None;
+        self.auth_busy = true;
+        self.busy_page = Some(AuthPage::Setup);
+        self.dispatch(
+            AUTH_CMD_SETUP,
+            SemanticCmd::Setup {
+                passphrase: Passphrase::new(self.auth_passphrase.clone()),
+            },
+        );
+    }
+
+    /// 「解锁」页的确定：锁定倒计时没走完不发命令（也不做派生）。
+    pub(super) fn unlock_submit(&mut self) {
+        if self.auth_busy || self.lockout_remaining() > 0 {
+            return;
+        }
+        let passphrase = self.auth_passphrase.clone();
+        if passphrase.is_empty() {
+            self.auth_error = Some("先输入口令".to_owned());
+            return;
+        }
+        self.auth_error = None;
+        self.auth_busy = true;
+        self.busy_page = Some(AuthPage::Unlock);
+        self.dispatch(
+            AUTH_CMD_UNLOCK,
+            SemanticCmd::Unlock {
+                passphrase: Passphrase::new(passphrase),
+            },
+        );
+    }
+
+    /// 口令命令在飞（页面上显示进度、按钮置灰）。
+    pub(super) fn auth_busy(&self) -> bool {
+        self.auth_busy
+    }
+
     /// 后端是否已经给过真数据（截图用：没有真数据时多等几帧）。
     fn has_backend_data(&self) -> bool {
         !self.state.peer_id.is_empty() || !self.state.rooms.is_empty()
@@ -486,10 +677,17 @@ impl GuiApp {
         let Some(plan) = self.shot.clone() else {
             return;
         };
-        if self.shot_script_ran || plan.script == ShotScript::None {
+        if self.frames < SHOT_FRAME {
             return;
         }
-        if self.frames < SHOT_FRAME || !self.has_backend_data() {
+        if plan.script == ShotScript::SignIn {
+            self.run_signin_script(&plan);
+            return;
+        }
+        if self.shot_script_ran
+            || matches!(plan.script, ShotScript::None | ShotScript::AuthPage)
+            || !self.has_backend_data()
+        {
             return;
         }
         let (name, code, text) = plan.script_input();
@@ -519,7 +717,57 @@ impl GuiApp {
                 self.input = text;
                 self.send_input();
             }
-            ShotScript::None => {}
+            // 口令脚本不走这条路（见 run_signin_script），口令页自己不填不截
+            ShotScript::None | ShotScript::AuthPage | ShotScript::SignIn => {}
+        }
+    }
+
+    /// 口令脚本：提交口令 → 等就绪 → （给了房间名/创建码就）建一个房间。
+    ///
+    /// 每一步都等上一段落定：口令在飞时不提交第二次，身份没就绪不建房。
+    fn run_signin_script(&mut self, plan: &ShotPlan) {
+        match self.shot_phase {
+            0 => {
+                // 先等后端给过一份真状态：缺省状态是 needs_setup，不能据此就往空档案里设口令
+                if !self.got_state {
+                    return;
+                }
+                let passphrase = shot_passphrase();
+                if passphrase.is_empty() {
+                    return;
+                }
+                match self.auth_page() {
+                    Some(AuthPage::Setup) => {
+                        self.auth_passphrase = passphrase.clone();
+                        self.auth_confirm = passphrase;
+                        self.setup_submit();
+                        self.shot_phase = 1;
+                    }
+                    Some(AuthPage::Unlock) => {
+                        self.auth_passphrase = passphrase;
+                        self.unlock_submit();
+                        self.shot_phase = 1;
+                    }
+                    // 已经就绪（同一份档案第二次进来）：直接去建房那一步
+                    None => self.shot_phase = 2,
+                }
+            }
+            1 => {
+                if self.auth_page().is_none() {
+                    self.shot_phase = 2;
+                }
+            }
+            2 => {
+                let (name, code, _) = plan.script_input();
+                if name.is_empty() || self.state.rooms.iter().any(|info| info.name == name) {
+                    return;
+                }
+                self.create_name = name;
+                self.create_code = code;
+                self.create_room_submit();
+                self.shot_phase = 3;
+            }
+            _ => {}
         }
     }
 
@@ -527,6 +775,18 @@ impl GuiApp {
     fn shot_script_ready(&self, plan: &ShotPlan) -> bool {
         match plan.script {
             ShotScript::None => true,
+            // 口令页：后端状态到了、确实还没就绪（否则截到的是主界面）
+            ShotScript::AuthPage => self.got_state && self.state.auth != auth::READY,
+            ShotScript::SignIn => {
+                let (name, _, _) = plan.script_input();
+                let room_ready =
+                    name.is_empty() || self.state.rooms.iter().any(|info| info.name == name);
+                self.got_state
+                    && self.state.auth == auth::READY
+                    && !self.state.peer_id.is_empty()
+                    && self.error.is_none()
+                    && room_ready
+            }
             ShotScript::Create => {
                 let (name, _, _) = plan.script_input();
                 self.current_room.is_some()
@@ -554,9 +814,10 @@ impl GuiApp {
         if self.frames < SHOT_FRAME || self.shot_requested {
             return;
         }
-        // 真后端的数据是异步来的：等一会儿再截，否则截到的是空界面。
-        // 带动作的脚本还要等命令的回车（房间出现在列表里 / 邀请码到手 / 自己那条消息进列表）。
-        if self.frames < SHOT_FRAME + SHOT_WAIT_FRAMES && !self.shot_script_ready(&plan) {
+        // 真后端的数据是异步来的：等真数据再截，否则截到的是空界面。带动作的脚本还要等
+        // 命令的回车（房间出现在列表里 / 邀请码到手 / 自己那条消息进列表 / 口令算完）。
+        // 等太久（SHOT_TIMEOUT）就按现状截，不无限等。
+        if !self.shot_script_ready(&plan) && self.shot_started.elapsed() < SHOT_TIMEOUT {
             return;
         }
         self.shot_requested = true;
@@ -610,16 +871,24 @@ fn short_room(room: &str) -> String {
     room.chars().take(8).collect()
 }
 
-/// 没有可用身份时的提示：写清要在哪个数据根、用什么命令补一次口令。
+/// 口令规则（与 daemon 侧 `validate_login_passphrase` 同一套），错时给一句能照做的说明。
+fn passphrase_rule(passphrase: &str) -> Result<(), String> {
+    crate::auth::passphrase::validate_login_passphrase(passphrase)
+        .map_err(|_| "口令至少 10 位，且至少包含小写字母、大写字母、数字中的两类".to_owned())
+}
+
+/// 口令脚本用的口令：只从环境变量读，不落盘、不打日志。
+fn shot_passphrase() -> String {
+    std::env::var("NYARL_SHOT_PASS").unwrap_or_default()
+}
+
+/// 报告已解锁、但身份是空的：这是异常（身份初始化失败），界面上没有自己修的办法。
 ///
-/// 语义状态里只有 `peer_id` 一个可用信号，「没初始化」与「初始化了但还没过口令」
-/// 在这份状态里长得一样（见 `SemanticState`），所以这句谎不能说得比事实更具体。
+/// 「没设口令」「没过口令」都由 `SemanticState::auth` 单独表达，不再落到这句提示上。
 fn missing_identity_hint() -> String {
     let root = brand::data_root();
-    let exe = format!("{}{}", brand::BINARY_NAME, std::env::consts::EXE_SUFFIX);
     format!(
-        "守护进程还没有可用身份（数据根 {} 未初始化，或已初始化但需要口令）。请先在终端运行一次：\n{exe} --data-root={} 完成初始化/登录，然后重开这个界面。",
-        root.display(),
+        "守护进程报告已解锁，却没有可用身份（身份初始化可能失败）。数据根：{}\n看该目录下 daemon 的日志，再重开这个界面。",
         root.display()
     )
 }
@@ -769,16 +1038,90 @@ mod tests {
             .any(|line| matches!(line, ChatLine::System { text } if text.contains("已创建"))));
     }
 
+    /// 「没设口令」「没过口令」现在由口令页自己负责，不再让用户去开终端。
+    /// 终端提示只留给「报告已解锁却没有身份」这种异常。
     #[test]
-    fn state_without_identity_asks_for_a_terminal_setup() {
+    fn missing_identity_hint_only_fires_when_unlocked() {
         let mut app = GuiApp::new(Box::new(FakeBackend::new()));
-        assert!(app.init_hint.is_none(), "有 peer id 时不该有未初始化提示");
+        assert!(app.init_hint.is_none(), "有 peer id 时不该有提示");
+
         app.apply_evt(SemanticEvt::Ready {
             state: SemanticState::default(),
         });
-        let hint = app.init_hint.clone().expect("peer id 为空要有提示");
-        assert!(hint.contains("--data-root="), "提示要给出初始化命令: {hint}");
-        assert!(hint.contains("nyarl"), "提示要指名前端可执行文件: {hint}");
+        assert!(
+            app.init_hint.is_none(),
+            "没设口令时由口令页负责，不该再给终端提示: {:?}",
+            app.init_hint
+        );
+        assert_eq!(app.auth_page(), Some(AuthPage::Setup), "空档案要显示创建口令页");
+
+        let unlocked = SemanticState {
+            auth: auth::READY.to_owned(),
+            ..SemanticState::default()
+        };
+        app.apply_evt(SemanticEvt::Ready { state: unlocked });
+        let hint = app.init_hint.clone().expect("已解锁又没身份要有提示");
+        assert!(!hint.contains("--data-root="), "不再要求用户开终端: {hint}");
+        assert!(hint.contains("日志"), "提示要指向 daemon 日志: {hint}");
+    }
+
+    /// 口令页：两次不一致 / 不合规则都在本地拦下，不发命令。
+    #[test]
+    fn setup_page_validates_before_dispatching() {
+        let mut app = GuiApp::new(Box::new(FakeBackend::new()));
+        app.apply_evt(SemanticEvt::Ready {
+            state: SemanticState::default(),
+        });
+
+        app.auth_passphrase = "CorrectHorse9".to_owned();
+        app.auth_confirm = "CorrectHorse8".to_owned();
+        app.setup_submit();
+        assert_eq!(app.auth_error.as_deref(), Some("两次输入的口令不一致"));
+        assert_eq!(app.auth_page(), Some(AuthPage::Setup), "没发命令就还在口令页");
+
+        app.auth_passphrase = "short".to_owned();
+        app.auth_confirm = "short".to_owned();
+        app.setup_submit();
+        assert!(
+            app.auth_error
+                .as_deref()
+                .is_some_and(|error| error.contains("至少 10 位")),
+            "规则不过要给规则提示: {:?}",
+            app.auth_error
+        );
+
+        app.auth_passphrase = "CorrectHorse9".to_owned();
+        app.auth_confirm = "CorrectHorse9".to_owned();
+        app.setup_submit();
+        assert_eq!(app.auth_page(), None, "口令流程走完要进主界面");
+        assert!(app.auth_passphrase.is_empty(), "进主界面后口令要从内存里丢掉");
+        assert!(app.auth_confirm.is_empty(), "确认框也要清掉");
+        assert!(app.auth_error.is_none());
+    }
+
+    /// 锁定期间：不发命令、不显示进度，错误就地留在口令页上。
+    #[test]
+    fn lockout_keeps_the_unlock_button_disabled() {
+        let mut app = GuiApp::new(Box::new(FakeBackend::new()));
+        let locked = SemanticState {
+            auth: auth::LOCKED.to_owned(),
+            ..SemanticState::default()
+        };
+        app.apply_evt(SemanticEvt::Ready { state: locked });
+        assert_eq!(app.auth_page(), Some(AuthPage::Unlock), "有档案没解锁要显示解锁页");
+
+        app.apply_error("locked_out", "9");
+        assert_eq!(app.lockout_remaining(), 9);
+        assert!(app
+            .auth_error
+            .as_deref()
+            .is_some_and(|error| error.contains("9 秒")));
+        assert!(!app.auth_busy(), "被锁定不是在飞");
+
+        app.auth_passphrase = "CorrectHorse9".to_owned();
+        app.unlock_submit();
+        assert!(!app.auth_busy(), "锁定期间不该发命令");
+        assert_eq!(app.auth_page(), Some(AuthPage::Unlock));
     }
 
     #[test]

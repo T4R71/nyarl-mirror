@@ -19,7 +19,9 @@ use crate::daemon::client::DaemonClient;
 use crate::ipc::proto::{ClientMsg, DaemonMsg};
 use crate::ipc::token;
 
-pub use crate::ipc::semantic::{PeerInfo, RoomInfo, SemanticCmd, SemanticEvt, SemanticState};
+pub use crate::ipc::semantic::{
+    Passphrase, PeerInfo, RoomInfo, SemanticCmd, SemanticEvt, SemanticState,
+};
 // ── 界面与后端之间的接口 ──
 
 /// 界面与后端之间唯一的接口。
@@ -258,6 +260,8 @@ impl FakeBackend {
                         online: true,
                     },
                 ],
+                // 假数据直接是「已就绪」：界面测试要看的是主界面
+                auth: crate::ipc::semantic::auth::READY.to_owned(),
             },
             polls: 0,
             pending: VecDeque::new(),
@@ -570,6 +574,55 @@ impl Backend for FakeBackend {
                         id,
                         ok: true,
                         detail: "已断开".to_owned(),
+                    },
+                ]
+            }
+            SemanticCmd::Setup { passphrase } => {
+                if passphrase.expose().len() < 10 {
+                    return vec![
+                        SemanticEvt::Done {
+                            id,
+                            ok: false,
+                            detail: "口令至少 10 位".to_owned(),
+                        },
+                        SemanticEvt::Error {
+                            code: "weak_passphrase".to_owned(),
+                            message: "口令至少 10 位，且至少包含小写字母、大写字母、数字中的两类"
+                                .to_owned(),
+                        },
+                    ];
+                }
+                self.state.auth = crate::ipc::semantic::auth::READY.to_owned();
+                vec![
+                    self.state_evt(),
+                    SemanticEvt::Done {
+                        id,
+                        ok: true,
+                        detail: "身份已就绪".to_owned(),
+                    },
+                ]
+            }
+            SemanticCmd::Unlock { passphrase } => {
+                if passphrase.expose().is_empty() {
+                    return vec![
+                        SemanticEvt::Done {
+                            id,
+                            ok: false,
+                            detail: "口令不正确".to_owned(),
+                        },
+                        SemanticEvt::Error {
+                            code: "bad_passphrase".to_owned(),
+                            message: "口令不正确".to_owned(),
+                        },
+                    ];
+                }
+                self.state.auth = crate::ipc::semantic::auth::READY.to_owned();
+                vec![
+                    self.state_evt(),
+                    SemanticEvt::Done {
+                        id,
+                        ok: true,
+                        detail: "身份已就绪".to_owned(),
                     },
                 ]
             }

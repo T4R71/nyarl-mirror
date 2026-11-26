@@ -235,19 +235,54 @@ impl App {
             }
         }
 
+        if let Err(error) = self.spawn_setup(
+            is_first,
+            None,
+            Some(zeroize::Zeroizing::new(password.to_owned())),
+        ) {
+            self.auth.passphrase_error = error;
+        }
+    }
+
+    /// 口令已经校验过的登录：跳过第二遍 Argon2 派生，直接跑 `try_setup` 的后半段。
+    ///
+    /// `unlock_login_identity_seed` 已经把身份种子取回来、容器也解锁了，这里只剩
+    /// 「清失败计数 → 后台建身份与网络」。结果同样由 [`App::poll_setup_result`] 收，
+    /// 与传口令那条路径没有区别。
+    ///
+    /// # Errors
+    ///
+    /// 已有初始化在跑、存储/运行时不在手上，或后台线程起不来时返回原因。
+    pub fn resume_login_with_seed(
+        &mut self,
+        identity_seed: zeroize::Zeroizing<[u8; 32]>,
+    ) -> Result<(), String> {
+        self.auth.passphrase_error.clear();
+        self.spawn_setup(false, Some(identity_seed), None)
+    }
+
+    /// 起后台初始化线程。口令还没校验过的路径（[`App::try_setup`]）传口令，已校验过的
+    /// 路径（[`App::resume_login_with_seed`]）直接传种子；其余步骤两条路径完全一样。
+    fn spawn_setup(
+        &mut self,
+        is_first: bool,
+        identity_seed: Option<zeroize::Zeroizing<[u8; 32]>>,
+        password: Option<zeroize::Zeroizing<String>>,
+    ) -> Result<(), String> {
+        if self.setup_pending {
+            return Err("setup is already in progress".into());
+        }
         self.setup_pending = true;
         let port = self.net.port;
         let data_dir = self.data_dir.clone();
         let storage = match self.storage.take() {
             Some(s) => s,
             None => {
-                self.auth.passphrase_error = "Storage lost".into();
                 self.setup_pending = false;
-                return;
+                return Err("Storage lost".into());
             }
         };
         let runtime = self.runtime.take();
-        let password = zeroize::Zeroizing::new(password.to_owned());
         let shared: Arc<ParkingMutex<Option<SetupPayload>>> = Arc::new(ParkingMutex::new(None));
         self.setup_shared = Some(shared.clone());
 
@@ -255,52 +290,60 @@ impl App {
         let runtime_holder = Arc::new(ParkingMutex::new(runtime));
         let s_ref = storage_holder.clone();
         let r_ref = runtime_holder.clone();
+        let s_back = storage_holder.clone();
+        let r_back = runtime_holder.clone();
         crate::dlog!("[setup] spawning thread, is_first={}", is_first);
 
-        _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("setup".into())
             .stack_size(4 * 1024 * 1024)
             .spawn(move || {
                 crate::dlog!("[setup] thread started");
 
                 let result: Result<(), String> = (|| {
-                    let identity_seed = {
-                        let s_guard = s_ref.lock();
-                        let s = s_guard.as_ref().ok_or("Storage lost".to_owned())?;
-                        match crate::auth::passphrase::login_mode(s)
-                            .map_err(|e| format!("Login policy: {e:?}"))?
-                        {
-                            crate::auth::passphrase::LoginMode::Passphrase => {
-                                match crate::auth::passphrase::unlock_login_identity_seed(
-                                    s,
-                                    password.as_str(),
-                                )
-                                .map_err(|e| format!("Login verification: {e:?}"))?
-                                {
-                                    Some(seed) => seed,
-                                    None => {
-                                        let lock_secs =
-                                            crate::auth::passphrase::record_failed_attempt(
-                                                s, "default",
-                                            )
-                                            .map_err(|e| format!("Login failed: {e:?}"))?;
-                                        if lock_secs > 0 {
-                                            let mins = lock_secs / 60;
-                                            let secs = lock_secs % 60;
-                                            return Err(format!("Locked. {mins}m{secs}s"));
+                    let identity_seed = match identity_seed {
+                        Some(seed) => seed,
+                        None => {
+                            let password = password
+                                .as_ref()
+                                .ok_or_else(|| "login passphrase missing".to_owned())?;
+                            let s_guard = s_ref.lock();
+                            let s = s_guard.as_ref().ok_or("Storage lost".to_owned())?;
+                            match crate::auth::passphrase::login_mode(s)
+                                .map_err(|e| format!("Login policy: {e:?}"))?
+                            {
+                                crate::auth::passphrase::LoginMode::Passphrase => {
+                                    match crate::auth::passphrase::unlock_login_identity_seed(
+                                        s,
+                                        password.as_str(),
+                                    )
+                                    .map_err(|e| format!("Login verification: {e:?}"))?
+                                    {
+                                        Some(seed) => seed,
+                                        None => {
+                                            let lock_secs =
+                                                crate::auth::passphrase::record_failed_attempt(
+                                                    s, "default",
+                                                )
+                                                .map_err(|e| format!("Login failed: {e:?}"))?;
+                                            if lock_secs > 0 {
+                                                let mins = lock_secs / 60;
+                                                let secs = lock_secs % 60;
+                                                return Err(format!("Locked. {mins}m{secs}s"));
+                                            }
+                                            return Err(l10n::tr("passphrase_wrong").to_owned());
                                         }
-                                        return Err(l10n::tr("passphrase_wrong").to_owned());
                                     }
                                 }
-                            }
-                            crate::auth::passphrase::LoginMode::UnsupportedLegacy => {
-                                return Err(
-                                    "Legacy identity profiles cannot be recovered or migrated; destroy this local profile and create a new identity"
-                                        .into(),
-                                );
-                            }
-                            crate::auth::passphrase::LoginMode::Uninitialized => {
-                                return Err("Profile is not initialized".into());
+                                crate::auth::passphrase::LoginMode::UnsupportedLegacy => {
+                                    return Err(
+                                        "Legacy identity profiles cannot be recovered or migrated; destroy this local profile and create a new identity"
+                                            .into(),
+                                    );
+                                }
+                                crate::auth::passphrase::LoginMode::Uninitialized => {
+                                    return Err("Profile is not initialized".into());
+                                }
                             }
                         }
                     };
@@ -374,6 +417,15 @@ impl App {
                     *shared.lock() = Some(SetupPayload::error_with(s, r, e));
                 }
             });
+        if let Err(error) = spawned {
+            // 线程没起来：把存储/运行时拿回来，别让 App 停在没有句柄的状态
+            self.setup_pending = false;
+            self.setup_shared = None;
+            self.storage = s_back.lock().take();
+            self.runtime = r_back.lock().take();
+            return Err(format!("start identity initialization: {error}"));
+        }
+        Ok(())
     }
 
     pub fn poll_setup_result(&mut self) {

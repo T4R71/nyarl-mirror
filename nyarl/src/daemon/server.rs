@@ -22,6 +22,23 @@ use subtle::ConstantTimeEq as _;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
+/// 口令命令（`Setup` / `Unlock`）的异步收口。
+///
+/// 这两条命令都会把身份与网络初始化交给后台线程，真正的结果要等
+/// [`App::poll_setup_result`] 收回来才能回，所以先记「结果回到哪个 id」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingAuth {
+    client: u64,
+    cmd: u64,
+    kind: AuthCmd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthCmd {
+    Setup,
+    Unlock,
+}
+
 /// daemon 事件循环的入向消息
 enum LoopMsg {
     Joined(u64, ClientKind, tokio::sync::mpsc::UnboundedSender<String>),
@@ -493,6 +510,8 @@ fn event_loop(
     // 等邀请码的客户端：客户端 id → 房间 hex。`GenerateInvite` 只发请求，
     // 码要等中继签完回来（见 3a 里的 `RoomInviteGenerated` 分支），所以先记在这里。
     let mut invite_wait: HashMap<u64, String> = HashMap::new();
+    // 在跑的口令命令：后台初始化回来之后才知道这次的 id 该回什么（见 finish_auth_cmd）
+    let mut pending_auth: Option<PendingAuth> = None;
 
     loop {
         // 1. 前端的输入事件
@@ -507,6 +526,7 @@ fn event_loop(
                     &mut clients,
                     &mut last_evt_state,
                     &mut invite_wait,
+                    &mut pending_auth,
                 );
                 force_broadcast |= step.broadcast;
                 stop |= step.stop;
@@ -518,6 +538,7 @@ fn event_loop(
                         &mut clients,
                         &mut last_evt_state,
                         &mut invite_wait,
+                        &mut pending_auth,
                     );
                     force_broadcast |= step.broadcast;
                     stop |= step.stop;
@@ -534,7 +555,14 @@ fn event_loop(
         }
 
         // 3. 状态机推进（与本地模式 run_tui 的轮次工作一致）
+        //    口令命令的异步结果也在这里收口：setup_pending 由真变假 = 后台初始化回来了。
+        let setup_was_running = app.setup_pending;
         app.poll_setup_result();
+        if setup_was_running && !app.setup_pending {
+            if let Some(pending) = pending_auth.take() {
+                finish_auth_cmd(app, &mut clients, &mut last_evt_state, pending);
+            }
+        }
         if crate::store::config::TOR_FAILED.load(Ordering::Relaxed)
             && !tui.dialogs.show_tor_fallback_popup
         {
@@ -643,6 +671,7 @@ fn handle_loop_msg(
     clients: &mut HashMap<u64, Client>,
     last_evt_state: &mut Option<SemanticState>,
     invite_wait: &mut HashMap<u64, String>,
+    pending_auth: &mut Option<PendingAuth>,
 ) -> Step {
     match msg {
         LoopMsg::Joined(id, kind, out) => {
@@ -669,6 +698,7 @@ fn handle_loop_msg(
             clients,
             last_evt_state,
             invite_wait,
+            pending_auth,
             id,
             cmd_id,
             cmd,
@@ -790,6 +820,7 @@ fn handle_semantic_cmd(
     clients: &mut HashMap<u64, Client>,
     last_evt_state: &mut Option<SemanticState>,
     invite_wait: &mut HashMap<u64, String>,
+    pending_auth: &mut Option<PendingAuth>,
     client_id: u64,
     cmd_id: u64,
     cmd: SemanticCmd,
@@ -829,7 +860,7 @@ fn handle_semantic_cmd(
     // 网络事件水位在命令之后才建：这里先取一份水位，命令完把新增的报给发起命令的
     // 那个客户端；网络侧水位随后建立，因此同一条消息不会报两次。
     let mut cursor = MessageCursor::new(app);
-    match run_semantic_cmd(app, tui, &cmd, client_id, invite_wait) {
+    match run_semantic_cmd(app, tui, &cmd, client_id, cmd_id, invite_wait, pending_auth) {
         Ok(detail) => {
             for evt in echo_evts(&mut cursor, app) {
                 push_evt(clients, client_id, &evt);
@@ -875,7 +906,9 @@ fn run_semantic_cmd(
     tui: &mut TuiState,
     cmd: &SemanticCmd,
     client_id: u64,
+    cmd_id: u64,
     invite_wait: &mut HashMap<u64, String>,
+    pending_auth: &mut Option<PendingAuth>,
 ) -> Result<String, SemanticFailure> {
     match cmd {
         SemanticCmd::SendText { room, text } => send_text(app, tui, room.as_deref(), text),
@@ -961,7 +994,219 @@ fn run_semantic_cmd(
         // 前端断开：关掉自己这条连接即可，daemon 不停（沿旧 Bye 语义）
         SemanticCmd::Quit => Ok("bye".to_owned()),
         SemanticCmd::Refresh => Ok("state".to_owned()),
+        // 口令命令在未解锁时也要能跑：它们是唯一不经过 TUI 登录页的解锁入口
+        SemanticCmd::Setup { passphrase } => {
+            setup_profile(app, passphrase, client_id, cmd_id, pending_auth)
+        }
+        SemanticCmd::Unlock { passphrase } => {
+            unlock_profile(app, passphrase, client_id, cmd_id, pending_auth)
+        }
     }
+}
+
+/// 口令命令的异步结果：把最终结果回到发起命令的那个 id 上，并推一份新状态。
+///
+/// `Done.ok` 取 `poll_setup_result` 落下的那句 `passphrase_error`：成功路径会清空它，
+/// 失败路径会写上原因（口令错、锁定、旧格式、网络初始化失败……）。
+fn finish_auth_cmd(
+    app: &App,
+    clients: &mut HashMap<u64, Client>,
+    last_evt_state: &mut Option<SemanticState>,
+    pending: PendingAuth,
+) {
+    let ok = app.auth.passphrase_error.is_empty();
+    let detail = if ok {
+        "身份已就绪".to_owned()
+    } else {
+        app.auth.passphrase_error.clone()
+    };
+    let state = SemanticState::from_app(app);
+    push_evt(
+        clients,
+        pending.client,
+        &SemanticEvt::State {
+            state: state.clone(),
+        },
+    );
+    *last_evt_state = Some(state);
+    push_evt(
+        clients,
+        pending.client,
+        &SemanticEvt::Done {
+            id: pending.cmd,
+            ok,
+            detail,
+        },
+    );
+    crate::dlog!("[daemon] {:?} 完成：ok={}", pending.kind, ok);
+}
+
+/// 首次初始化：空档案上设口令并建身份。
+///
+/// 口令派生与容器初始化在 `finalize_setup` 里同步做完（几秒），身份与网络在后台建，
+/// 结果由 `poll_setup_result` 收（见 [`finish_auth_cmd`]）。
+fn setup_profile(
+    app: &mut App,
+    passphrase: &semantic::Passphrase,
+    client: u64,
+    cmd: u64,
+    pending: &mut Option<PendingAuth>,
+) -> Result<String, SemanticFailure> {
+    let mode = match app.storage.as_ref() {
+        Some(storage) => crate::auth::passphrase::login_mode(storage),
+        None => {
+            return Err(SemanticFailure::new(
+                semantic::code::IO,
+                "存储不可用（初始化正在进行）",
+            ))
+        }
+    };
+    match mode {
+        Ok(crate::auth::passphrase::LoginMode::Uninitialized) => {}
+        Ok(crate::auth::passphrase::LoginMode::Passphrase) => {
+            return Err(SemanticFailure::new(
+                semantic::code::ALREADY_INITIALIZED,
+                "这个数据根已经设过口令了，用 Unlock 解锁",
+            ))
+        }
+        Ok(crate::auth::passphrase::LoginMode::UnsupportedLegacy) => {
+            return Err(SemanticFailure::new(
+                semantic::code::UNSUPPORTED,
+                "这是旧格式档案，不能在本机重建：换一个数据根，或销毁旧档案后重来",
+            ))
+        }
+        Err(error) => {
+            return Err(SemanticFailure::new(
+                semantic::code::IO,
+                format!("认证状态不可用: {error}"),
+            ))
+        }
+    }
+    // 规则与 daemon 侧 `set_login_passphrase` 同一套，先在本机判一次，错因才说得清
+    if crate::auth::passphrase::validate_login_passphrase(passphrase.expose()).is_err() {
+        return Err(SemanticFailure::new(
+            semantic::code::WEAK_PASSPHRASE,
+            "口令至少 10 位，且至少包含小写字母、大写字母、数字中的两类",
+        ));
+    }
+    app.prepare_first_use().map_err(|error| {
+        SemanticFailure::new(semantic::code::IO, format!("准备身份失败: {error}"))
+    })?;
+    app.finalize_setup(passphrase.expose()).map_err(|error| {
+        SemanticFailure::new(semantic::code::IO, format!("创建口令失败: {error}"))
+    })?;
+    *pending = Some(PendingAuth {
+        client,
+        cmd,
+        kind: AuthCmd::Setup,
+    });
+    Ok("正在创建身份".to_owned())
+}
+
+/// 用口令解锁已有档案（重启后的登录入口）。
+///
+/// 顺序：锁定检查 → 一次口令命中（同时取回身份种子并解锁容器）→ 清失败计数 →
+/// 后台建身份与网络。错口令只记一次失败尝试，文案与「档案不存在」是同一条。
+fn unlock_profile(
+    app: &mut App,
+    passphrase: &semantic::Passphrase,
+    client: u64,
+    cmd: u64,
+    pending: &mut Option<PendingAuth>,
+) -> Result<String, SemanticFailure> {
+    const ACCOUNT: &str = "default";
+    let storage = match app.storage.as_ref() {
+        Some(storage) => storage.clone(),
+        None => {
+            return Err(SemanticFailure::new(
+                semantic::code::IO,
+                "存储不可用（初始化正在进行）",
+            ))
+        }
+    };
+    match crate::auth::passphrase::login_mode(&storage) {
+        Ok(crate::auth::passphrase::LoginMode::Passphrase) => {}
+        Ok(crate::auth::passphrase::LoginMode::Uninitialized) => {
+            return Err(SemanticFailure::new(
+                semantic::code::NOT_INITIALIZED,
+                "这个数据根还没有口令，先用 Setup 创建",
+            ))
+        }
+        Ok(crate::auth::passphrase::LoginMode::UnsupportedLegacy) => {
+            return Err(SemanticFailure::new(
+                semantic::code::UNSUPPORTED,
+                "这是旧格式档案，不能在本机解锁：换一个数据根，或销毁旧档案后重来",
+            ))
+        }
+        Err(error) => {
+            return Err(SemanticFailure::new(
+                semantic::code::IO,
+                format!("认证状态不可用: {error}"),
+            ))
+        }
+    }
+    // 锁定期间一次派生都不做：剩余秒数原样回给前端做倒计时
+    match crate::auth::passphrase::check_lockout(&storage, ACCOUNT) {
+        Ok(0) => {}
+        Ok(remaining) => {
+            return Err(SemanticFailure::new(
+                semantic::code::LOCKED_OUT,
+                remaining.to_string(),
+            ))
+        }
+        // 读不出锁定状态就按锁定处理（与 daemon 侧其余路径同一策略）
+        Err(error) => {
+            return Err(SemanticFailure::new(
+                semantic::code::LOCKED_OUT,
+                format!("锁定状态不可用，按锁定处理: {error}"),
+            ))
+        }
+    }
+    // 一次命中：两个密钥槽做同样的派生与恒定时间比较，命中即解锁容器并取回种子。
+    // 没有「这个用户不存在」这种分支可讲，错口令与错档案都是同一条 Err(BAD_PASSPHRASE)。
+    let identity_seed = match crate::auth::passphrase::unlock_login_identity_seed(
+        &storage,
+        passphrase.expose(),
+    ) {
+        Ok(Some(seed)) => seed,
+        Ok(None) => {
+            let lock_secs = crate::auth::passphrase::record_failed_attempt(&storage, ACCOUNT)
+                .map_err(|error| {
+                    SemanticFailure::new(
+                        semantic::code::IO,
+                        format!("记录失败尝试失败: {error}"),
+                    )
+                })?;
+            if lock_secs > 0 {
+                return Err(SemanticFailure::new(
+                    semantic::code::LOCKED_OUT,
+                    lock_secs.to_string(),
+                ));
+            }
+            return Err(SemanticFailure::new(
+                semantic::code::BAD_PASSPHRASE,
+                "口令不正确",
+            ));
+        }
+        Err(error) => {
+            return Err(SemanticFailure::new(
+                semantic::code::IO,
+                format!("口令校验失败: {error}"),
+            ))
+        }
+    };
+    crate::auth::passphrase::clear_failed_attempts(&storage, ACCOUNT).map_err(|error| {
+        SemanticFailure::new(semantic::code::IO, format!("清除失败计数失败: {error}"))
+    })?;
+    app.resume_login_with_seed(identity_seed).map_err(|error| {
+        SemanticFailure::new(semantic::code::IO, format!("载入身份失败: {error}"))
+    })?;
+    *pending = Some(PendingAuth {
+        client,
+        cmd,
+        kind: AuthCmd::Unlock,
+    });
+    Ok("已解锁，正在载入身份".to_owned())
 }
 
 /// 建房：语义命令只带房间名与创建码，其余取 TUI 建房弹窗的默认值。
@@ -1440,7 +1685,9 @@ mod tests {
                 create_code: Some(code),
             },
             7,
+            0,
             &mut wait,
+            &mut None,
         )
         .expect("建房应成功");
         assert_eq!(detail.len(), 64, "detail 要是房间 id hex: {detail}");
@@ -1470,7 +1717,9 @@ mod tests {
                 create_code: None,
             },
             7,
+            0,
             &mut wait,
+            &mut None,
         )
         .expect_err("没码应失败");
         assert_eq!(error.code, semantic::code::UNSUPPORTED);
@@ -1504,7 +1753,9 @@ mod tests {
                 text: "我自己发的".to_owned(),
             },
             7,
+            0,
             &mut wait,
+            &mut None,
         )
         .expect("发送应成功");
         let evts = echo_evts(&mut cursor, &fixture.app);
@@ -1541,7 +1792,9 @@ mod tests {
                 create_code: Some(code),
             },
             7,
+            0,
             &mut HashMap::new(),
+            &mut None,
         )
         .expect("建房应成功");
         let rid: [u8; 32] = hex::decode(&room_hex)
@@ -1557,7 +1810,9 @@ mod tests {
                 room: room_hex.clone(),
             },
             7,
+            0,
             &mut wait,
+            &mut None,
         )
         .expect("生成邀请码的请求应被受理");
         assert!(!detail.contains("nyarl-room-invite"), "Done 不带码本身: {detail}");

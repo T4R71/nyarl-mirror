@@ -7,6 +7,40 @@ use crate::app::{App, Message};
 use crate::network::node::PathKind;
 use serde::{Deserialize, Serialize};
 
+/// 口令：只活在内存与发送帧里。
+///
+/// `Debug` 是手写的（打印 `<redacted>`），`Drop` 时把缓冲清零：这条类型的值会进
+/// `SemanticCmd`、进 `{:?}` 日志、进 mpsc 队列，任何一处原样打印都是泄露。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Passphrase(String);
+
+impl Passphrase {
+    #[must_use]
+    pub fn new(passphrase: impl Into<String>) -> Self {
+        Self(passphrase.into())
+    }
+
+    /// 取原文：只有做口令派生与校验的地方需要。
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Passphrase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Passphrase(<redacted>)")
+    }
+}
+
+impl Drop for Passphrase {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.0.zeroize();
+    }
+}
+
 /// 前端 → daemon 的命令。`id` 由前端自增，随 `ClientMsg::Cmd { id, cmd }` 发出，
 /// daemon 在 [`SemanticEvt::Done`] 里原样回传。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +88,17 @@ pub enum SemanticCmd {
     Disconnect,
     Refresh,
     Quit,
+    /// 首次初始化：在空档案上设口令并建身份。
+    ///
+    /// 口令派生是同步的，身份与网络在后台建：这条命令的 `Done` 要等
+    /// [`SemanticEvt::State`] 的 `auth` 变成 `ready` 才带最终结果。
+    Setup {
+        passphrase: Passphrase,
+    },
+    /// 用口令解锁已有档案（重启后的登录入口）。
+    Unlock {
+        passphrase: Passphrase,
+    },
 }
 
 /// daemon → 前端的语义事件。
@@ -96,7 +141,7 @@ pub enum SemanticEvt {
 }
 
 /// 前端渲染所需的整份语义状态。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SemanticState {
     pub peer_id: String,
     pub port: u16,
@@ -107,6 +152,41 @@ pub struct SemanticState {
     pub current_path: String,
     pub rooms: Vec<RoomInfo>,
     pub peers: Vec<PeerInfo>,
+    /// 口令状态：[`auth::READY`] / [`auth::NEEDS_SETUP`] / [`auth::LOCKED`]。
+    ///
+    /// 缺省是 `needs_setup`（不是 `ready`）：前端在拿到第一份真实状态前不能把
+    /// 「还没连上」当成「可以用了」。
+    #[serde(default = "default_auth")]
+    pub auth: String,
+}
+
+impl Default for SemanticState {
+    fn default() -> Self {
+        Self {
+            peer_id: String::new(),
+            port: 0,
+            anchor: String::new(),
+            connected: false,
+            current_path: String::new(),
+            rooms: Vec::new(),
+            peers: Vec::new(),
+            auth: auth::NEEDS_SETUP.to_owned(),
+        }
+    }
+}
+
+fn default_auth() -> String {
+    auth::NEEDS_SETUP.to_owned()
+}
+
+/// [`SemanticState::auth`] 的三个取值。
+pub mod auth {
+    /// 已解锁，身份可用
+    pub const READY: &str = "ready";
+    /// 还没有口令档案：前端要显示「创建口令」引导页
+    pub const NEEDS_SETUP: &str = "needs_setup";
+    /// 有档案但内存里没有数据密钥：前端要显示解锁页
+    pub const LOCKED: &str = "locked";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +217,16 @@ pub mod code {
     pub const NOT_MEMBER: &str = "not_member";
     pub const IO: &str = "io";
     pub const UNSUPPORTED: &str = "unsupported";
+    /// [`SemanticCmd::Setup`]：这个数据根已经设过口令
+    pub const ALREADY_INITIALIZED: &str = "already_initialized";
+    /// [`SemanticCmd::Unlock`]：这个数据根还没有口令档案
+    pub const NOT_INITIALIZED: &str = "not_initialized";
+    /// 新口令不满足规则（至少 10 位、至少两类字符）
+    pub const WEAK_PASSPHRASE: &str = "weak_passphrase";
+    /// 口令不对。文案对「口令错」与「没有这个档案」是同一条，不区分
+    pub const BAD_PASSPHRASE: &str = "bad_passphrase";
+    /// 失败次数过多，被阶梯锁定；`message` 是剩余秒数
+    pub const LOCKED_OUT: &str = "locked_out";
 }
 
 /// [`PathKind`] → 契约里的路径串
@@ -202,14 +292,46 @@ impl SemanticState {
             current_path: path_code(app.net.current_path).to_owned(),
             rooms,
             peers,
+            auth: auth_value(app).to_owned(),
         }
     }
+
 
     /// 两份状态是否相同：用来「变化才推」（契约 §2.6）。
     #[must_use]
     pub fn same(&self, other: &Self) -> bool {
         self == other
     }
+}
+
+/// 档案此刻的口令状态（[`SemanticState::auth`] 的唯一来源）。
+///
+/// 三态判定只看两件事：档案有没有口令，以及内存里有没有数据密钥（`is_unlocked`）。
+///
+/// - 未初始化（或存储句柄不在手上）→ `needs_setup`；
+/// - 已初始化但没解锁 → `locked`；
+/// - 已解锁且没有正在跑的身份初始化 → `ready`。
+///
+/// 初始化在跑的时候不给 `ready`：那一刻身份种子还在后台线程里、`peer_id` 还是空的，
+/// 先报可用会让界面闪过一帧空身份。
+#[must_use]
+pub fn auth_value(app: &App) -> &'static str {
+    use crate::auth::passphrase::{is_unlocked, login_mode, LoginMode};
+
+    let mode = app.storage.as_ref().map(|storage| login_mode(storage));
+    let initialized = matches!(mode, Some(Ok(LoginMode::Passphrase)));
+    if !initialized {
+        return match mode {
+            // 存储句柄被初始化线程暂时拿走时也只能说「还没准备好」
+            Some(Ok(LoginMode::Uninitialized)) | None => auth::NEEDS_SETUP,
+            // 旧格式或读不出策略：有档案但用不了，走解锁页（具体原因由 Unlock 回）
+            _ => auth::LOCKED,
+        };
+    }
+    if app.setup_pending || !is_unlocked() {
+        return auth::LOCKED;
+    }
+    auth::READY
 }
 
 /// `peer_paths` → 排好序的 peer 列表（顺序稳定，见 [`SemanticState::from_app`]）
@@ -357,6 +479,51 @@ fn same_message(a: &Message, b: &Message) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 口令不得经 `{:?}` 漏出去：命令会进日志、进断言失败信息。
+    #[test]
+    fn debug_output_never_carries_the_passphrase() {
+        let secret = "CorrectHorse9";
+        for cmd in [
+            SemanticCmd::Setup {
+                passphrase: Passphrase::new(secret),
+            },
+            SemanticCmd::Unlock {
+                passphrase: Passphrase::new(secret),
+            },
+        ] {
+            let printed = format!("{cmd:?}");
+            assert!(
+                !printed.contains(secret),
+                "命令的 Debug 输出带出了口令: {printed}"
+            );
+            assert!(printed.contains("redacted"), "该标明被遮蔽: {printed}");
+        }
+        let printed = format!("{:?}", Passphrase::new(secret));
+        assert!(!printed.contains(secret), "Passphrase 的 Debug 带出了口令: {printed}");
+    }
+
+    /// 口令帧的线上形状不变（一个字符串），且能原样读回。
+    #[test]
+    fn passphrase_commands_round_trip_as_plain_strings() {
+        let cmd = SemanticCmd::Unlock {
+            passphrase: Passphrase::new("CorrectHorse9"),
+        };
+        let json = serde_json::to_string(&cmd).expect("encode");
+        assert_eq!(json, r#"{"unlock":{"passphrase":"CorrectHorse9"}}"#);
+        let back: SemanticCmd = serde_json::from_str(&json).expect("decode");
+        assert_eq!(back, cmd);
+    }
+
+    /// 新客户端拿到的缺省状态必须说「还没准备好」，不能当成可用。
+    #[test]
+    fn default_state_says_needs_setup() {
+        assert_eq!(SemanticState::default().auth, auth::NEEDS_SETUP);
+        // 旧帧（没有 auth 字段）读进来也是 needs_setup，不是 ready
+        let old = r#"{"peer_id":"","port":0,"anchor":"","connected":false,"current_path":"","rooms":[],"peers":[]}"#;
+        let state: SemanticState = serde_json::from_str(old).expect("decode old frame");
+        assert_eq!(state.auth, auth::NEEDS_SETUP);
+    }
 
     #[test]
     fn path_codes_are_the_contract_strings() {

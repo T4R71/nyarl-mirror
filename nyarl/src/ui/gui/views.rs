@@ -4,7 +4,7 @@
 //! [`crate::ui::gui::app::GuiApp::route`]；弹窗里的「确定」直接调 `GuiApp` 的提交方法
 //! （弹窗是模态的，结果只有「提交」和「取消」两种）。
 
-use super::app::{ChatLine, Dialog, GuiApp};
+use super::app::{AuthPage, ChatLine, Dialog, GuiApp};
 use super::client::{path_label, RoomInfo};
 
 /// 左侧面板宽度。
@@ -28,6 +28,119 @@ pub(super) struct FrameOut {
     pub(super) input: egui::Response,
     /// 回车或「发送」按钮
     pub(super) send_requested: bool,
+}
+
+/// 口令在飞时的进度提示（见 `GuiApp::setup_submit` / `GuiApp::unlock_submit`）。
+const AUTH_BUSY_HINT: &str = "正在校验口令、准备身份，可能要几秒…";
+
+
+/// 口令页：整页显示，要么「创建口令」（新数据根），要么「解锁」（老数据根）。
+///
+/// 这是第一屏：进不去主界面，所以规则、进度、错误、锁定倒计时都得在这一页上说清。
+/// 关窗口就是退出——不新增任何退出路径。
+pub(super) fn render_auth(app: &mut GuiApp, ui: &mut egui::Ui) {
+    let page = app.auth_page();
+    let busy = app.auth_busy();
+    let locked = app.lockout_remaining();
+    let error = app.auth_error.clone();
+    let port = app.state.port;
+
+    egui::CentralPanel::default().show(ui, |ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space(72.0);
+            let title = if page == Some(AuthPage::Setup) {
+                "第一次使用：给这个数据根设一个口令"
+            } else {
+                "输入口令解锁"
+            };
+            ui.heading(title);
+            ui.add_space(12.0);
+            if page == Some(AuthPage::Setup) {
+                ui.label(
+                    egui::RichText::new("口令至少 10 位，且至少包含小写字母、大写字母、数字中的两类。")
+                        .color(MUTED_COLOR),
+                );
+                ui.label(
+                    egui::RichText::new("身份与消息都由这个口令保护：忘了就打不开，请自己记牢。")
+                        .color(MUTED_COLOR),
+                );
+            } else {
+                ui.label(
+                    egui::RichText::new("这个数据根已经设过口令，输入它来载入身份。")
+                        .color(MUTED_COLOR),
+                );
+            }
+            ui.add_space(18.0);
+
+            let enter = ui
+                .add_sized(
+                    [340.0, 26.0],
+                    egui::TextEdit::singleline(&mut app.auth_passphrase)
+                        .password(true)
+                        .hint_text("口令"),
+                )
+                .lost_focus()
+                && ui.input(|input| input.key_pressed(egui::Key::Enter));
+
+            if page == Some(AuthPage::Setup) {
+                ui.add_space(8.0);
+                ui.add_sized(
+                    [340.0, 26.0],
+                    egui::TextEdit::singleline(&mut app.auth_confirm)
+                        .password(true)
+                        .hint_text("再输一次"),
+                );
+            }
+
+            ui.add_space(16.0);
+            // 锁定期间按钮置灰：这期间既不做派生也不发命令
+            let enabled = !busy && (page != Some(AuthPage::Unlock) || locked == 0);
+            let label = if page == Some(AuthPage::Setup) {
+                "创建口令"
+            } else {
+                "解锁"
+            };
+            let clicked = ui
+                .add_enabled(
+                    enabled,
+                    egui::Button::new(label).min_size(egui::vec2(170.0, 30.0)),
+                )
+                .clicked();
+            if enabled && (clicked || enter) {
+                if page == Some(AuthPage::Setup) {
+                    app.setup_submit();
+                } else {
+                    app.unlock_submit();
+                }
+            }
+
+            if busy {
+                ui.add_space(12.0);
+                ui.label(egui::RichText::new(AUTH_BUSY_HINT).color(MUTED_COLOR));
+            }
+            if locked > 0 {
+                ui.add_space(12.0);
+                ui.label(
+                    egui::RichText::new(format!("尝试次数过多：{locked} 秒后才能再试"))
+                        .color(ERROR_COLOR),
+                );
+            }
+            if let Some(error) = &error {
+                ui.add_space(12.0);
+                ui.label(egui::RichText::new(error).color(ERROR_COLOR));
+            }
+
+            ui.add_space(28.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "数据根 {}  ·  端口 {port}",
+                    crate::brand::data_root().display()
+                ))
+                .color(MUTED_COLOR),
+            );
+            ui.label(egui::RichText::new("关掉窗口即可退出").color(MUTED_COLOR));
+        });
+    });
 }
 
 /// 画一帧。
