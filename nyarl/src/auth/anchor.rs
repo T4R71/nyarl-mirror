@@ -25,8 +25,10 @@
 //! 2. 否则硬件锚可用 ⇒ 用硬件锚（Windows + TPM，与改动前一致）。
 //! 3. 否则生成软件锚，并如实上报「无硬件锚，安全等级降低」。
 //!
-//! 硬件锚可用但调用失败时**不降级**：直接返回错误。静默换锚等于用一个解不开旧
-//! 密文的钥匙假装成功，只会把「设备换过」这个事实藏起来。
+//! 硬件锚可用但调用失败时：**先降级，再继续**。首次建口令时 TPM 密封失败不能把
+//! 用户卡死——降级到软件锚接着建，同时把「硬件锚不可用，已降级为软件锚，安全等级
+//! 降低」写进 daemon 日志并让界面显示出来。解封路径不降级：那份密文是硬件锚封的，
+//! 换锚解只会假装成功。
 //!
 //! 策略可用环境变量 `NYARL_DEVICE_ANCHOR` 覆盖：`auto`（默认）/ `hardware` /
 //! `software`。`hardware` 在硬件锚不可用时直接报错，不降级。
@@ -200,6 +202,23 @@ pub fn key_path(data_root: &Path) -> PathBuf {
     data_root.join(crate::brand::SOFTWARE_ANCHOR_FILE_NAME)
 }
 
+/// 降级到软件锚时给用户看的那一句话：daemon 日志与界面提示用同一份原文。
+///
+/// 只用于「本来在用硬件锚、密封/解封时才掉下来」这种情形。数据根早就绑定软件锚
+/// （或者本机没有 TPM）说的是另一句 [SOFTWARE_ANCHOR_NOTICE]。
+pub const SOFTWARE_FALLBACK_NOTICE: &str = "硬件锚不可用，已降级为软件锚，安全等级降低";
+
+/// 本来就用软件锚（数据根已绑定或本机无 TPM）时给用户看的那一句话。
+pub const SOFTWARE_ANCHOR_NOTICE: &str = "正在使用软件锚，安全等级降低";
+
+/// 数据根上是否已经写下软件锚密钥文件——等价于「这一轮实际在用软件锚」。
+///
+/// 界面需要一个状态里看不出来的信号：daemon 只在启动时选锚，若 TPM 是建口令那一刻
+/// 才失败并当场降级的，配置里仍写着 `hardware`，但数据根下已经有软件锚密钥。
+pub fn software_anchor_bound(data_root: &Path) -> bool {
+    key_path(data_root).is_file()
+}
+
 /// 选锚策略，来自环境变量 `NYARL_DEVICE_ANCHOR`。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnchorPolicy {
@@ -237,16 +256,29 @@ pub struct AnchorStatus {
     pub hardware_available: bool,
     /// 正在用软件锚：安全等级低于硬件锚。
     pub degraded: bool,
+    /// 这一次是「硬件锚可用、密封时才降到软件锚」，而不是「本来就用软件锚」。
+    ///
+    /// 只有 [degrade_target] 会置 true：界面与日志靠它区分「刚被降级」与
+    /// 「数据根早就绑定了软件锚」，两种情形对用户说的话不一样。
+    pub hardware_fallback: bool,
     /// 一句话说明为什么这么选（进日志与界面）。
     pub detail: String,
 }
 
 impl AnchorStatus {
     /// 降级时给用户看的一句话（未降级为 `None`）。
+    ///
+    /// 句首按情形二选一：本次从硬件锚降到软件锚用 [`SOFTWARE_FALLBACK_NOTICE`]，
+    /// 数据根本来就绑定软件锚用 [`SOFTWARE_ANCHOR_NOTICE`]——后者说「硬件锚不可用」
+    /// 是假话（TPM 可能好好的），会把人引到错的方向。括号里补上原因。
     #[must_use]
     pub fn degraded_notice(&self) -> Option<String> {
-        self.degraded
-            .then(|| format!("无硬件锚，安全等级降低（{}）", self.detail))
+        let lead = if self.hardware_fallback {
+            SOFTWARE_FALLBACK_NOTICE
+        } else {
+            SOFTWARE_ANCHOR_NOTICE
+        };
+        self.degraded.then(|| format!("{lead}（{}）", self.detail))
     }
 
     /// 状态与界面用的短码。
@@ -323,6 +355,8 @@ pub fn resolve_with(
         policy,
         hardware_available,
         degraded: kind == AnchorKind::Software,
+        // 这一轮是「按策略/绑定选出来的」，不是密封失败后掉下来的。
+        hardware_fallback: false,
         detail,
     };
     Ok((anchor, status))
@@ -332,6 +366,8 @@ pub fn resolve_with(
 struct Active {
     anchor: Arc<dyn DeviceAnchor>,
     status: AnchorStatus,
+    /// 降级时软件锚密钥落在这里。
+    data_root: PathBuf,
 }
 
 static ACTIVE: Mutex<Option<Arc<Active>>> = Mutex::new(None);
@@ -346,6 +382,7 @@ pub fn init(data_root: &Path) -> Result<AnchorStatus, PqcError> {
     *ACTIVE.lock() = Some(Arc::new(Active {
         anchor,
         status: status.clone(),
+        data_root: data_root.to_path_buf(),
     }));
     Ok(status)
 }
@@ -368,6 +405,7 @@ pub fn status() -> AnchorStatus {
         policy: AnchorPolicy::from_env(),
         hardware_available,
         degraded: kind == AnchorKind::Software,
+        hardware_fallback: false,
         detail: "尚未初始化（daemon 启动时选择）".to_owned(),
     }
 }
@@ -388,9 +426,11 @@ fn active() -> Result<Arc<Active>, PqcError> {
                 policy: AnchorPolicy::SoftwareOnly,
                 hardware_available: false,
                 degraded: true,
+                hardware_fallback: false,
                 detail: "单测内存软件锚".to_owned(),
             },
             anchor,
+            data_root: PathBuf::from("."),
         });
         *ACTIVE.lock() = Some(active.clone());
         Ok(active)
@@ -403,7 +443,7 @@ fn active() -> Result<Arc<Active>, PqcError> {
     }
 }
 
-/// 用给定锚密封 32 字节秘密。锚失败就是失败，不换锚重试。
+/// 用给定锚密封 32 字节秘密。锚失败就是失败，不在此处换锚重试（降级由 [`seal`] 决定）。
 ///
 /// # Errors
 ///
@@ -436,14 +476,62 @@ fn anchor_error(action: &str, active: &Active, error: &PqcError) -> PqcError {
     ))
 }
 
+/// 硬件锚密封失败时改用的软件锚（纯函数，不碰全局状态）。
+///
+/// 不降级的情形原封不动返回原错误：本轮本来就不是硬件锚，或者用户用
+/// `NYARL_DEVICE_ANCHOR=hardware` 明确要求过「宁可报错也不降级」。
+fn degrade_target(active: &Active, error: PqcError) -> Result<Active, PqcError> {
+    if active.status.kind != AnchorKind::Hardware
+        || active.status.policy == AnchorPolicy::HardwareOnly
+    {
+        return Err(error);
+    }
+    let anchor = SoftwareAnchor::provision(&active.data_root).map_err(|provision| {
+        PqcError::Crypto(format!("{error}；降级到软件锚也失败: {provision}"))
+    })?;
+    Ok(Active {
+        anchor: Arc::new(anchor),
+        status: AnchorStatus {
+            kind: AnchorKind::Software,
+            policy: active.status.policy,
+            hardware_available: active.status.hardware_available,
+            degraded: true,
+            hardware_fallback: true,
+            detail: format!("硬件锚密封失败（{error}），已改用数据根下的软件锚"),
+        },
+        data_root: active.data_root.clone(),
+    })
+}
+
+/// 把降级后的锚钉进本轮状态，并在 daemon 日志里留下一行（release 不写日志文件，
+/// 所以 stderr 也给一行）。
+fn install_degraded(degraded: Active) -> Arc<Active> {
+    let degraded = Arc::new(degraded);
+    if let Some(notice) = degraded.status.degraded_notice() {
+        eprintln!("{notice}");
+        crate::dlog!("[daemon] {notice}");
+    }
+    *ACTIVE.lock() = Some(degraded.clone());
+    degraded
+}
+
 /// 用当前锚密封 32 字节秘密。
+///
+/// 硬件锚密封失败时降级到数据根下的软件锚接着封（首次建口令不能因 TPM 失败卡死），
+/// 并把降级事实写进状态与日志。
 ///
 /// # Errors
 ///
-/// 设备锚未初始化、不可用或底层加密失败时返回 `PqcError`。
+/// 设备锚未初始化、不可用、底层加密失败且不能降级时返回 `PqcError`。
 pub fn seal(plaintext: &[u8; 32]) -> Result<Vec<u8>, PqcError> {
     let active = active()?;
-    seal_with(&active, plaintext)
+    match seal_with(&active, plaintext) {
+        Ok(sealed) => Ok(sealed),
+        Err(error) => {
+            let degraded = install_degraded(degrade_target(&active, error)?);
+            seal_with(&degraded, plaintext)
+        }
+    }
 }
 
 /// 用当前锚解封。
@@ -466,6 +554,7 @@ mod tests {
             policy: AnchorPolicy::Auto,
             hardware_available,
             degraded: kind == AnchorKind::Software,
+            hardware_fallback: false,
             detail: "测试".to_owned(),
         }
     }
@@ -563,7 +652,12 @@ mod tests {
         assert_eq!(status.code(), "software");
         assert!(status.hardware_available == false);
         let notice = status.degraded_notice().expect("降级要有提示");
-        assert!(notice.contains("无硬件锚"), "{notice}");
+        assert!(notice.contains(SOFTWARE_ANCHOR_NOTICE), "{notice}");
+        assert!(
+            !notice.contains(SOFTWARE_FALLBACK_NOTICE),
+            "本来就没硬件锚，不能说成「刚被降级」: {notice}"
+        );
+        assert!(notice.contains("数据根下的软件锚"), "要说明降级到哪: {notice}");
         assert!(
             key_path(temp.path()).is_file(),
             "选择软件锚后密钥文件应落在数据根下"
@@ -616,35 +710,94 @@ mod tests {
             "已绑定软件锚的数据根不能改用硬件锚，否则既有档案解不开"
         );
         assert!(status.degraded);
+        assert!(!status.hardware_fallback, "这一轮不是从硬件锚掉下来的");
         assert!(
             status.detail.contains("不切换"),
             "要说明为什么不切: {}",
             status.detail
         );
+        let notice = status.degraded_notice().expect("用软件锚要有提示");
+        assert!(notice.contains(SOFTWARE_ANCHOR_NOTICE), "{notice}");
     }
 
     #[test]
-    fn failing_hardware_anchor_errors_instead_of_falling_back() {
+    fn hardware_seal_failure_degrades_to_software_anchor() {
         let temp = tempfile::tempdir().unwrap();
         let active = Active {
             anchor: Arc::new(FailingAnchor),
             status: status_for(AnchorKind::Hardware, true),
+            data_root: temp.path().to_path_buf(),
         };
 
-        let error = seal_with(&active, &[0x7Fu8; 32]).unwrap_err();
+        // 硬件锚密封失败 → 必须降级成功，而不是把首次建口令卡死
+        let error = PqcError::Crypto("TPM: NCryptEncrypt 失败: 0x80090027".into());
+        let degraded = degrade_target(&active, error).expect("硬件锚失败时要降级到软件锚");
+
+        assert_eq!(degraded.status.kind, AnchorKind::Software);
+        assert_eq!(degraded.status.code(), "software");
+        assert!(degraded.status.degraded, "降级必须如实标出来");
         assert!(
-            error.to_string().contains("设备锚密封失败"),
-            "硬件锚失败要作为错误上报: {error}"
+            degraded.status.hardware_fallback,
+            "这一次是真的从硬件锚掉下来了"
+        );
+        let notice = degraded.status.degraded_notice().expect("降级要有提示");
+        assert!(notice.contains(SOFTWARE_FALLBACK_NOTICE), "{notice}");
+        assert!(
+            degraded.status.detail.contains("0x80090027"),
+            "要留下底层原因: {}",
+            degraded.status.detail
         );
         assert!(
-            error.to_string().contains("TPM"),
-            "错误里要保留底层原因: {error}"
+            key_path(temp.path()).is_file(),
+            "降级后软件锚密钥要落在数据根下"
         );
-        assert!(unseal_with(&active, &[0u8; 72]).is_err());
+        assert!(
+            software_anchor_bound(temp.path()),
+            "界面靠这个信号知道已经从硬件锚降级了"
+        );
+
+        // 降级后的锚真的能用：密封 → 解封回到原值
+        let secret = [0x7Fu8; 32];
+        let sealed = seal_with(&degraded, &secret).expect("降级后密封必须成功");
+        assert_eq!(*unseal_with(&degraded, &sealed).expect("降级后解封"), secret);
+    }
+
+    #[test]
+    fn hardware_only_policy_does_not_degrade_on_seal_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut status = status_for(AnchorKind::Hardware, true);
+        status.policy = AnchorPolicy::HardwareOnly;
+        let active = Active {
+            anchor: Arc::new(FailingAnchor),
+            status,
+            data_root: temp.path().to_path_buf(),
+        };
+
+        let error = degrade_target(
+            &active,
+            PqcError::Crypto("TPM: NCryptEncrypt 失败: 0x80090027".into()),
+        )
+        .err()
+        .expect("NYARL_DEVICE_ANCHOR=hardware 时必须报错而不是降级");
+        assert!(error.to_string().contains("0x80090027"), "{error}");
         assert!(
             !key_path(temp.path()).exists(),
-            "失败后不得改道软件锚"
+            "硬性要求硬件锚时不许偷偷建软件锚"
         );
+        assert!(!software_anchor_bound(temp.path()));
+    }
+
+    #[test]
+    fn software_anchor_never_degrades_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let active = Active {
+            anchor: Arc::new(FailingAnchor),
+            status: status_for(AnchorKind::Software, false),
+            data_root: temp.path().to_path_buf(),
+        };
+
+        let error = degrade_target(&active, PqcError::Crypto("软件锚坏了".into())).err().unwrap();
+        assert!(error.to_string().contains("软件锚坏了"), "{error}");
     }
 
     #[test]

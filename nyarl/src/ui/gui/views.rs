@@ -129,6 +129,10 @@ pub(super) fn render_auth(app: &mut GuiApp, ui: &mut egui::Ui) {
                 ui.add_space(12.0);
                 ui.label(egui::RichText::new(error).color(ERROR_COLOR));
             }
+            if let Some(notice) = app.anchor_notice() {
+                ui.add_space(12.0);
+                ui.label(egui::RichText::new(notice).color(ERROR_COLOR));
+            }
 
             ui.add_space(28.0);
             ui.label(
@@ -361,6 +365,10 @@ fn status_bar(app: &GuiApp, ui: &mut egui::Ui) {
                     .small()
                     .color(MUTED_COLOR),
             );
+        }
+        // 降级提示：硬件锚用不上就明说，不把安全等级的变化藏在细节里。
+        if let Some(notice) = app.anchor_notice() {
+            ui.label(egui::RichText::new(notice).small().color(ERROR_COLOR));
         }
     });
 }

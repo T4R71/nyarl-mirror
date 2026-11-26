@@ -804,7 +804,27 @@ impl GuiApp {
     }
 
     pub(super) fn status_anchor(&self) -> &'static str {
+        if self.anchor_degraded() {
+            return anchor_label("software");
+        }
         anchor_label(&self.state.anchor)
+    }
+
+    /// 本轮实际在用软件锚？
+    ///
+    /// 状态里的 `anchor` 是 daemon 启动时的判断：TPM 在建立口令那一刻才密封失败、
+    /// 当场降级时，daemon 不会重写配置，状态里仍写着 `hardware`。此时数据根下已经
+    /// 写下软件锚密钥文件，所以两个信号取或。
+    pub(super) fn anchor_degraded(&self) -> bool {
+        self.anchor_notice().is_some()
+    }
+
+    /// 降级时状态栏那行提示（未降级为 `None`）。
+    pub(super) fn anchor_notice(&self) -> Option<&'static str> {
+        anchor_notice_for(
+            &self.state.anchor,
+            crate::auth::anchor::software_anchor_bound(&brand::data_root()),
+        )
     }
 
     fn take_shot_if_due(&mut self, ctx: &egui::Context) {
@@ -893,10 +913,54 @@ fn missing_identity_hint() -> String {
     )
 }
 
+/// 降级时给用户看的一行提示（未降级为 `None`）。
+///
+/// 两个信号都要看，而且它们说的是两回事：
+/// - 状态码 `software`：daemon 启动时就选了软件锚（本机无 TPM，或数据根已绑定软件锚）；
+/// - 状态码还是 `hardware`、但数据根下已经有软件锚密钥：硬件锚开局可用，建口令那一刻
+///   密封失败、当场降级。
+///
+/// 前者说「已降级 / 硬件锚不可用」是不准确的（TPM 可能好好的，只是本数据根用的是软件锚），
+/// 因此两种情形分开给句。纯函数，不碰全局状态，单测直接给参数。
+pub(super) fn anchor_notice_for(
+    anchor_code: &str,
+    software_anchor_bound: bool,
+) -> Option<&'static str> {
+    match (anchor_code, software_anchor_bound) {
+        // 开局硬件锚、密封时才掉下来：这是真正的降级
+        ("hardware", true) => Some(crate::auth::anchor::SOFTWARE_FALLBACK_NOTICE),
+        // daemon 一开始就用软件锚
+        ("software", _) => Some(crate::auth::anchor::SOFTWARE_ANCHOR_NOTICE),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ui::gui::client::FakeBackend;
+
+    #[test]
+    fn degraded_anchor_shows_one_warning_line() {
+        // daemon 启动时就选了软件锚：说的是「正在使用软件锚」，不是说「刚被降级」
+        assert_eq!(
+            anchor_notice_for("software", false),
+            Some(crate::auth::anchor::SOFTWARE_ANCHOR_NOTICE)
+        );
+        // 硬件锚开局可用、建口令时才失败并当场降级：状态码还写着 hardware，
+        // 但数据根下已经写了软件锚密钥
+        assert_eq!(
+            anchor_notice_for("hardware", true),
+            Some(crate::auth::anchor::SOFTWARE_FALLBACK_NOTICE)
+        );
+        // 真的在用硬件锚：不该报警
+        assert_eq!(anchor_notice_for("hardware", false), None);
+        assert_eq!(anchor_notice_for("unknown", false), None);
+        assert!(
+            crate::auth::anchor::SOFTWARE_FALLBACK_NOTICE.contains("安全等级降低"),
+            "提示要点明安全等级降低"
+        );
+    }
 
     #[test]
     fn create_room_command_reports_done_and_new_room() {
