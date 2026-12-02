@@ -11,7 +11,6 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
-const DATA_KEY_INFO_LABEL: &[u8] = b"nyarl-data-key-v3";
 /// 房间历史消息密钥派生标签（v4：派生源是房间的 `PqRoomKey`）
 pub const HISTORY_KEY_INFO_LABEL: &[u8] = b"nyarl-history-v4";
 /// 房间历史条目 MAC 密钥派生标签
@@ -46,17 +45,6 @@ pub fn hkdf_expand_32(master: &[u8], info: &[u8]) -> Result<[u8; 32], PqcError> 
     let mut key = [0u8; 32];
     key.copy_from_slice(&okm);
     Ok(key)
-}
-
-/// Derive the local data key from an identity seed.
-///
-/// # Errors
-///
-/// Returns an error when HKDF expansion fails.
-pub fn derive_data_key(identity_seed: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, PqcError> {
-    let mut data_key = Zeroizing::new([0u8; 32]);
-    hkdf_expand_into(identity_seed, DATA_KEY_INFO_LABEL, data_key.as_mut())?;
-    Ok(data_key)
 }
 
 /// 派生某房间某代次的 32 字节历史消息密钥
@@ -118,29 +106,6 @@ pub fn derive_transport_key(shared_secret: &[u8; 32]) -> [u8; 32] {
     let mut key = [0u8; 32];
     key.copy_from_slice(hash.get(..32).unwrap_or(&[0u8; 32]));
     key
-}
-
-/// 派生的一对密钥：`root_key` 和 `chain_key`
-pub(crate) type RootAndChainKeys = (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>);
-
-/// 从合并共享密钥派生 `root_key` 和 `chain_key（握手专用`）
-///
-/// HKDF-SHA256(combined) → 两个独立 32 字节密钥
-///
-/// # Errors
-///
-/// 当 HKDF 派生失败时返回 `PqcError`。
-pub fn derive_root_and_chain_keys(combined: &[u8]) -> Result<RootAndChainKeys, PqcError> {
-    use hkdf::Hkdf;
-    use sha2::Sha256;
-    let hkdf = Hkdf::<Sha256>::new(None, combined);
-    let mut root_key = Zeroizing::new([0u8; 32]);
-    let mut chain_key = Zeroizing::new([0u8; 32]);
-    hkdf.expand(b"nyarl-chat-root-key-v1", &mut *root_key)
-        .map_err(|_e| PqcError::Crypto("HKDF root key 派生失败".into()))?;
-    hkdf.expand(b"nyarl-chat-chain-key-v1", &mut *chain_key)
-        .map_err(|_e| PqcError::Crypto("HKDF chain key 派生失败".into()))?;
-    Ok((root_key, chain_key))
 }
 
 #[cfg(test)]

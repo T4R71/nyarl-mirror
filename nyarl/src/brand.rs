@@ -79,14 +79,6 @@ pub const SOFTWARE_ANCHOR_FILE_NAME: &str = "device-anchor.key";
 /// 数据根的来源：命令行参数优先于环境变量，都没有就是当前工作目录。
 pub const DATA_ROOT_ENV: &str = "NYARL_DATA_ROOT";
 
-/// relay 的持久化目录名（拼在数据根下）：TLS 证书与私钥、长期签名密钥、
-/// 「下一张证书指纹」、manager 数据库。
-pub const RELAY_DATA_DIR_NAME: &str = "relay-manager-data";
-/// relay 房间数据库目录名前缀（拼在数据根下，后接房间 id 的 hex）。
-pub const RELAY_ROOM_DIR_PREFIX: &str = "relay-room-";
-/// relay 房间文件目录名前缀（拼在数据根下，后接房间 id 的 hex）。
-pub const RELAY_FILES_DIR_PREFIX: &str = "relay-files-";
-
 static DATA_ROOT: OnceLock<PathBuf> = OnceLock::new();
 
 /// 装一个进程级数据根（启动时调一次；重复调用保留第一次的值）。
@@ -194,24 +186,6 @@ pub fn temp_path_at(root: &Path, kind: &str) -> PathBuf {
         "{TEMP_PREFIX}{kind}-{}-{nanos}",
         std::process::id()
     ))
-}
-
-/// 指定数据根下的 relay 持久化目录。
-#[must_use]
-pub fn relay_data_dir_at(root: &Path) -> PathBuf {
-    root.join(RELAY_DATA_DIR_NAME)
-}
-
-/// 指定数据根下的 relay 房间数据库目录。
-#[must_use]
-pub fn relay_room_dir_at(root: &Path, room_id_hex: &str) -> PathBuf {
-    root.join(format!("{RELAY_ROOM_DIR_PREFIX}{room_id_hex}"))
-}
-
-/// 指定数据根下的 relay 房间文件目录。
-#[must_use]
-pub fn relay_files_dir_at(root: &Path, room_id_hex: &str) -> PathBuf {
-    root.join(format!("{RELAY_FILES_DIR_PREFIX}{room_id_hex}"))
 }
 
 /// 一次布局迁移的结果。

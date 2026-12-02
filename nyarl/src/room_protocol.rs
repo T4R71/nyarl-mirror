@@ -476,23 +476,6 @@ impl DevelopmentCreateCapabilityRecord {
         reader.finish()?;
         Ok(Self { capability, consumed })
     }
-
-    pub fn validate_for_creation(
-        &self,
-        requested: &DevelopmentRoomCreateCapability,
-        now_ms: u64,
-    ) -> Result<(), String> {
-        if self.consumed {
-            return Err("room creation capability has already been consumed".into());
-        }
-        self.capability.validate_at(now_ms)?;
-        requested.validate_at(now_ms)?;
-        if &self.capability != requested {
-            return Err("room creation capability record does not match the presented capability"
-                .into());
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]

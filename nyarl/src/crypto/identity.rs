@@ -1,7 +1,5 @@
 use crate::error::PqcError;
-use blake2::Digest as _;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
-use rand::RngCore as _;
 use zeroize::{Zeroize as _, Zeroizing};
 
 pub struct Identity {
@@ -52,29 +50,13 @@ impl Identity {
     pub fn sign(&self, message: &[u8]) -> Signature {
         self.signing_key.sign(message)
     }
-
-    /// 计算安全码: `BLAKE2b512(pk)[..16]` hex
-    ///
-    /// # Panics
-    ///
-    /// 当 `BLAKE2b512` 摘要长度不足 16 字节时 panic（实际上不会发生）。
-    pub fn safety_code(pk: &VerifyingKey) -> String {
-        let hash = blake2::Blake2b512::digest(pk.as_bytes());
-        hex::encode(hash.get(..16).unwrap_or(&[0u8; 16]))
-    }
-}
-
-/// 生成指定长度的随机字节
-pub fn random_bytes(len: usize) -> Vec<u8> {
-    let mut buf = vec![0u8; len];
-    rand::rng().fill_bytes(&mut buf);
-    buf
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ed25519_dalek::Verifier;
+    use rand::RngCore as _;
 
     #[test]
     fn test_generate_and_sign() {

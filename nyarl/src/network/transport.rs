@@ -285,29 +285,6 @@ pub async fn recv<R: tokio::io::AsyncRead + Unpin + ?Sized>(
     Ok(plain)
 }
 
-/// Create TCP listener (dual-stack IPv6/IPv4), auto-increment port on conflict
-///
-/// # Errors
-///
-/// 端口绑定失败时返回错误。
-pub async fn bind_tcp(port: u16) -> Result<(tokio::net::TcpListener, u16), std::io::Error> {
-    let mut p = port;
-    for _ in 0..10 {
-        match tokio::net::TcpListener::bind(format!("[::]:{p}")).await {
-            Ok(l) => return Ok((l, p)),
-            Err(_) => {
-                p = p.checked_add(1).ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::AddrInUse, "port exhaustion")
-                })?;
-            }
-        }
-    }
-    // Fallback IPv4 (use incremented p from loop above)
-    tokio::net::TcpListener::bind(format!("0.0.0.0:{p}"))
-        .await
-        .map(|l| (l, p))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

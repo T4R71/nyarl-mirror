@@ -21,9 +21,6 @@ use tokio::io::{AsyncBufReadExt as _, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
 
-/// Tor mode file size limit (1 MiB).
-pub const TOR_MAX_FILE_SIZE: u64 = 1_048_576;
-
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(120);
 const SOCKS_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const SOCKS_READY_TIMEOUT: Duration = Duration::from_secs(5);

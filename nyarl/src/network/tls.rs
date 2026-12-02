@@ -102,15 +102,6 @@ impl FingerprintSet {
         std::iter::once(self.primary).chain(self.backup)
     }
 
-    /// 写入或清除备用位（`None` 表示清除）。
-    ///
-    /// # Errors
-    ///
-    /// 备用指纹全零时返回错误。
-    pub fn with_backup(self, backup: Option<Fingerprint>) -> Result<Self, PqcError> {
-        Self::new(self.primary, backup)
-    }
-
     /// 常量时间成员判定：两个槽都参与比较，命中位置不影响耗时。
     #[must_use]
     pub fn matches(&self, candidate: &Fingerprint) -> bool {
@@ -458,17 +449,6 @@ pub(crate) async fn accept_relay_tls(
             stream
         })
         .map_err(|e| format!("relay tls accept: {e}"))
-}
-
-pub async fn connect_tls_pinned<S>(
-    stream: S,
-    host: &str,
-    expected_fingerprint: Option<Fingerprint>,
-) -> Result<tokio_rustls::client::TlsStream<S>, PqcError>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
-{
-    connect_tls_pinned_set(stream, host, expected_fingerprint.map(FingerprintSet::single)).await
 }
 
 /// 用 1–2 个固定指纹建立客户端 TLS 连接；任一指纹匹配即通过。

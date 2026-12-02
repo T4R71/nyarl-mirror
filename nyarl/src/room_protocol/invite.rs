@@ -81,19 +81,6 @@ impl DevelopmentRoomInviteCore {
         Ok(core)
     }
 
-    /// 将主指纹与备用指纹写成集合（备用位即「下一张证书」）。
-    ///
-    /// # Errors
-    ///
-    /// 集合与 genesis 不一致时返回错误。
-    pub fn with_relay_tls_fingerprints(
-        mut self,
-        fingerprints: FingerprintSet,
-    ) -> Result<Self, String> {
-        self.relay_tls_fingerprints = fingerprints;
-        Ok(self)
-    }
-
     /// 附上直连地址（写入邀请码 v2）。地址数量上限 `MAX_INVITE_DIRECT_ENDPOINTS`。
     pub fn with_direct_endpoints(
         mut self,
