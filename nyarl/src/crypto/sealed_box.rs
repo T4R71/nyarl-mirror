@@ -1,4 +1,4 @@
-//! 统一加密封装：将 DryocSecretBox（XChaCha20-Poly1305）打包为 `[nonce:24][ciphertext]`
+//! 统一加密封装：将 DryocSecretBox（XSalsa20-Poly1305）打包为 `[nonce:24][ciphertext]`
 //!
 //! 使用方法（随机 Nonce）：
 //! ```ignore
@@ -13,19 +13,12 @@
 //! ```
 
 use crate::error::PqcError;
-use dryoc::dryocbox::NewByteArray as _;
 use dryoc::dryocsecretbox::{DryocSecretBox, Key, Nonce};
+use dryoc::types::NewByteArray as _;
 
 /// 加密并打包为 `[nonce:24][ciphertext]`
 pub fn seal(key: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
-    let k = Key::from(*key);
-    let nonce = Nonce::generate();
-    let boxed = DryocSecretBox::encrypt_to_vecbox(plaintext, &nonce, &k);
-    let ct = boxed.to_vec();
-    let mut out = Vec::with_capacity(24usize.saturating_add(ct.len()));
-    out.extend_from_slice(nonce.as_ref());
-    out.extend_from_slice(&ct);
-    out
+    seal_with_nonce(key, &Nonce::generate(), plaintext)
 }
 
 /// 使用指定 Nonce 加密（供棘轮等确定性 Nonce 场景使用）
@@ -33,7 +26,11 @@ pub fn seal(key: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
 /// ⚠️ 调用方必须保证 Nonce 唯一性，不可复用！
 pub fn seal_with_nonce(key: &[u8; 32], nonce: &Nonce, plaintext: &[u8]) -> Vec<u8> {
     let k = Key::from(*key);
-    let boxed = DryocSecretBox::encrypt_to_vecbox(plaintext, nonce, &k);
+    // dryoc allocates the detached output at exactly plaintext.len(). Every
+    // valid Rust byte slice fits the XSalsa20 message limit.
+    const { assert!(dryoc::constants::CRYPTO_SECRETBOX_MESSAGEBYTES_MAX >= isize::MAX as usize) };
+    let boxed = DryocSecretBox::encrypt_to_vecbox(plaintext, nonce, &k)
+        .expect("exact-size secretbox allocation and valid Rust slice");
     let ct = boxed.to_vec();
     let mut out = Vec::with_capacity(24_usize.saturating_add(ct.len()));
     out.extend_from_slice(nonce.as_ref());

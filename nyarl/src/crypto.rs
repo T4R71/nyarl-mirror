@@ -1,12 +1,8 @@
-pub mod file_integrity;
-pub mod handshake;
 pub mod identity;
 pub mod kdf;
-pub mod message;
 pub mod mls_group;
+mod mls_signer;
 pub mod pq_kem;
-pub mod prekey;
-pub mod ratchet;
 pub mod sealed_box;
 
 use rand::RngCore as _;

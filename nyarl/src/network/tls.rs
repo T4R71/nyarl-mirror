@@ -1,4 +1,9 @@
+#[cfg(not(target_os = "android"))]
+use rustls::crypto::aws_lc_rs::default_provider;
+#[cfg(target_os = "android")]
+use rustls::crypto::ring::default_provider;
 use crate::error::PqcError;
+use crate::network::endpoint::AsyncStream;
 use blake2::{Blake2b512, Digest as BlakeDigest};
 use rcgen::generate_simple_self_signed;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -222,20 +227,13 @@ impl TlsCertIdentity {
         key_der: Vec<u8>,
         algorithm: FingerprintAlgorithm,
     ) -> Result<Self, PqcError> {
-        eprintln!(
-            "[TLS] from_der enter cert_len={} key_len={}",
-            cert_der.len(),
-            key_der.len()
-        );
         ensure_crypto_provider()?;
-        eprintln!("[TLS] provider ready");
         let cert = CertificateDer::from(cert_der.clone());
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der.clone()));
         let server_config = ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert.clone()], key)
             .map_err(|e| PqcError::Crypto(format!("TLS 服务端配置失败: {e}")))?;
-        eprintln!("[TLS] server config ready");
         let fingerprint = fingerprint_from_certificate_der(cert.as_ref(), algorithm);
         Ok(Self {
             server_config: Arc::new(server_config),
@@ -254,15 +252,17 @@ impl TlsCertIdentity {
     ) -> Result<Self, PqcError> {
         let cert_path = cert_path.as_ref();
         let key_path = key_path.as_ref();
-        eprintln!(
-            "[TLS] load_or_generate cert={} key={}",
-            cert_path.display(),
-            key_path.display()
-        );
         match (fs::read(cert_path), fs::read(key_path)) {
-            (Ok(cert_der), Ok(key_der)) => Self::from_der(cert_der, key_der, algorithm),
-            (Err(e), Err(_)) if e.kind() == std::io::ErrorKind::NotFound => {
-                eprintln!("[TLS] cert/key missing generate new identity");
+            (Ok(cert_der), Ok(key_der)) => {
+                // 已有的私钥若被放宽到组/其他人可读，就地收回 0600 再继续；只有「改不动」
+                // 才算错，且外部工具生成的只读私钥只警告不失败。
+                ensure_private_key_owner_only(key_path)?;
+                Self::from_der(cert_der, key_der, algorithm)
+            }
+            (Err(cert), Err(key))
+                if cert.kind() == std::io::ErrorKind::NotFound
+                    && key.kind() == std::io::ErrorKind::NotFound =>
+            {
                 let identity =
                     Self::generate_self_signed_with_algorithm(subject_alt_names, algorithm)?;
                 if let Some(parent) = cert_path.parent() {
@@ -271,8 +271,23 @@ impl TlsCertIdentity {
                 if let Some(parent) = key_path.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::write(cert_path, identity.certificate_der())?;
-                fs::write(key_path, identity.private_key_der())?;
+                use std::io::Write as _;
+                // Write private bytes to a private temporary file. Never overwrite an
+                // identity installed by a concurrent process or an incomplete restore.
+                let mut key_file =
+                    tempfile::NamedTempFile::new_in(key_path.parent().unwrap_or(Path::new(".")))?;
+                crate::file_permissions::restrict_to_owner(key_file.path()).map_err(std::io::Error::other)?;
+                let secret = zeroize::Zeroizing::new(identity.private_key_der());
+                key_file.write_all(&secret)?;
+                key_file.as_file().sync_all()?;
+                key_file.persist_noclobber(key_path).map_err(|e| e.error)?;
+                let mut cert_file =
+                    tempfile::NamedTempFile::new_in(cert_path.parent().unwrap_or(Path::new(".")))?;
+                cert_file.write_all(identity.certificate_der())?;
+                cert_file.as_file().sync_all()?;
+                cert_file
+                    .persist_noclobber(cert_path)
+                    .map_err(|e| e.error)?;
                 Ok(identity)
             }
             (Err(e), _) | (_, Err(e)) => Err(PqcError::Io(e)),
@@ -297,6 +312,57 @@ impl TlsCertIdentity {
 
     pub fn private_key_der(&self) -> Vec<u8> {
         self.private_key_der.clone()
+    }
+}
+
+/// 私钥文件只许属主可读写。
+///
+/// 启动时不因为权限宽松就拒绝启动（那会让升级当场把服务或客户端卡死），而是把
+/// 组/其他人的位收回 0600 后继续。两种例外：
+///
+/// - 私钥本身只读（多半是外部工具生成、或从备份还原时套了只读）：跳过重写并只警告
+///   一次，仍然继续启动；
+/// - 重写失败：报错。此时权限仍是宽的，继续启动等于假装收紧了。
+///
+/// 非 Unix 上不在这里动手：Windows 的私钥在创建时就套了只授所有者的 DACL。
+fn ensure_private_key_owner_only(path: &Path) -> Result<(), PqcError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let metadata = fs::metadata(path)?;
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode & 0o077 == 0 {
+            return Ok(());
+        }
+        if mode & 0o200 == 0 {
+            warn_private_key_once(format!(
+                "TLS 私钥 {} 的权限是 {mode:o}（组/其他可读），文件只读，跳过收紧",
+                path.display()
+            ));
+            return Ok(());
+        }
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|error| {
+            PqcError::Crypto(format!(
+                "TLS 私钥 {} 的权限是 {mode:o}，改为 0600 失败: {error}",
+                path.display()
+            ))
+        })?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// 每次启动都会走到权限检查，警告只留一条就够。
+#[cfg(unix)]
+fn warn_private_key_once(message: String) {
+    static WARNED: OnceLock<()> = OnceLock::new();
+    if WARNED.set(()).is_ok() {
+        eprintln!("{message}");
+        crate::dlog!("[tls] {message}");
     }
 }
 
@@ -343,7 +409,7 @@ impl ServerCertVerifier for PinnedFingerprintVerifier {
             message,
             cert,
             dss,
-            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
+            &default_provider().signature_verification_algorithms,
         )
     }
 
@@ -357,12 +423,12 @@ impl ServerCertVerifier for PinnedFingerprintVerifier {
             message,
             cert,
             dss,
-            &rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
+            &default_provider().signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::aws_lc_rs::default_provider()
+        default_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -379,6 +445,19 @@ where
         .accept(stream)
         .await
         .map_err(|e| PqcError::Network(format!("TLS 服务端握手失败: {e}")))
+}
+
+pub(crate) async fn accept_relay_tls(
+    stream: tokio::net::TcpStream,
+    cert_identity: &TlsCertIdentity,
+) -> Result<Box<dyn AsyncStream>, String> {
+    accept_tls_server(stream, cert_identity)
+        .await
+        .map(|stream| {
+            let stream: Box<dyn AsyncStream> = Box::new(stream);
+            stream
+        })
+        .map_err(|e| format!("relay tls accept: {e}"))
 }
 
 pub async fn connect_tls_pinned<S>(
@@ -468,7 +547,7 @@ fn ensure_crypto_provider() -> Result<(), PqcError> {
         if CryptoProvider::get_default().is_some() {
             return Ok(());
         }
-        match CryptoProvider::install_default(rustls::crypto::aws_lc_rs::default_provider()) {
+        match CryptoProvider::install_default(default_provider()) {
             // Err 只表示已被并发安装，同一件事已达成
             Ok(()) | Err(_) => Ok(()),
         }
@@ -482,6 +561,74 @@ fn ensure_crypto_provider() -> Result<(), PqcError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 权限位；非 Unix 上没有可断言的 POSIX 位。
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// 正常路径：没有私钥时生成一对，私钥落盘即 0600，再次加载用的是同一张证书。
+    #[test]
+    fn load_or_generate_reuses_the_identity_it_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert = dir.path().join("relay.crt");
+        let key = dir.path().join("relay.key");
+        let names = vec!["localhost".to_owned()];
+        let identity =
+            TlsCertIdentity::load_or_generate(&cert, &key, names.clone(), FingerprintAlgorithm::Sha256)
+                .unwrap();
+        assert!(cert.is_file());
+        assert!(key.is_file());
+        let reloaded =
+            TlsCertIdentity::load_or_generate(&cert, &key, names, FingerprintAlgorithm::Sha256)
+                .unwrap();
+        assert_eq!(reloaded.fingerprint(), identity.fingerprint());
+        #[cfg(unix)]
+        assert_eq!(mode_of(&key), 0o600, "私钥必须是 0600");
+    }
+
+    /// 放宽到 0644 的私钥：仍然启动，但写回 0600，私钥字节不变。
+    #[cfg(unix)]
+    #[test]
+    fn load_or_generate_tightens_a_world_readable_private_key() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let cert = dir.path().join("relay.crt");
+        let key = dir.path().join("relay.key");
+        let names = vec!["localhost".to_owned()];
+        let identity =
+            TlsCertIdentity::load_or_generate(&cert, &key, names.clone(), FingerprintAlgorithm::Sha256)
+                .unwrap();
+        let before = fs::read(&key).unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let reloaded =
+            TlsCertIdentity::load_or_generate(&cert, &key, names, FingerprintAlgorithm::Sha256)
+                .expect("权限宽松不能拒绝启动");
+        assert_eq!(reloaded.fingerprint(), identity.fingerprint());
+        assert_eq!(mode_of(&key), 0o600, "组/其他人的位必须被收回");
+        assert_eq!(fs::read(&key).unwrap(), before, "私钥内容不能变");
+    }
+
+    /// 外部工具生成的只读私钥（0444）：跳过重写、不失败，权限保持原样。
+    #[cfg(unix)]
+    #[test]
+    fn load_or_generate_keeps_a_read_only_private_key() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let cert = dir.path().join("relay.crt");
+        let key = dir.path().join("relay.key");
+        let names = vec!["localhost".to_owned()];
+        TlsCertIdentity::load_or_generate(&cert, &key, names.clone(), FingerprintAlgorithm::Sha256)
+            .unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o444)).unwrap();
+
+        TlsCertIdentity::load_or_generate(&cert, &key, names, FingerprintAlgorithm::Sha256)
+            .expect("只读私钥不能挡住启动");
+        assert_eq!(mode_of(&key), 0o444, "只读私钥不该被改写权限");
+    }
 
     #[test]
     fn fingerprint_hex_roundtrip() {

@@ -25,8 +25,7 @@ use std::sync::OnceLock;
 
 /// 对外名称：空串，表示不显示任何名字。
 ///
-/// 日志与提示都写成不含名字的整句（`src/main.rs`、`src/bin/nyarl-daemon.rs`、
-/// `src/daemon/`、`src/ui/term/` 各自写死整句），不再把本值拼进句子里：空串拼进
+/// 日志与提示都写成不含名字的整句，不再把本值拼进句子里：空串拼进
 /// 「{} 守护进程」这类模板会留下双空格与空冒号。
 pub const DISPLAY_NAME: &str = "";
 /// 窗口标题：对外不显示任何名字。
@@ -38,11 +37,6 @@ pub const ONBOARDING_TITLE_EN: &str = "Welcome";
 /// 首次引导完成按钮（中/英）。
 pub const ONBOARDING_FINISH_ZH: &str = "开始";
 pub const ONBOARDING_FINISH_EN: &str = "Start";
-
-/// 前端二进制名（发布产物名，保留原值：自动拉起与自升级按此名查找同伴文件）。
-pub const BINARY_NAME: &str = "nyarl";
-/// daemon 二进制名（同上，保留）。
-pub const DAEMON_BINARY_NAME: &str = "nyarl-daemon";
 
 // 落盘名字只用功能名。每个名字有两代旧名：`LEGACY_*` 是上一代，`ORIGINAL_*` 是
 // 最初那一代；`migrate_legacy_layout` / `migrate_legacy_log` 按这条链把旧数据搬到
@@ -685,7 +679,7 @@ mod tests {
             data_dir_for_port_at(&root, 9000),
             log_path_at(&root),
             temp_path_at(&root, "probe"),
-            crate::auth::anchor::key_path(&root.join(data_dir_name_for_port(9000))),
+            root.join(data_dir_name_for_port(9000)).join(SOFTWARE_ANCHOR_FILE_NAME),
         ] {
             assert!(
                 path.starts_with(&root),

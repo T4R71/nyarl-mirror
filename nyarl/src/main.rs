@@ -1,51 +1,56 @@
-//! nyarl TUI 前端：只负责启动/连接 nyarl-daemon、渲染与输入。
-//!
-//! 网络、加密、存储与应用状态机都在 `nyarl-daemon` 里；本进程把键鼠事件送过去，
-//! 把 daemon 回推的状态快照渲染出来。
+//! 终端入口。群会话在本进程运行，直接交给 `nyarl::network::board::run_client`。
 
-use nyarl::app::App;
-use nyarl::daemon::client::DaemonClient;
-use nyarl::ipc::mirror;
-use nyarl::store::config::AppConfig;
-use nyarl::ui::term::{remote::run_tui_remote, TuiState};
-
-macro_rules! log {
-    ($($arg:tt)*) => {{
-        let s = format!($($arg)*);
-        _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{}\n", s));
-        nyarl::debug::debug_log(&s);
-    }};
-}
-
-fn init_log() {
-    nyarl::debug::init_debug_log();
-    std::panic::set_hook(Box::new(|info| {
-        let msg = format!("PANIC: {info}");
-        _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{msg}\n"));
-        nyarl::debug::debug_log(&format!("PANIC: {info}"));
-        if let Some(loc) = info.location() {
-            nyarl::debug::debug_log(&format!(
-                "  at {}:{}:{}",
-                loc.file(),
-                loc.line(),
-                loc.column()
-            ));
-        }
-    }));
-    log!("=== 启动 ===");
-}
-
-/// 除 `--data-root` 之外还有没有别的参数（前端与 daemon 都只认这一个开关）。
-fn has_unknown_args(args: &[String], skip: usize) -> bool {
-    let mut iter = args.iter().skip(skip);
+fn client_args(args: &[String]) -> Result<Vec<String>, String> {
+    let mut result = Vec::new();
+    let mut iter = args.iter().skip(1);
     while let Some(arg) = iter.next() {
         if arg == "--data-root" {
-            _ = iter.next();
+            if iter.next().is_none_or(|p| p.is_empty()) {
+                return Err("--data-root 需要目录".into());
+            }
+        } else if arg == "--data-root=" {
+            return Err("--data-root 需要目录".into());
         } else if !arg.starts_with("--data-root=") {
-            return true;
+            result.push(arg.clone());
         }
     }
-    false
+    Ok(result)
+}
+
+fn prompt(label: &str) -> Result<String, String> {
+    use std::io::Write as _;
+    print!("{label} ");
+    std::io::stdout().flush().map_err(|e| e.to_string())?;
+    let mut line = zeroize::Zeroizing::new(String::new());
+    if std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?
+        == 0
+    {
+        return Err("输入已结束".into());
+    }
+    Ok(line.trim().to_owned())
+}
+
+fn select_client() -> Result<Option<Vec<String>>, String> {
+    let mode = match prompt("1 建群   2 加入无历史群")?.as_str() {
+        "1" => "create",
+        "2" => "join",
+        _ => return Err("请选择 1 或 2".into()),
+    };
+    if mode=="join" {return Ok(Some(vec!["join-code".into(),prompt("粘贴群主发来的邀请码")?]));}
+    let mut args = vec![
+        mode.to_owned(),
+        prompt("中继 IP 或域名与端口")?,
+        prompt("中继 TLS 指纹")?,
+    ];
+    if nyarl::network::board::RelayEndpoint::parse(&args[1])?.via_tor() {
+        let bridge = prompt("网桥配置文件路径（可留空）")?;
+        if !bridge.is_empty() {
+            args.extend(["--bridge-file".into(), bridge]);
+        }
+    }
+    Ok(Some(args))
 }
 
 fn main() {
@@ -59,43 +64,36 @@ fn main() {
     nyarl::brand::set_data_root(&root);
     std::env::set_var(nyarl::brand::DATA_ROOT_ENV, &root);
 
-    init_log();
-
-    let mut config = AppConfig::load();
-    if let Some(port) = std::env::var("NYARL_PORT")
-        .ok()
-        .and_then(|p| p.parse::<u16>().ok())
-    {
-        config.port = port;
-    }
-    let port = config.port;
-
-    if has_unknown_args(&args, 1) {
-        eprintln!("Unsupported command-line arguments");
-        std::process::exit(2);
-    }
-
-    log!("连接守护进程（端口 {port}）...");
-    let (mut client, snapshot) = match DaemonClient::connect_or_spawn(port) {
-        Ok(ready) => ready,
-        Err(e) => {
-            eprintln!("无法连接守护进程：{e}");
-            log!("连接守护进程失败: {e}");
-            std::process::exit(1);
+    if client_args(&args).is_ok_and(|a|a == ["group","list"]){for id in nyarl::network::board::saved_rooms(){println!("{id}");}return;}
+    let group = client_args(&args).and_then(|args| match args.as_slice() {
+        [] => select_client(),
+        [mode, join, options @ ..] if mode == "group" && matches!(join.as_str(),"join-code"|"join-live-code") => {
+            if !options.is_empty() && !matches!(options, [flag, _] if flag == "--bridge-file") {
+                return Err("请运行 nyarl group join-code，然后在提示处粘贴邀请码。".into());
+            }
+            let mut params = vec![join.clone(), prompt("邀请码")?];
+            params.extend_from_slice(options);
+            Ok(Some(params))
         }
-    };
-    log!("守护进程已连接");
-
-    let mut app = App::new_remote(port);
-    let mut tui = TuiState::new();
-    mirror::apply(&snapshot, &mut app, &mut tui);
-
-    match run_tui_remote(&mut client, &mut app, &mut tui) {
-        Ok(()) => log!("终端正常退出"),
+        [mode, rest @ ..] if mode == "group" => Ok(Some(rest.to_vec())),
+        _ => Err("用法：nyarl 或 nyarl group create|join ...".into()),
+    });
+    match group {
+        Ok(Some(params)) => {
+            let result = tokio::runtime::Runtime::new()
+                .map_err(|e| e.to_string())
+                .and_then(|rt| rt.block_on(nyarl::network::board::run_client(params)));
+            if let Err(e) = result {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            return;
+        }
         Err(e) => {
-            log!("终端错误: {e}");
             eprintln!("{e}");
-            std::process::exit(1);
+            std::process::exit(2);
         }
+        Ok(None) => {}
     }
+
 }

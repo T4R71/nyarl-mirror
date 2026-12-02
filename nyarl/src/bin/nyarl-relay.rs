@@ -1,13 +1,10 @@
+use std::net::{Ipv4Addr, SocketAddr};
+
 const DEFAULT_RELAY_PORT: u16 = 9000;
 
 enum RelayMode {
-    Manager {
-        port: u16,
-    },
-    RoomProcess {
-        port: u16,
-        room_id_hex: String,
-        config_json: String,
+    Board {
+        bind: SocketAddr,
     },
 }
 
@@ -23,31 +20,25 @@ fn parse_port(value: &str) -> Result<u16, String> {
 
 fn parse_args(args: &[String]) -> Result<RelayMode, String> {
     match args {
-        [] => Ok(RelayMode::Manager {
-            port: DEFAULT_RELAY_PORT,
+        [flag] if flag == "--board" => Ok(RelayMode::Board {
+            bind: (Ipv4Addr::LOCALHOST, DEFAULT_RELAY_PORT).into(),
         }),
-        [flag, port] if flag == "--port" => Ok(RelayMode::Manager {
-            port: parse_port(port)?,
+        [flag, value] if flag == "--board" => {
+            let bind = if value.contains(':') {
+                let address: SocketAddr = value.parse().map_err(|_| "expected IP:PORT or [IPv6]:PORT")?;
+                if address.port() == 0 {
+                    return Err("port must be between 1 and 65535".into());
+                }
+                address
+            } else {
+                (Ipv4Addr::LOCALHOST, parse_port(value)?).into()
+            };
+            Ok(RelayMode::Board { bind })
+        }
+        [] => Ok(RelayMode::Board {
+            bind: (Ipv4Addr::LOCALHOST, DEFAULT_RELAY_PORT).into(),
         }),
-        [flag, port, room_id_hex] if flag == "--room-process" => {
-            Ok(RelayMode::RoomProcess {
-                port: parse_port(port)?,
-                room_id_hex: room_id_hex.clone(),
-                config_json: String::new(),
-            })
-        }
-        [flag, port, room_id_hex, config_json] if flag == "--room-process" => {
-            Ok(RelayMode::RoomProcess {
-                port: parse_port(port)?,
-                room_id_hex: room_id_hex.clone(),
-                config_json: config_json.clone(),
-            })
-        }
-        _ => Err(
-            "usage: nyarl-relay [--data-root PATH] [--port PORT]\n       \
-             nyarl-relay [--data-root PATH] --room-process PORT ROOM_ID [CONFIG]"
-                .into(),
-        ),
+        _ => Err("usage: nyarl-relay [--data-root PATH] --board [PORT|IP:PORT]".into()),
     }
 }
 
@@ -75,7 +66,7 @@ fn split_data_root(args: Vec<String>) -> Result<(Option<std::path::PathBuf>, Vec
 fn main() {
     nyarl::network::secure::secure_init();
 
-    // 数据根先装好：relay 的长期身份密钥跟它走，房间子进程从环境继承同一个根。
+    // 数据根先装好：中继证书身份与房间数据都跟着它走。
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (data_root_arg, args) = match split_data_root(args) {
         Ok(split) => split,
@@ -107,19 +98,7 @@ fn main() {
     };
 
     let result = match mode {
-        RelayMode::Manager { port } => runtime.block_on(nyarl::network::relay::run_manager(port)),
-        RelayMode::RoomProcess {
-            port,
-            room_id_hex,
-            config_json,
-        } => {
-            runtime.block_on(nyarl::network::relay::room::run_room_process(
-                port,
-                &room_id_hex,
-                &config_json,
-            ));
-            Ok(())
-        }
+        RelayMode::Board { bind } => runtime.block_on(nyarl::network::board::serve_at(bind)),
     };
 
     if let Err(error) = result {
@@ -130,7 +109,20 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_port, split_data_root};
+    use super::{parse_args, parse_port, split_data_root, RelayMode};
+
+    #[test]
+    fn board_listener_preserves_loopback_and_accepts_explicit_network_interfaces() {
+        for (value, expected) in [
+            ("9000", "127.0.0.1:9000"),
+            ("0.0.0.0:9111", "0.0.0.0:9111"),
+            ("[::1]:9000", "[::1]:9000"),
+        ] {
+            let RelayMode::Board { bind } = parse_args(&["--board".into(), value.into()]).unwrap();
+            assert_eq!(bind.to_string(), expected);
+        }
+        assert!(parse_args(&["--board".into(), "0.0.0.0:0".into()]).is_err());
+    }
 
     #[test]
     fn relay_port_rejects_zero_and_out_of_range_values() {
@@ -144,12 +136,12 @@ mod tests {
         let args = vec![
             "--data-root".to_owned(),
             "D:/relay-root".to_owned(),
-            "--port".to_owned(),
+            "--board".to_owned(),
             "9100".to_owned(),
         ];
         let (root, rest) = split_data_root(args).expect("split data root");
         assert_eq!(root, Some(std::path::PathBuf::from("D:/relay-root")));
-        assert_eq!(rest, vec!["--port".to_owned(), "9100".to_owned()]);
+        assert_eq!(rest, vec!["--board".to_owned(), "9100".to_owned()]);
 
         let (root, rest) = split_data_root(vec!["--data-root=D:/inline".to_owned()])
             .expect("split inline data root");

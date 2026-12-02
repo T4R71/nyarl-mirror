@@ -40,6 +40,7 @@ impl From<dryoc::Error> for PqcError {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 impl From<fjall::Error> for PqcError {
     fn from(e: fjall::Error) -> Self {
         Self::Storage(e.to_string())

@@ -18,6 +18,21 @@ pub struct OpenMlsRustCrypto {
     key_store: MemoryStorage,
 }
 
+impl Drop for OpenMlsRustCrypto {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        let values = self
+            .key_store
+            .values
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner());
+        for (mut key, mut value) in values.drain() {
+            key.zeroize();
+            value.zeroize();
+        }
+    }
+}
+
 impl OpenMlsProvider for OpenMlsRustCrypto {
     type CryptoProvider = RustCrypto;
     type RandProvider = RustCrypto;

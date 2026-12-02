@@ -4,14 +4,12 @@
 #>
 
 param(
-    [string]$Filter = "",
-    [string]$DriverGroups = ""
+    [string]$Filter = ""
 )
 
 $ErrorActionPreference = "Stop"
 $project = Join-Path $PSScriptRoot "nyarl"
 $manifest = Join-Path $project "Cargo.toml"
-$driverManifest = Join-Path $project "tests\driver\Cargo.toml"
 
 function Invoke-CargoStep {
     param(
@@ -45,34 +43,7 @@ try {
         }
     }
 
-    Invoke-CargoStep "Driver tests" {
-        cargo test --manifest-path $driverManifest --locked
-    }
-    Invoke-CargoStep "Driver Clippy" {
-        cargo clippy --manifest-path $driverManifest --all-targets --locked -- -D warnings
-    }
-
-    if ($DriverGroups) {
-        $previousGroups = $env:NYARL_DRIVER_GROUPS
-        try {
-            $env:NYARL_DRIVER_GROUPS = $DriverGroups
-            Push-Location (Split-Path $driverManifest)
-            try {
-                Invoke-CargoStep "Driver groups $DriverGroups" { cargo run --locked }
-            }
-            finally {
-                Pop-Location
-            }
-        }
-        finally {
-            $env:NYARL_DRIVER_GROUPS = $previousGroups
-        }
-    }
-
     Invoke-CargoStep "Dependency audit" { cargo audit --file "Cargo.lock" }
-    Invoke-CargoStep "Driver dependency audit" {
-        cargo audit --file "tests\driver\Cargo.lock"
-    }
 }
 finally {
     Pop-Location

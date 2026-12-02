@@ -5,11 +5,13 @@
 //! `nyarl.exe`. Development builds can use `NYARL_TOR_BIN` and
 //! `NYARL_LYREBIRD_BIN` to select explicitly installed binaries.
 
+pub use super::endpoint::{parse_host_port, validate_direct_local_endpoint_import, is_direct_local_ip};
+use super::endpoint::{normalize_socket_addr, validate_direct_local_host, validate_destination, parse_port};
 use fast_socks5::client::{Config as SocksConfig, Socks5Stream};
 use parking_lot::RwLock;
 use rand::RngCore as _;
 use std::ffi::OsString;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs as _};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,6 +36,11 @@ static TOR_SOCKS_ADDR: LazyLock<RwLock<Option<SocketAddr>>> = LazyLock::new(|| R
 static TOR_PROCESS: LazyLock<tokio::sync::Mutex<Option<TorProcessControl>>> =
     LazyLock::new(|| tokio::sync::Mutex::new(None));
 
+/// Tor 隧道当前是否可用。
+pub static TOR_ENABLED: AtomicBool = AtomicBool::new(false);
+/// 上一次 Tor 启动/运行是否失败。
+pub static TOR_FAILED: AtomicBool = AtomicBool::new(false);
+
 #[derive(Debug, Clone)]
 struct TorExecutables {
     tor: PathBuf,
@@ -53,7 +60,7 @@ struct TorOutput {
 
 /// Start the bundled Tor process and wait for a complete bootstrap.
 ///
-/// `bridge` accepts one obfs4 bridge line. `data_dir` is persistent so Tor can
+/// `bridge` accepts one obfs4 or WebTunnel bridge line. `data_dir` is persistent so Tor can
 /// retain guard and consensus state between launches.
 ///
 /// # Errors
@@ -64,7 +71,7 @@ pub async fn init_tor_client(bridge: Option<&str>, data_dir: &Path) -> Result<()
     let bridge = bridge
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .map(validate_obfs4_bridge)
+        .map(validate_bridge)
         .transpose()?;
 
     let mut process_slot = TOR_PROCESS.lock().await;
@@ -80,7 +87,7 @@ pub async fn init_tor_client(bridge: Option<&str>, data_dir: &Path) -> Result<()
     let executables = resolve_executables(bridge.is_some())?;
     let control = launch_tor(&executables, bridge.as_deref(), data_dir).await?;
     *process_slot = Some(control);
-    crate::store::config::TOR_FAILED.store(false, Ordering::Release);
+    TOR_FAILED.store(false, Ordering::Release);
     Ok(())
 }
 
@@ -110,57 +117,6 @@ pub async fn tor_connect(
     connect_through_socks(socks_addr, host, port).await
 }
 
-/// Parse a target into `(host, port)`, defaulting to port 9000.
-///
-/// Both bracketed and unbracketed IPv6 literals are accepted. An unbracketed
-/// IPv6 literal always uses the default port because its final component is
-/// ambiguous with a port.
-///
-/// # Errors
-///
-/// Returns an error for malformed bracket syntax, empty hosts, or invalid
-/// ports.
-pub fn parse_host_port(target: &str) -> Result<(&str, u16), String> {
-    let target = target.trim();
-    if target.is_empty() {
-        return Err("address is empty".to_owned());
-    }
-
-    if let Some(rest) = target.strip_prefix('[') {
-        let bracket_end = rest
-            .find(']')
-            .ok_or_else(|| "invalid bracketed address".to_owned())?;
-        let host = rest
-            .get(..bracket_end)
-            .filter(|host| !host.is_empty())
-            .ok_or_else(|| "address host is empty".to_owned())?;
-        let suffix = rest
-            .get(bracket_end.saturating_add(1)..)
-            .ok_or_else(|| "address is truncated".to_owned())?;
-        return match suffix {
-            "" => Ok((host, 9000)),
-            value if value.starts_with(':') => {
-                let port = parse_port(value.get(1..).unwrap_or_default())?;
-                Ok((host, port))
-            }
-            _ => Err("invalid bracketed address suffix".to_owned()),
-        };
-    }
-
-    if target.parse::<IpAddr>().is_ok() {
-        return Ok((target, 9000));
-    }
-
-    if let Some((host, port)) = target.rsplit_once(':') {
-        if host.is_empty() {
-            return Err("address host is empty".to_owned());
-        }
-        return Ok((host, parse_port(port)?));
-    }
-
-    Ok((target, 9000))
-}
-
 /// Whether the managed Tor process has completed bootstrap and is still alive.
 pub fn is_tor_ready() -> bool {
     TOR_READY.load(Ordering::Acquire)
@@ -176,7 +132,7 @@ pub async fn connect_with_tor(
     host: &str,
     port: u16,
     use_tor: bool,
-) -> Result<Box<dyn crate::network::node::AsyncStream>, String> {
+) -> Result<Box<dyn crate::network::endpoint::AsyncStream>, String> {
     validate_destination(host, port)?;
     if use_tor {
         let stream = tor_connect(host, port).await?;
@@ -248,85 +204,6 @@ async fn resolve_direct_local_endpoints(host: &str, port: u16) -> Result<Vec<Soc
     Ok(endpoints)
 }
 
-/// Validate a `DirectLocalOnly` endpoint when importing an authenticated room code.
-///
-/// DNS names are resolved immediately and every answer must be within the local
-/// address set. The connection path repeats the same classification and checks
-/// the connected peer, so an address that changes after import still fails
-/// closed.
-pub fn validate_direct_local_endpoint_import(host: &str, port: u16) -> Result<(), String> {
-    validate_destination(host, port)?;
-    validate_direct_local_host(host)?;
-
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        let endpoint = normalize_socket_addr(SocketAddr::new(ip, port))?;
-        return if is_direct_local_ip(endpoint.ip()) {
-            Ok(())
-        } else {
-            Err("direct endpoint is outside the allowed local address ranges".into())
-        };
-    }
-
-    let mut found = false;
-    for endpoint in (host, port)
-        .to_socket_addrs()
-        .map_err(|error| format!("direct local DNS resolution failed: {error}"))?
-    {
-        found = true;
-        let endpoint = normalize_socket_addr(endpoint)?;
-        if !is_direct_local_ip(endpoint.ip()) {
-            return Err("direct hostname resolved outside the allowed local address ranges".into());
-        }
-    }
-    if !found {
-        return Err("direct hostname resolved to no addresses".into());
-    }
-    Ok(())
-}
-
-fn validate_direct_local_host(host: &str) -> Result<(), String> {
-    if host.contains('%') {
-        return Err("scoped IPv6 endpoints are not supported".into());
-    }
-    let canonical_name = host.trim_end_matches('.');
-    if canonical_name.to_ascii_lowercase().ends_with(".onion") {
-        return Err("onion endpoints require Tor".into());
-    }
-    Ok(())
-}
-
-fn normalize_socket_addr(endpoint: SocketAddr) -> Result<SocketAddr, String> {
-    match endpoint {
-        SocketAddr::V4(_) => Ok(endpoint),
-        SocketAddr::V6(v6) if v6.scope_id() != 0 => {
-            Err("scoped IPv6 endpoints are not supported".into())
-        }
-        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
-            Some(v4) => Ok(SocketAddr::new(IpAddr::V4(v4), v6.port())),
-            None => Ok(SocketAddr::new(IpAddr::V6(*v6.ip()), v6.port())),
-        },
-    }
-}
-
-/// Return whether an address is permitted by the `DirectLocalOnly` profile.
-pub fn is_direct_local_ip(ip: IpAddr) -> bool {
-    match normalize_ip(ip) {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
-        IpAddr::V6(v6) => v6 == Ipv6Addr::LOCALHOST || is_ipv6_unique_local(v6),
-    }
-}
-
-fn normalize_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-        IpAddr::V4(_) => ip,
-    }
-}
-
-const fn is_ipv6_unique_local(ip: Ipv6Addr) -> bool {
-    ip.octets()[0] & 0xfe == 0xfc
-}
-
 async fn connect_through_socks(
     socks_addr: SocketAddr,
     host: &str,
@@ -358,54 +235,45 @@ async fn connect_through_socks(
     .map_err(|error| format!("Tor SOCKS5 connection failed: {error}"))
 }
 
-fn validate_destination(host: &str, port: u16) -> Result<(), String> {
-    if host.is_empty() {
-        return Err("destination host is empty".to_owned());
-    }
-    if host.len() > u8::MAX.into() && host.parse::<IpAddr>().is_err() {
-        return Err("destination hostname is too long for SOCKS5".to_owned());
-    }
-    if host.chars().any(char::is_control) {
-        return Err("destination host contains control characters".to_owned());
-    }
-    if port == 0 {
-        return Err("destination port must not be zero".to_owned());
-    }
-    Ok(())
-}
-
-fn parse_port(value: &str) -> Result<u16, String> {
-    let port = value
-        .parse::<u16>()
-        .map_err(|_error| "invalid port".to_owned())?;
-    if port == 0 {
-        return Err("port must not be zero".to_owned());
-    }
-    Ok(port)
-}
-
-fn validate_obfs4_bridge(line: &str) -> Result<String, String> {
+fn validate_bridge(line: &str) -> Result<String, String> {
     if line.len() > MAX_BRIDGE_LINE_LEN {
-        return Err("obfs4 bridge line is too long".to_owned());
+        return Err("bridge line is too long".to_owned());
     }
     if line.chars().any(char::is_control) {
-        return Err("obfs4 bridge line contains control characters".to_owned());
+        return Err("bridge line contains control characters".to_owned());
     }
 
     let fields: Vec<&str> = line.split_whitespace().collect();
-    if fields.first().copied() != Some("obfs4") {
-        return Err("only obfs4 bridge lines are supported".to_owned());
+    let transport = fields.first().copied().unwrap_or_default();
+    if !matches!(transport, "obfs4" | "webtunnel") {
+        return Err("expected obfs4 or webtunnel bridge".to_owned());
     }
     let endpoint = fields
         .get(1)
-        .ok_or_else(|| "obfs4 bridge endpoint is missing".to_owned())?;
+        .ok_or_else(|| "bridge endpoint is missing".to_owned())?;
     validate_bridge_endpoint(endpoint)?;
 
     let fingerprint = fields
         .get(2)
-        .ok_or_else(|| "obfs4 bridge fingerprint is missing".to_owned())?;
+        .ok_or_else(|| "bridge fingerprint is missing".to_owned())?;
     if fingerprint.len() != 40 || !fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err("obfs4 bridge fingerprint must be 40 hexadecimal characters".to_owned());
+        return Err("bridge fingerprint must be 40 hexadecimal characters".to_owned());
+    }
+    if transport == "webtunnel" {
+        let mut urls = fields.iter().skip(3).filter_map(|f| f.strip_prefix("url="));
+        let valid = urls
+            .next()
+            .and_then(|s| url::Url::parse(s).ok())
+            .is_some_and(|u| {
+                u.scheme() == "https"
+                    && u.host().is_some()
+                    && u.username().is_empty()
+                    && u.password().is_none()
+            });
+        if !valid || urls.next().is_some() {
+            return Err("WebTunnel requires one HTTPS url".into());
+        }
+        return Ok(line.to_owned());
     }
     if !fields.iter().skip(3).any(|field| {
         field
@@ -422,18 +290,18 @@ fn validate_bridge_endpoint(endpoint: &str) -> Result<(), String> {
     let (host, port) = if let Some(rest) = endpoint.strip_prefix('[') {
         let end = rest
             .find("]:")
-            .ok_or_else(|| "invalid obfs4 bridge endpoint".to_owned())?;
+            .ok_or_else(|| "invalid bridge endpoint".to_owned())?;
         let host = rest
             .get(..end)
-            .ok_or_else(|| "invalid obfs4 bridge endpoint".to_owned())?;
+            .ok_or_else(|| "invalid bridge endpoint".to_owned())?;
         let port = rest
             .get(end.saturating_add(2)..)
-            .ok_or_else(|| "invalid obfs4 bridge endpoint".to_owned())?;
+            .ok_or_else(|| "invalid bridge endpoint".to_owned())?;
         (host, port)
     } else {
         endpoint
             .rsplit_once(':')
-            .ok_or_else(|| "invalid obfs4 bridge endpoint".to_owned())?
+            .ok_or_else(|| "invalid bridge endpoint".to_owned())?
     };
     if host.is_empty() {
         return Err("obfs4 bridge host is empty".to_owned());
@@ -540,12 +408,16 @@ fn tor_arguments(
         let lyrebird = executables
             .lyrebird
             .as_deref()
-            .ok_or_else(|| "Lyrebird is required for an obfs4 bridge".to_owned())?;
+            .ok_or_else(|| "Lyrebird is required for this bridge".to_owned())?;
+        let transport = bridge
+            .split_whitespace()
+            .next()
+            .ok_or("missing bridge transport")?;
         arguments.extend([
             OsString::from("--UseBridges"),
             OsString::from("1"),
             OsString::from("--ClientTransportPlugin"),
-            OsString::from(format!("obfs4 exec {}", quote_tor_path(lyrebird))),
+            OsString::from(format!("{transport} exec {}", quote_tor_path(lyrebird))),
             OsString::from("--Bridge"),
             OsString::from(bridge),
         ]);
@@ -730,7 +602,9 @@ async fn drain_tor_output<R>(
 fn sanitize_tor_log(line: &str) -> String {
     line.split_whitespace()
         .map(|field| {
-            if field.starts_with("cert=") {
+            if field.starts_with("url=") || field.contains("://") {
+                "url=<redacted>"
+            } else if field.starts_with("cert=") {
                 "cert=<redacted>"
             } else {
                 field
@@ -761,7 +635,7 @@ async fn supervise_tor(
 
     set_tor_state(false, None);
     if !requested_shutdown {
-        crate::store::config::TOR_FAILED.store(true, Ordering::Release);
+        TOR_FAILED.store(true, Ordering::Release);
     }
     let _send_result = done.send(());
 }
@@ -779,7 +653,7 @@ async fn stop_process(control: TorProcessControl) {
 fn set_tor_state(ready: bool, socks_addr: Option<SocketAddr>) {
     *TOR_SOCKS_ADDR.write() = socks_addr;
     TOR_READY.store(ready, Ordering::Release);
-    crate::store::config::TOR_ENABLED.store(ready, Ordering::Release);
+    TOR_ENABLED.store(ready, Ordering::Release);
 }
 
 fn current_socks_addr() -> Option<SocketAddr> {
@@ -879,12 +753,16 @@ mod tests {
     fn validates_obfs4_bridge_without_exposing_secret() {
         let valid =
             "obfs4 192.0.2.1:443 0123456789ABCDEF0123456789ABCDEF01234567 cert=secret iat-mode=0";
-        assert_eq!(validate_obfs4_bridge(valid), Ok(valid.to_owned()));
-        assert!(validate_obfs4_bridge("snowflake 192.0.2.1:443").is_err());
-        assert!(validate_obfs4_bridge(
-            "obfs4 192.0.2.1:443 0123456789ABCDEF0123456789ABCDEF01234567"
-        )
-        .is_err());
+        assert_eq!(validate_bridge(valid), Ok(valid.to_owned()));
+        let web = "webtunnel [2001:db8::1]:443 0123456789ABCDEF0123456789ABCDEF01234567 url=https://example.org/secret ver=0.0.1";
+        assert_eq!(validate_bridge(web).as_deref(), Ok(web));
+        assert!(validate_bridge(&web.replace("https://", "http://")).is_err());
+        assert!(!sanitize_tor_log(web).contains("example.org"));
+        assert!(validate_bridge("snowflake 192.0.2.1:443").is_err());
+        assert!(
+            validate_bridge("obfs4 192.0.2.1:443 0123456789ABCDEF0123456789ABCDEF01234567")
+                .is_err()
+        );
         assert_eq!(
             sanitize_tor_log(valid),
             "obfs4 192.0.2.1:443 0123456789ABCDEF0123456789ABCDEF01234567 cert=<redacted> iat-mode=0"

@@ -3,126 +3,121 @@
 //! `SecureBuf`: locked-memory + zeroize wrapper.
 //! `secure_init`: apply process-level crash hardening before sensitive I/O.
 
-use std::sync::atomic::Ordering;
+use zeroize::Zeroize as _;
 
 /// 安全缓冲区：mlock 锁定 + 自动 memzero
 pub struct SecureBuf<const N: usize> {
-    data: [u8; N],
-    locked: bool,
+    // An OS allocation owns whole pages. Dropping one key cannot unlock another.
+    data: std::ptr::NonNull<[u8; N]>,
+}
+
+// The allocation is uniquely owned and only exposed through Rust borrows.
+unsafe impl<const N: usize> Send for SecureBuf<N> {}
+unsafe impl<const N: usize> Sync for SecureBuf<N> {}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn VirtualAlloc(
+        address: *mut std::ffi::c_void,
+        size: usize,
+        kind: u32,
+        protection: u32,
+    ) -> *mut std::ffi::c_void;
+    fn VirtualFree(address: *mut std::ffi::c_void, size: usize, kind: u32) -> i32;
+    fn VirtualLock(address: *mut std::ffi::c_void, size: usize) -> i32;
+    fn VirtualUnlock(address: *mut std::ffi::c_void, size: usize) -> i32;
 }
 
 impl<const N: usize> SecureBuf<N> {
-    /// Copy an exact-length value into locked memory.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the source length is not exactly `N` or the OS
-    /// refuses to lock the backing pages.
     pub fn try_from_slice(src: &[u8]) -> std::io::Result<Self> {
-        if src.len() != N {
+        if N == 0 || src.len() != N {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!(
-                    "secure buffer length mismatch: expected {N}, got {}",
-                    src.len()
-                ),
+                "invalid locked buffer length",
             ));
         }
-
-        let mut buf = Self {
-            data: [0u8; N],
-            locked: false,
-        };
-        buf.lock()?;
-        buf.locked = true;
-        buf.data.copy_from_slice(src);
-        Ok(buf)
-    }
-
-    /// 返回内部数据的引用
-    pub fn as_bytes(&self) -> &[u8; N] {
-        &self.data
-    }
-
-    /// Lock the backing pages so key material cannot be paged out.
-    fn lock(&self) -> std::io::Result<()> {
-        if N == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "secure buffer cannot be empty",
-            ));
-        }
-        let ptr = self.data.as_ptr();
-        let len = self.data.len();
         #[cfg(unix)]
-        {
-            let status = unsafe { libc::mlock(ptr.cast(), len) };
-            if status != 0 {
+        let address = unsafe {
+            let ptr = libc::mmap(
+                std::ptr::null_mut(),
+                N,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            if ptr == libc::MAP_FAILED {
                 return Err(std::io::Error::last_os_error());
             }
-        }
+            if libc::mlock(ptr, N) != 0 {
+                let error = std::io::Error::last_os_error();
+                libc::munmap(ptr, N);
+                return Err(error);
+            }
+            // 锁定页不进核心转储。只有 linux/android 有这个常量（macOS 没有，那边由
+            // `secure_init` 的 RLIMIT_CORE=0 兜底）；失败不拒绝启动：可用性优先。
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                let _ = libc::madvise(ptr, N, libc::MADV_DONTDUMP);
+            }
+            ptr
+        };
         #[cfg(windows)]
-        {
-            let status = unsafe {
-                extern "system" {
-                    fn VirtualLock(lpAddress: *mut std::ffi::c_void, dwSize: usize) -> i32;
-                }
-                VirtualLock(ptr.cast_mut().cast(), len)
-            };
-            if status == 0 {
+        let address = unsafe {
+            let ptr = VirtualAlloc(std::ptr::null_mut(), N, 0x3000, 0x04);
+            if ptr.is_null() {
                 return Err(std::io::Error::last_os_error());
             }
-        }
+            if VirtualLock(ptr, N) == 0 {
+                let error = std::io::Error::last_os_error();
+                VirtualFree(ptr, 0, 0x8000);
+                return Err(error);
+            }
+            ptr
+        };
         #[cfg(not(any(unix, windows)))]
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "locked memory is unsupported on this platform",
-        ));
+        return Err(std::io::ErrorKind::Unsupported.into());
         #[cfg(any(unix, windows))]
-        Ok(())
+        {
+            let mut buf = Self {
+                data: std::ptr::NonNull::new(address.cast())
+                    .ok_or(std::io::ErrorKind::OutOfMemory)?,
+            };
+            buf.as_mut().copy_from_slice(src);
+            Ok(buf)
+        }
+    }
+
+    pub fn as_bytes(&self) -> &[u8; N] {
+        unsafe { self.data.as_ref() }
     }
 }
-
 impl<const N: usize> Drop for SecureBuf<N> {
     fn drop(&mut self) {
-        // 安全清零
-        for byte in &mut self.data {
-            *byte = 0;
-        }
-        // 使用 compiler fence 防优化跳过
-        std::sync::atomic::compiler_fence(Ordering::SeqCst);
-        if !self.locked {
-            return;
-        }
-
-        // 解锁内存页
+        self.as_mut().zeroize();
+        let ptr = self.data.as_ptr().cast();
         #[cfg(unix)]
         unsafe {
-            libc::munlock(
-                self.data.as_ptr() as *const std::ffi::c_void,
-                self.data.len(),
-            );
+            libc::munlock(ptr, N);
+            libc::munmap(ptr, N);
         }
         #[cfg(windows)]
         unsafe {
-            // kernel32 FFI: VirtualUnlock
-            extern "system" {
-                fn VirtualUnlock(lpAddress: *mut std::ffi::c_void, dwSize: usize) -> i32;
-            }
-            VirtualUnlock(self.data.as_ptr().cast_mut().cast(), self.data.len());
+            VirtualUnlock(ptr, N);
+            VirtualFree(ptr, 0, 0x8000);
         }
     }
 }
 
 impl<const N: usize> AsMut<[u8]> for SecureBuf<N> {
     fn as_mut(&mut self) -> &mut [u8] {
-        &mut self.data
+        unsafe { self.data.as_mut() }
     }
 }
-
 impl<const N: usize> AsRef<[u8]> for SecureBuf<N> {
     fn as_ref(&self) -> &[u8] {
-        &self.data
+        self.as_bytes()
     }
 }
 
@@ -156,6 +151,13 @@ fn disable_core_dump() {
 #[cfg(test)]
 mod tests {
     use super::SecureBuf;
+
+    /// 构造路径照旧：内容原样可读（新增的 MADV_DONTDUMP 不改变可见行为）
+    #[test]
+    fn secure_buffer_keeps_its_input() {
+        let buf = SecureBuf::<16>::try_from_slice(&[0x5a; 16]).expect("16 字节应当能建起来");
+        assert!(buf.as_bytes().iter().all(|byte| *byte == 0x5a));
+    }
 
     #[test]
     fn secure_buffer_rejects_non_exact_input() {

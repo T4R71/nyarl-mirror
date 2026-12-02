@@ -1,0 +1,19 @@
+[Unit]
+Description=Nyarl group message relay
+After=network.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=nyarl-board-relay
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/local/bin/nyarl-board-relay --data-root /var/lib/nyarl-board-relay --board 0.0.0.0:9000
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -21,7 +21,8 @@ pub const PQ_PK_LEN: usize = 1568;
 /// 当 ML-KEM-1024 密钥对生成失败时返回 `PqcError`。
 pub fn pq_generate_keypair() -> Result<(Zeroizing<Vec<u8>>, Vec<u8>), PqcError> {
     let (dk, ek) = MlKem1024::generate_keypair();
-    let sk = Zeroizing::new(dk.to_bytes().as_slice().to_vec());
+    let encoded_seed = Zeroizing::new(dk.to_bytes());
+    let sk = Zeroizing::new(encoded_seed.as_slice().to_vec());
     let pk = ek.to_bytes().as_slice().to_vec();
     Ok((sk, pk))
 }
@@ -39,6 +40,7 @@ pub fn pq_encapsulate(peer_pk: &[u8]) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>), 
     let ek = ml_kem::EncapsulationKey::<MlKem1024>::new(ek_ref)
         .map_err(|_e| PqcError::Crypto("ML-KEM 公钥初始化失败".into()))?;
     let (ct, ss) = ek.encapsulate();
+    let ss = Zeroizing::new(ss);
     let mut shared = Zeroizing::new([0u8; 32]);
     shared.copy_from_slice(ss.as_slice());
     Ok((ct.as_slice().to_vec(), shared))
@@ -96,7 +98,7 @@ pub fn pq_decapsulate(our_sk: &[u8], ct: &[u8]) -> Result<Zeroizing<[u8; 32]>, P
     let ct_arr: ml_kem::kem::Ciphertext<MlKem1024> = ct
         .try_into()
         .map_err(|_e| PqcError::Crypto("无效的 ML-KEM 密文".into()))?;
-    let ss = dk.decapsulate(&ct_arr);
+    let ss = Zeroizing::new(dk.decapsulate(&ct_arr));
     let mut shared = Zeroizing::new([0u8; 32]);
     shared.copy_from_slice(ss.as_slice());
     Ok(shared)

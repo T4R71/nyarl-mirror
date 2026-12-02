@@ -1,6 +1,6 @@
 //! 流传输加密 — [magic:2][ver:1][dir:1][seq:8][chan:16][nonce:24][len:4][ct][mac:32]
 //!
-//! 使用 XChaCha20-Poly1305（通过 DryocSecretBox）加密传输层数据。
+//! 使用 XSalsa20-Poly1305（通过 DryocSecretBox）加密传输层数据。
 //! 统一 node.rs 和 relay.rs 中重复的实现。
 //!
 //! 帧头（28 字节）作为 AAD 由独立的 keyed BLAKE2b-256 MAC 认证，绑定
@@ -8,8 +8,8 @@
 //! 方向标签取自连接角色（发起方 = `Role::Client`，接受方 = `Role::Server`），
 //! 接收端只接受「对端方向」的帧，因此同一把密钥下的两个方向互不可反射。
 
+use dryoc::types::NewByteArray as _;
 use crate::error::PqcError;
-use dryoc::dryocbox::NewByteArray as _;
 use dryoc::dryocsecretbox::{DryocSecretBox, Key, Nonce};
 use dryoc::generichash::{GenericHash, Key as HashKey};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -64,12 +64,8 @@ impl Role {
 
 fn keyed_hash(key: &[u8; 32], data: &[u8]) -> Result<[u8; 32], PqcError> {
     let hk = HashKey::from(*key);
-    let digest = GenericHash::hash_with_defaults_to_vec::<_, HashKey>(data, Some(&hk))
-        .map_err(|e| PqcError::Crypto(format!("传输层 MAC 计算失败: {e:?}")))?;
-    digest
-        .as_slice()
-        .try_into()
-        .map_err(|_e| PqcError::Crypto("传输层 MAC 长度异常".into()))
+    GenericHash::<32, 32>::hash::<[u8; 32], _, _>(data, Some(&hk))
+        .map_err(|e| PqcError::Crypto(format!("传输层 MAC 计算失败: {e:?}")))
 }
 
 /// 一条连接上的传输密钥 + 方向 + 单调序号 + 连接标识
@@ -192,7 +188,7 @@ pub async fn send<W: tokio::io::AsyncWrite + Unpin + ?Sized>(
 ) -> Result<(), PqcError> {
     let k = Key::from(chan.key);
     let nonce = Nonce::generate();
-    let boxed = DryocSecretBox::encrypt_to_vecbox(data, &nonce, &k);
+    let boxed = DryocSecretBox::encrypt_to_vecbox(data, &nonce, &k)?;
     let ct = boxed.to_vec();
     let frame_len =
         u32::try_from(ct.len()).map_err(|_e| PqcError::Crypto("frame too large".into()))?;
@@ -202,11 +198,17 @@ pub async fn send<W: tokio::io::AsyncWrite + Unpin + ?Sized>(
     nonce_bytes.copy_from_slice(nonce.as_ref());
     let mac = chan.frame_mac(&header, &nonce_bytes, frame_len, &ct)?;
 
-    writer.write_all(&header).await?;
-    writer.write_all(nonce.as_ref()).await?;
-    writer.write_all(&frame_len.to_le_bytes()).await?;
-    writer.write_all(&ct).await?;
-    writer.write_all(&mac).await?;
+    // 整帧在本地拼好后一次写出：逐段 write_all 会让小帧被 Nagle/延迟确认切成多个
+    // TCP 段，拼成一次写则一帧只产生一次 write 调用（512 KiB 文件分块也只分配一次）。
+    // 字节顺序与逐段写完全相同：[header][nonce][len][ct][mac]。
+    let mut frame = Vec::with_capacity(HEADER_LEN + 24 + 4 + ct.len() + MAC_LEN);
+    frame.extend_from_slice(&header);
+    frame.extend_from_slice(&nonce_bytes);
+    frame.extend_from_slice(&frame_len.to_le_bytes());
+    frame.extend_from_slice(&ct);
+    frame.extend_from_slice(&mac);
+
+    writer.write_all(&frame).await?;
     chan.send_seq.store(seq.wrapping_add(1), Ordering::SeqCst);
     Ok(())
 }
@@ -464,5 +466,117 @@ mod tests {
             .await
             .expect_err("oversized frame must be rejected");
         assert!(err.to_string().contains("超过上限"), "unexpected: {err}");
+    }
+
+    /// 记录每次 write 的写入器：用来断言「一帧只发一次」。
+    #[derive(Default)]
+    struct RecordingWriter {
+        writes: Vec<Vec<u8>>,
+        flushes: usize,
+    }
+
+    impl tokio::io::AsyncWrite for RecordingWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.writes.push(buf.to_vec());
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.flushes += 1;
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// 一帧必须只写一次，且字节布局与逐段写时逐字节相同：
+    /// [magic:2][ver:1][dir:1][seq:8][chan:16][nonce:24][len:4][ct][mac:32]，
+    /// MAC 覆盖 header|nonce|len(LE)|ct。
+    #[tokio::test]
+    async fn frame_is_written_once_and_bytes_match_the_wire_layout() {
+        let (client, server) = pair();
+        let payload = b"one segment per frame".to_vec();
+        let mut sink = RecordingWriter::default();
+        send(&mut sink, &client, &payload).await.expect("send frame");
+
+        assert_eq!(sink.writes.len(), 1, "一帧必须只调用一次 write");
+        assert_eq!(sink.flushes, 0, "send 不应额外 flush");
+
+        let frame = &sink.writes[0];
+        assert_eq!(&frame[0..2], &FRAME_MAGIC);
+        assert_eq!(frame[2], FRAME_VERSION);
+        assert_eq!(frame[3], DIR_C2S);
+        assert_eq!(u64::from_be_bytes(frame[4..12].try_into().unwrap()), 0);
+        assert_eq!(&frame[12..28], &client.channel_id());
+
+        let nonce: [u8; 24] = frame[HEADER_LEN..HEADER_LEN + 24].try_into().unwrap();
+        let len_off = HEADER_LEN + 24;
+        let raw_len: [u8; 4] = frame[len_off..len_off + 4].try_into().unwrap();
+        let ct_len = usize::try_from(u32::from_le_bytes(raw_len)).unwrap();
+        let ct = &frame[len_off + 4..len_off + 4 + ct_len];
+        let mac = &frame[len_off + 4 + ct_len..];
+        assert_eq!(mac.len(), MAC_LEN, "帧尾必须是 32 字节 MAC");
+        assert_eq!(frame.len(), HEADER_LEN + 24 + 4 + ct_len + MAC_LEN);
+
+        // MAC 与旧实现同一算法、同一覆盖范围（header|nonce|len|ct）
+        let expected_mac = client
+            .frame_mac(&frame[..HEADER_LEN], &nonce, u32::from_le_bytes(raw_len), ct)
+            .expect("mac");
+        assert_eq!(mac, expected_mac.as_slice());
+
+        // 接收端按同一格式逐段解析必须能解开同一份字节
+        let mut reader = frame.as_slice();
+        assert_eq!(
+            recv(&mut reader, &server).await.expect("server recv"),
+            payload
+        );
+        assert_eq!(client.next_send_seq(), 1);
+    }
+
+    /// 512 KiB 文件分块（真实 file-chunk 尺寸）同样一帧一次写出，recv 能完整读回。
+    #[tokio::test]
+    async fn large_chunk_frame_is_written_once() {
+        let (client, server) = pair();
+        let payload = vec![0xA5u8; 512 * 1024];
+        let mut sink = RecordingWriter::default();
+        send(&mut sink, &client, &payload)
+            .await
+            .expect("send large frame");
+        assert_eq!(sink.writes.len(), 1, "512 KiB 分块也必须只写一次");
+        assert!(sink.writes[0].len() >= payload.len());
+        let mut reader = sink.writes[0].as_slice();
+        assert_eq!(
+            recv(&mut reader, &server).await.expect("recv large frame"),
+            payload
+        );
+    }
+
+    /// 真流上（tokio duplex）：一帧一次写，对端 recv 一次读完整帧。
+    #[tokio::test]
+    async fn frame_survives_a_real_stream_with_a_single_write() {
+        let (client, server) = pair();
+        let payload = vec![0x3Cu8; 4096];
+        let (mut near, mut far) = tokio::io::duplex(128 * 1024);
+        let to_send = payload.clone();
+        let writer = tokio::spawn(async move {
+            send(&mut near, &client, &to_send)
+                .await
+                .expect("send over duplex");
+        });
+        let got = recv(&mut far, &server).await.expect("recv over duplex");
+        writer.await.expect("writer task");
+        assert_eq!(got, payload);
     }
 }

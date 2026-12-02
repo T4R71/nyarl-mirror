@@ -1,0 +1,483 @@
+//! Shared TLS listener for durable rooms and the legacy live protocol.
+mod admission;
+mod durable;
+pub use durable::saved_rooms;
+pub(crate) fn forget_local(id: &str)->Result<()> {durable::forget_local(id)}
+#[cfg(not(target_os="android"))]
+pub(crate) fn saved_address(id:&str)->Result<String>{durable::address_for_room(id)}
+#[cfg(target_os="android")]
+pub(crate) use durable::configure as configure_rooms;
+pub(crate) fn address_for_invite(s:&str)->Result<String>{durable::invite_address(s).map_err(|_| if admission::Invite::decode(s).is_ok(){"这是旧版临时群的邀请码，请群主创建新版房间并重新邀请。".into()}else{"邀请码无效，请粘贴完整内容。".into()})}
+mod attachment;
+pub(crate) use attachment::{Attachment, FILE_LIMIT};
+mod group;
+mod terminal;
+pub(crate) use group::MAX_TEXT;
+#[cfg(not(target_os = "android"))]
+pub use terminal::run_client;
+pub(crate) use terminal::{run_session, BoardEvent, BoardInput};
+
+use crate::network::{
+    endpoint::{parse_host_port, AsyncStream},
+    tls::{self, connect_tls_pinned_set, FingerprintSet},
+};
+#[cfg(not(target_os = "android"))]
+use crate::network::tor;
+use rand::RngCore as _;
+use std::time::Duration;
+#[cfg(not(target_os = "android"))]
+use std::{net::{Ipv4Addr, SocketAddr}, sync::Arc};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
+    time::timeout,
+};
+
+#[cfg(not(target_os = "android"))]
+use tokio::sync::{broadcast, Semaphore};
+
+const CELL: usize = 32768;
+const SLOTS: usize = 8;
+#[cfg(not(target_os = "android"))]
+const PUBLICATION_GAP: Duration = Duration::from_millis(125);
+const LIMIT: Duration = Duration::from_secs(30);
+const MAGIC: &[u8; 4] = b"NYB2";
+const DATA: u8 = 1;
+const ACK: u8 = 2;
+
+#[cfg(not(target_os = "android"))]
+struct Publication {
+    origin: u64,
+    data: Vec<u8>,
+    ack: [u8; 33],
+}
+
+enum Frame {
+    Data(Vec<u8>),
+    Ack([u8; 32]),
+}
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+type Result<T> = std::result::Result<T, Error>;
+
+fn noise(len: usize) -> Vec<u8> {
+    let mut bytes = vec![0; len];
+    rand::rng().fill_bytes(&mut bytes);
+    bytes
+}
+
+#[cfg(not(target_os = "android"))]
+pub async fn serve(port: u16) -> std::result::Result<(), String> {
+    serve_at(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await
+}
+
+#[cfg(not(target_os = "android"))]
+pub async fn serve_at(bind: SocketAddr) -> std::result::Result<(), String> {
+    let listener = tokio::net::TcpListener::bind(bind)
+        .await
+        .map_err(|e| format!("监听 {bind} 失败：{e}"))?;
+    let root = crate::brand::data_root().join("board-relay");
+    let identity = crate::network::tls::TlsCertIdentity::load_or_generate(
+        root.join("cert.der"),
+        root.join("key.der"),
+        vec!["localhost".to_owned()],
+        crate::network::tls::FingerprintAlgorithm::Sha256,
+    )
+    .map_err(|e| format!("中继 TLS 身份初始化失败：{e}"))?;
+    let identity = Arc::new(identity);
+    let hub=durable::server::Hub::open(root.join("rooms-v6")).map_err(|e|e.to_string())?;
+    println!(
+        "NYB3 {}  TLS SHA-256 {}",
+        listener.local_addr().map_err(|e| e.to_string())?,
+        hex::encode(identity.fingerprint())
+    );
+    serve_on(listener, identity,hub).await
+}
+
+#[cfg(not(target_os = "android"))]
+async fn serve_on(
+    listener: tokio::net::TcpListener,
+    identity: Arc<crate::network::tls::TlsCertIdentity>,
+    hub: Arc<durable::server::Hub>,
+) -> std::result::Result<(), String> {
+    let (bus, _) = broadcast::channel::<Arc<Publication>>(64);
+    let capacity = Arc::new(Semaphore::new(64));
+    let live_capacity=Arc::new(Semaphore::new(SLOTS));
+    let mut cleanup=tokio::time::interval(Duration::from_secs(15));
+    // H13：长轮询等待者压满连接许可时按登记先后驱逐，正常空闲不踢（阈值判断在 Hub 内）。
+    let mut evict=tokio::time::interval(Duration::from_secs(2));
+    let mut id = 0u64;
+    let mut accept_failures = 0u32;
+    loop {
+        let accepted = tokio::select!{
+            a=listener.accept()=>a,
+            _=cleanup.tick()=>{let h=hub.clone();if !matches!(tokio::task::spawn_blocking(move||h.sweep()).await,Ok(Ok(()))){eprintln!("暂存清理失败，将自动重试");}continue;}
+            _=evict.tick()=>{hub.evict_waiters();continue;}
+        };
+        // 一次 accept 错误（对端在 accept 之前就发了 RST 之类）只丢这一条连接。
+        let Some((socket, _)) = accept_outcome(accepted) else {
+            accept_failures = accept_failures.saturating_add(1);
+            if accept_failures >= 1 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            continue;
+        };
+        accept_failures = 0;
+        let Ok(permit) = capacity.clone().try_acquire_owned() else {
+            continue;
+        };
+        id = id.checked_add(1).ok_or("connection counter exhausted")?;
+        let identity = identity.clone();
+        let bus = bus.clone();let hub=hub.clone();let live_capacity=live_capacity.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = relay_session(socket, &identity, bus, id,hub,live_capacity).await;
+        });
+    }
+}
+
+/// accept 的结果：成功就放行这条连接，失败只记一行诊断并跳过本次。
+///
+/// 判据只有一条——**失败不能终止监听循环**：Windows 上一个客户端被强行结束、
+/// 在 accept 之前发了 RST，accept 就会返回错误；若此时退出，任何人都能一条连接打死中继。
+#[cfg(not(target_os = "android"))]
+fn accept_outcome(
+    result: std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)>,
+) -> Option<(tokio::net::TcpStream, std::net::SocketAddr)> {
+    match result {
+        Ok(accepted) => Some(accepted),
+        Err(error) => {
+            eprintln!("中继接受连接失败，已跳过这一条并继续监听：{error}");
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+async fn relay_session(
+    socket: tokio::net::TcpStream,
+    identity: &crate::network::tls::TlsCertIdentity,
+    bus: broadcast::Sender<Arc<Publication>>,
+    id: u64, hub:Arc<durable::server::Hub>, live_capacity:Arc<Semaphore>,
+) -> Result<()> {
+    socket.set_nodelay(true)?;
+    let mut stream = timeout(LIMIT, tls::accept_relay_tls(socket, identity)).await??;
+    let mut magic = [0; 4];
+    timeout(LIMIT, stream.read_exact(&mut magic)).await??;
+    if &magic==durable::MAGIC {return durable::server::serve(&mut stream,hub).await;}
+    if &magic != MAGIC {
+        return Err("中继协议版本不匹配".into());
+    }
+    // Subscribe before saying ready. A late connection never sees a retained publication.
+    let mut incoming = bus.subscribe();
+    write_frame(&mut stream, MAGIC).await?;
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    // 防的是「8 条静默连接把全局 live 槽全占住」：说对 MAGIC 不需要任何认证，槽位
+    // 改为第一次真的发数据时才占，未发言的连接不再占位（仍照旧转发广播给它）。
+    let mut live: Option<tokio::sync::OwnedSemaphorePermit> = None;
+    let publish = async {
+        loop {
+            let mut data = vec![0u8; CELL + 1];
+            data[0] = DATA;
+            reader.read_exact(&mut data[1..2]).await?;
+            if live.is_none() {
+                live = Some(live_capacity.clone().try_acquire_owned()?);
+            }
+            timeout(LIMIT, reader.read_exact(&mut data[2..])).await??;
+            let mut ack = [ACK; 33];
+            ack[1..].copy_from_slice(&group::fingerprint(&data[1..]));
+            bus.send(Arc::new(Publication {
+                origin: id,
+                data,
+                ack,
+            }))
+            .map_err(|_| "中继连接已关闭")?;
+            tokio::time::sleep(PUBLICATION_GAP).await;
+        }
+    };
+    let forward = async {
+        loop {
+            // A lagged receiver disconnects rather than silently skipping membership changes.
+            let publication = incoming.recv().await?;
+            let bytes = if publication.origin == id {
+                publication.ack.as_slice()
+            } else {
+                &publication.data
+            };
+            write_frame(&mut writer, bytes).await?;
+        }
+    };
+    tokio::select! { result = publish => result, result = forward => result }
+}
+
+pub struct RelayEndpoint<'a> {
+    host: &'a str,
+    port: u16,
+    via_tor: bool,
+}
+
+impl<'a> RelayEndpoint<'a> {
+    pub fn parse(address: &'a str) -> std::result::Result<Self, String> {
+        let (host, port) = parse_host_port(address)?;
+        let host = host.strip_suffix('.').unwrap_or(host);
+        if host.ends_with('.') || rustls::pki_types::ServerName::try_from(host).is_err() {
+            return Err("中继地址须为 IP 或域名，可附端口".into());
+        }
+        let (name, suffix) = host.rsplit_once('.').unwrap_or(("", host));
+        let via_tor = suffix.eq_ignore_ascii_case("onion");
+        if via_tor
+            && (name.len() != 56
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphabetic() || (b'2'..=b'7').contains(&b)))
+        {
+            return Err("无效的 v3 onion 地址".into());
+        }
+        Ok(Self {
+            host,
+            port,
+            via_tor,
+        })
+    }
+
+    pub fn via_tor(&self) -> bool {
+        self.via_tor
+    }
+
+    async fn connect(&self, pins: FingerprintSet) -> Result<Box<dyn AsyncStream>> {self.connect_protocol(pins,MAGIC).await}
+    async fn connect_protocol(&self, pins: FingerprintSet,magic:&[u8;4]) -> Result<Box<dyn AsyncStream>> {
+        timeout(LIMIT, async {
+            let socket: Box<dyn AsyncStream> = if self.via_tor {
+                #[cfg(target_os = "android")]
+                return Err("安卓版目前支持直连中继，请使用直连房间的邀请码".into());
+                #[cfg(not(target_os = "android"))]
+                { Box::new(tor::tor_connect(self.host, self.port).await?) }
+            } else {
+                let connection = tokio::net::TcpStream::connect((self.host, self.port)).await;
+                #[cfg(target_os = "android")]
+                let socket = connection.map_err(|_| "连不上房间服务，请检查网络和服务地址")?;
+                #[cfg(not(target_os = "android"))]
+                let socket = connection?;
+                socket.set_nodelay(true)?;
+                Box::new(socket)
+            };
+            let mut tls = connect_tls_pinned_set(socket, self.host, Some(pins)).await?;
+            tls.write_all(magic).await?;
+            tls.flush().await?;
+            let mut ready = [0; 4];
+            if tls.read_exact(&mut ready).await.is_err() || &ready != magic {
+                return Err("中继未就绪，请确认客户端和中继都已更新且有空余连接".into());
+            }
+            Ok::<Box<dyn AsyncStream>, Error>(Box::new(tls))
+        })
+        .await?
+    }
+}
+
+async fn write_frame(stream: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> Result<()> {
+    timeout(LIMIT, async {
+        stream.write_all(bytes).await?;
+        stream.flush().await
+    })
+    .await??;
+    Ok(())
+}
+
+// Keep this future alive until a whole frame arrives. Idle connections have no read deadline.
+async fn read_frame(stream: &mut (impl AsyncRead + Unpin)) -> Result<Frame> {
+    match stream.read_u8().await? {
+        DATA => {
+            let mut data = vec![0; CELL];
+            timeout(LIMIT, stream.read_exact(&mut data)).await??;
+            Ok(Frame::Data(data))
+        }
+        ACK => {
+            let mut digest = [0; 32];
+            timeout(LIMIT, stream.read_exact(&mut digest)).await??;
+            Ok(Frame::Ack(digest))
+        }
+        _ => Err("无效的中继帧类型".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::tls::TlsCertIdentity;
+
+    #[test]
+    fn board_routes_ips_and_dns_directly_and_reserves_onion_for_tor() {
+        for (address, port) in [
+            ("203.0.113.7:9443", 9443),
+            ("relay.example", 9000),
+            ("[2001:db8::1]:9001", 9001),
+        ] {
+            let relay = RelayEndpoint::parse(address).unwrap();
+            assert!(!relay.via_tor());
+            assert_eq!(relay.port, port);
+        }
+        let onion = format!("{}.ONION.:9000", "a".repeat(56));
+        assert!(RelayEndpoint::parse(&onion).unwrap().via_tor());
+        for invalid in [
+            "bad.onion",
+            "onion.",
+            "bad.onion..:9000",
+            "https://relay.example",
+            "host:0",
+        ] {
+            assert!(RelayEndpoint::parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn passive_subscribers_get_ordered_live_cells_without_sending_or_replaying_history() {
+        let identity =
+            Arc::new(TlsCertIdentity::generate_self_signed(vec!["localhost".into()]).unwrap());
+        let pins = FingerprintSet::new(identity.fingerprint(), None).unwrap();
+        let socket = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = socket.local_addr().unwrap().to_string();
+        let store=tempfile::tempdir().unwrap();
+        let server = tokio::spawn(serve_on(socket, identity,durable::server::Hub::open(store.path().into()).unwrap()));
+        let relay = RelayEndpoint::parse(&address).unwrap();
+        assert!(relay
+            .connect(FingerprintSet::new([1; 32], None).unwrap())
+            .await
+            .is_err());
+        let (a, b) = tokio::join!(relay.connect(pins), relay.connect(pins));
+        let (mut a, mut b) = (a.unwrap(), b.unwrap());
+        let first = noise(CELL);
+        let second = noise(CELL);
+        write_frame(&mut a, &first).await.unwrap();
+        assert!(
+            matches!(read_frame(&mut a).await.unwrap(), Frame::Ack(d) if d == group::fingerprint(&first))
+        );
+        let mut late = relay.connect(pins).await.unwrap();
+        write_frame(&mut a, &second).await.unwrap();
+        assert!(matches!(read_frame(&mut b).await.unwrap(), Frame::Data(d) if d == first));
+        assert!(matches!(read_frame(&mut b).await.unwrap(), Frame::Data(d) if d == second));
+        assert!(matches!(read_frame(&mut late).await.unwrap(), Frame::Data(d) if d == second));
+        assert!(
+            matches!(read_frame(&mut a).await.unwrap(), Frame::Ack(d) if d == group::fingerprint(&second))
+        );
+        assert!(timeout(Duration::from_secs(3), b.read_u8()).await.is_err());
+        server.abort();
+    }
+
+    /// 防回归：说对 MAGIC 但从不发数据的连接不该占住 8 个全局 live 槽。
+    /// 旧实现里第 9 条连接在握手时就失败，现在它照样能发布并拿到确认。
+    #[tokio::test]
+    async fn silent_live_connections_do_not_take_the_eight_publish_slots() {
+        let identity =
+            Arc::new(TlsCertIdentity::generate_self_signed(vec!["localhost".into()]).unwrap());
+        let pins = FingerprintSet::new(identity.fingerprint(), None).unwrap();
+        let socket = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = socket.local_addr().unwrap().to_string();
+        let store = tempfile::tempdir().unwrap();
+        let server = tokio::spawn(serve_on(
+            socket,
+            identity,
+            durable::server::Hub::open(store.path().into()).unwrap(),
+        ));
+        let relay = RelayEndpoint::parse(&address).unwrap();
+        let mut silent = Vec::new();
+        for _ in 0..SLOTS + 2 {
+            silent.push(relay.connect(pins).await.unwrap());
+        }
+        let mut publisher = relay.connect(pins).await.unwrap();
+        let cell = noise(CELL);
+        write_frame(&mut publisher, &cell).await.unwrap();
+        assert!(
+            matches!(read_frame(&mut publisher).await.unwrap(), Frame::Ack(d) if d == group::fingerprint(&cell))
+        );
+        // 静默连接照旧收到广播，只是不再占发布槽。
+        assert!(matches!(read_frame(&mut silent[0]).await.unwrap(), Frame::Data(d) if d == cell));
+        server.abort();
+    }
+
+    /// 防回归：8 个发布槽在连接断开后必须归还。占满后第 9 个发布者被断开，
+    /// 前 8 条一断，新连接又能发布并拿到确认。
+    #[tokio::test]
+    async fn publish_slots_return_after_publishers_disconnect() {
+        let identity =
+            Arc::new(TlsCertIdentity::generate_self_signed(vec!["localhost".into()]).unwrap());
+        let pins = FingerprintSet::new(identity.fingerprint(), None).unwrap();
+        let socket = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = socket.local_addr().unwrap().to_string();
+        let store = tempfile::tempdir().unwrap();
+        let server = tokio::spawn(serve_on(
+            socket,
+            identity,
+            durable::server::Hub::open(store.path().into()).unwrap(),
+        ));
+        let relay = RelayEndpoint::parse(&address).unwrap();
+        let mut publishers = Vec::new();
+        for _ in 0..SLOTS {
+            let mut stream = relay.connect(pins).await.unwrap();
+            let cell = noise(CELL);
+            write_frame(&mut stream, &cell).await.unwrap();
+            assert!(
+                matches!(read_frame(&mut stream).await.unwrap(), Frame::Ack(d) if d == group::fingerprint(&cell))
+            );
+            publishers.push(stream);
+        }
+        // 槽已占满：第 9 个发布者的第一帧被拒，连接随之关闭。
+        let mut ninth = relay.connect(pins).await.unwrap();
+        let _ = write_frame(&mut ninth, &noise(CELL)).await;
+        let closed = timeout(Duration::from_secs(5), read_frame(&mut ninth)).await;
+        assert!(
+            matches!(closed, Ok(Err(_))),
+            "槽满时第 9 个发布者没有被断开（或一直挂着）"
+        );
+        drop(publishers);
+        let mut accepted = false;
+        for _ in 0..10 {
+            let mut stream = relay.connect(pins).await.unwrap();
+            let cell = noise(CELL);
+            if write_frame(&mut stream, &cell).await.is_ok() {
+                if let Ok(Ok(Frame::Ack(d))) =
+                    timeout(Duration::from_secs(5), read_frame(&mut stream)).await
+                {
+                    if d == group::fingerprint(&cell) {
+                        accepted = true;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(accepted, "前 8 个发布者断开后槽位没有归还");
+        server.abort();
+    }
+
+    /// 防回归：accept 出错（对端在 accept 之前就发了 RST）只跳过这一条，不能打死监听循环。
+    #[test]
+    fn accept_outcome_reports_io_errors_without_panicking() {
+        assert!(accept_outcome(Err(std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset
+        )))
+        .is_none());
+        assert!(accept_outcome(Err(std::io::Error::from(
+            std::io::ErrorKind::ConnectionAborted
+        )))
+        .is_none());
+    }
+
+    /// 成功接受到的连接必须原样放行（否则中继把所有人挡在外面）。
+    #[tokio::test]
+    async fn accept_outcome_passes_accepted_connections_through() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move { tokio::net::TcpStream::connect(address).await });
+        let (stream, peer) = accept_outcome(listener.accept().await).expect("成功接受到的连接应被放行");
+        let client = client.await.unwrap().unwrap();
+        assert_eq!(peer, client.local_addr().unwrap());
+        assert_eq!(stream.peer_addr().unwrap(), peer);
+    }
+}

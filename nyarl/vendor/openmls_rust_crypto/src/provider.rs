@@ -7,9 +7,11 @@ use aes_gcm::{
 use chacha20poly1305::ChaCha20Poly1305;
 use ed25519_dalek::Signer;
 use hkdf::Hkdf;
-use hpke::Hpke;
-use hpke_rs_crypto::types as hpke_types;
-use hpke_rs_rust_crypto::HpkeRustCrypto;
+use hpke::{
+    aead::AesGcm128 as HpkeAes128, kdf::HkdfSha256 as HpkeSha256,
+    kem::X25519HkdfSha256 as X25519Kem,
+};
+use hpke::{Deserializable, Kem, OpModeR, OpModeS, Serializable};
 use openmls_traits::{
     crypto::OpenMlsCrypto,
     random::OpenMlsRand,
@@ -17,10 +19,6 @@ use openmls_traits::{
         self, AeadType, Ciphersuite, CryptoError, ExporterSecret, HashType, HpkeAeadType,
         HpkeCiphertext, HpkeConfig, HpkeKdfType, HpkeKemType, HpkeKeyPair, SignatureScheme,
     },
-};
-use p256::{
-    ecdsa::{signature::Verifier, Signature, SigningKey, VerifyingKey},
-    EncodedPoint,
 };
 use rand::{RngCore, SeedableRng};
 use sha2::{Digest, Sha256, Sha384, Sha512};
@@ -50,55 +48,28 @@ impl Default for RustCrypto {
     }
 }
 
-#[inline(always)]
-fn kem_mode(kem: HpkeKemType) -> hpke_types::KemAlgorithm {
-    match kem {
-        HpkeKemType::DhKemP256 => hpke_types::KemAlgorithm::DhKemP256,
-        HpkeKemType::DhKemP384 => hpke_types::KemAlgorithm::DhKemP384,
-        HpkeKemType::DhKemP521 => hpke_types::KemAlgorithm::DhKemP521,
-        HpkeKemType::DhKem25519 => hpke_types::KemAlgorithm::DhKem25519,
-        HpkeKemType::DhKem448 => hpke_types::KemAlgorithm::DhKem448,
-        HpkeKemType::XWingKemDraft6 => {
-            unimplemented!("XWingKemDraft6 is not supported by the RustCrypto provider.")
+fn check_hpke(config: HpkeConfig) -> Result<(), CryptoError> {
+    match config {
+        HpkeConfig(HpkeKemType::DhKem25519, HpkeKdfType::HkdfSha256, HpkeAeadType::AesGcm128) => {
+            Ok(())
         }
+        _ => Err(CryptoError::UnsupportedCiphersuite),
     }
 }
-
-#[inline(always)]
-fn kdf_mode(kdf: HpkeKdfType) -> hpke_types::KdfAlgorithm {
-    match kdf {
-        HpkeKdfType::HkdfSha256 => hpke_types::KdfAlgorithm::HkdfSha256,
-        HpkeKdfType::HkdfSha384 => hpke_types::KdfAlgorithm::HkdfSha384,
-        HpkeKdfType::HkdfSha512 => hpke_types::KdfAlgorithm::HkdfSha512,
-    }
-}
-
-#[inline(always)]
-fn aead_mode(aead: HpkeAeadType) -> hpke_types::AeadAlgorithm {
-    match aead {
-        HpkeAeadType::AesGcm128 => hpke_types::AeadAlgorithm::Aes128Gcm,
-        HpkeAeadType::AesGcm256 => hpke_types::AeadAlgorithm::Aes256Gcm,
-        HpkeAeadType::ChaCha20Poly1305 => hpke_types::AeadAlgorithm::ChaCha20Poly1305,
-        HpkeAeadType::Export => hpke_types::AeadAlgorithm::HpkeExport,
-    }
-}
+type Public = <X25519Kem as Kem>::PublicKey;
+type Private = <X25519Kem as Kem>::PrivateKey;
+type Encapped = <X25519Kem as Kem>::EncappedKey;
 
 impl OpenMlsCrypto for RustCrypto {
     fn supports(&self, ciphersuite: Ciphersuite) -> Result<(), CryptoError> {
         match ciphersuite {
-            Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519
-            | Ciphersuite::MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519
-            | Ciphersuite::MLS_128_DHKEMP256_AES128GCM_SHA256_P256 => Ok(()),
+            Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519 => Ok(()),
             _ => Err(CryptoError::UnsupportedCiphersuite),
         }
     }
 
     fn supported_ciphersuites(&self) -> Vec<Ciphersuite> {
-        vec![
-            Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519,
-            Ciphersuite::MLS_128_DHKEMX25519_CHACHA20POLY1305_SHA256_Ed25519,
-            Ciphersuite::MLS_128_DHKEMP256_AES128GCM_SHA256_P256,
-        ]
+        vec![Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519]
     }
 
     fn hkdf_extract(
@@ -245,16 +216,6 @@ impl OpenMlsCrypto for RustCrypto {
         alg: openmls_traits::types::SignatureScheme,
     ) -> Result<(Vec<u8>, Vec<u8>), openmls_traits::types::CryptoError> {
         match alg {
-            SignatureScheme::ECDSA_SECP256R1_SHA256 => {
-                let mut rng = self
-                    .rng
-                    .write()
-                    .map_err(|_| CryptoError::InsufficientRandomness)?;
-                let k = SigningKey::random(&mut *rng);
-                let pk = k.verifying_key().to_encoded_point(false).as_bytes().into();
-                #[allow(deprecated)]
-                Ok((k.to_bytes().as_slice().into(), pk))
-            }
             SignatureScheme::ED25519 => {
                 let mut rng = self
                     .rng
@@ -276,17 +237,6 @@ impl OpenMlsCrypto for RustCrypto {
         signature: &[u8],
     ) -> Result<(), openmls_traits::types::CryptoError> {
         match alg {
-            SignatureScheme::ECDSA_SECP256R1_SHA256 => {
-                let k = VerifyingKey::from_encoded_point(
-                    &EncodedPoint::from_bytes(pk).map_err(|_| CryptoError::CryptoLibraryError)?,
-                )
-                .map_err(|_| CryptoError::CryptoLibraryError)?;
-                k.verify(
-                    data,
-                    &Signature::from_der(signature).map_err(|_| CryptoError::InvalidSignature)?,
-                )
-                .map_err(|_| CryptoError::InvalidSignature)
-            }
             SignatureScheme::ED25519 => {
                 let k = ed25519_dalek::VerifyingKey::try_from(pk)
                     .map_err(|_| CryptoError::CryptoLibraryError)?;
@@ -309,12 +259,6 @@ impl OpenMlsCrypto for RustCrypto {
         key: &[u8],
     ) -> Result<Vec<u8>, openmls_traits::types::CryptoError> {
         match alg {
-            SignatureScheme::ECDSA_SECP256R1_SHA256 => {
-                let k = SigningKey::from_bytes(key.into())
-                    .map_err(|_| CryptoError::CryptoLibraryError)?;
-                let signature: Signature = k.sign(data);
-                Ok(signature.to_der().to_bytes().into())
-            }
             SignatureScheme::ED25519 => {
                 let k = ed25519_dalek::SigningKey::try_from(key)
                     .map_err(|_| CryptoError::CryptoLibraryError)?;
@@ -333,14 +277,19 @@ impl OpenMlsCrypto for RustCrypto {
         aad: &[u8],
         ptxt: &[u8],
     ) -> Result<types::HpkeCiphertext, CryptoError> {
-        let (kem_output, ciphertext) = hpke_from_config(config)
-            .seal(&pk_r.into(), info, aad, ptxt, None, None, None)
-            .map_err(|e| match e {
-                hpke::HpkeError::InvalidInput => CryptoError::InvalidLength,
-                _ => CryptoError::CryptoLibraryError,
-            })?;
+        check_hpke(config)?;
+        let key = Public::from_bytes(pk_r).map_err(|_| CryptoError::InvalidLength)?;
+        let (enc, ciphertext) = hpke::single_shot_seal::<HpkeAes128, HpkeSha256, X25519Kem, _>(
+            &OpModeS::Base,
+            &key,
+            info,
+            ptxt,
+            aad,
+            &mut rand09::rng(),
+        )
+        .map_err(|_| CryptoError::CryptoLibraryError)?;
         Ok(HpkeCiphertext {
-            kem_output: kem_output.into(),
+            kem_output: enc.to_bytes().as_slice().into(),
             ciphertext: ciphertext.into(),
         })
     }
@@ -353,18 +302,19 @@ impl OpenMlsCrypto for RustCrypto {
         info: &[u8],
         aad: &[u8],
     ) -> Result<Vec<u8>, CryptoError> {
-        hpke_from_config(config)
-            .open(
-                input.kem_output.as_slice(),
-                &sk_r.into(),
-                info,
-                aad,
-                input.ciphertext.as_slice(),
-                None,
-                None,
-                None,
-            )
-            .map_err(|_| CryptoError::HpkeDecryptionError)
+        check_hpke(config)?;
+        let sk = Private::from_bytes(sk_r).map_err(|_| CryptoError::InvalidLength)?;
+        let enc = Encapped::from_bytes(input.kem_output.as_slice())
+            .map_err(|_| CryptoError::InvalidLength)?;
+        hpke::single_shot_open::<HpkeAes128, HpkeSha256, X25519Kem>(
+            &OpModeR::Base,
+            &sk,
+            &enc,
+            info,
+            input.ciphertext.as_slice(),
+            aad,
+        )
+        .map_err(|_| CryptoError::HpkeDecryptionError)
     }
 
     fn hpke_setup_sender_and_export(
@@ -375,13 +325,19 @@ impl OpenMlsCrypto for RustCrypto {
         exporter_context: &[u8],
         exporter_length: usize,
     ) -> Result<(Vec<u8>, ExporterSecret), CryptoError> {
-        let (kem_output, context) = hpke_from_config(config)
-            .setup_sender(&pk_r.into(), info, None, None, None)
-            .map_err(|_| CryptoError::SenderSetupError)?;
-        let exported_secret = context
-            .export(exporter_context, exporter_length)
+        check_hpke(config)?;
+        let key = Public::from_bytes(pk_r).map_err(|_| CryptoError::InvalidLength)?;
+        let (enc, ctx) = hpke::setup_sender::<HpkeAes128, HpkeSha256, X25519Kem, _>(
+            &OpModeS::Base,
+            &key,
+            info,
+            &mut rand09::rng(),
+        )
+        .map_err(|_| CryptoError::SenderSetupError)?;
+        let mut out = vec![0; exporter_length];
+        ctx.export(exporter_context, &mut out)
             .map_err(|_| CryptoError::ExporterError)?;
-        Ok((kem_output, exported_secret.into()))
+        Ok((enc.to_bytes().to_vec(), out.into()))
     }
 
     fn hpke_setup_receiver_and_export(
@@ -393,13 +349,20 @@ impl OpenMlsCrypto for RustCrypto {
         exporter_context: &[u8],
         exporter_length: usize,
     ) -> Result<ExporterSecret, CryptoError> {
-        let context = hpke_from_config(config)
-            .setup_receiver(enc, &sk_r.into(), info, None, None, None)
-            .map_err(|_| CryptoError::ReceiverSetupError)?;
-        let exported_secret = context
-            .export(exporter_context, exporter_length)
+        check_hpke(config)?;
+        let sk = Private::from_bytes(sk_r).map_err(|_| CryptoError::InvalidLength)?;
+        let enc = Encapped::from_bytes(enc).map_err(|_| CryptoError::InvalidLength)?;
+        let ctx = hpke::setup_receiver::<HpkeAes128, HpkeSha256, X25519Kem>(
+            &OpModeR::Base,
+            &sk,
+            &enc,
+            info,
+        )
+        .map_err(|_| CryptoError::ReceiverSetupError)?;
+        let mut out = vec![0; exporter_length];
+        ctx.export(exporter_context, &mut out)
             .map_err(|_| CryptoError::ExporterError)?;
-        Ok(exported_secret.into())
+        Ok(out.into())
     }
 
     fn derive_hpke_keypair(
@@ -407,27 +370,13 @@ impl OpenMlsCrypto for RustCrypto {
         config: HpkeConfig,
         ikm: &[u8],
     ) -> Result<types::HpkeKeyPair, CryptoError> {
-        let kp = hpke_from_config(config)
-            .derive_key_pair(ikm)
-            .map_err(|e| match e {
-                hpke::HpkeError::InvalidInput => CryptoError::InvalidLength,
-                _ => CryptoError::CryptoLibraryError,
-            })?
-            .into_keys();
+        check_hpke(config)?;
+        let (sk, pk) = X25519Kem::derive_keypair(ikm);
         Ok(HpkeKeyPair {
-            private: kp.0.as_slice().into(),
-            public: kp.1.as_slice().into(),
+            private: sk.to_bytes().as_slice().into(),
+            public: pk.to_bytes().as_slice().into(),
         })
     }
-}
-
-fn hpke_from_config(config: HpkeConfig) -> Hpke<HpkeRustCrypto> {
-    Hpke::<HpkeRustCrypto>::new(
-        hpke::Mode::Base,
-        kem_mode(config.0),
-        kdf_mode(config.1),
-        aead_mode(config.2),
-    )
 }
 
 impl OpenMlsRand for RustCrypto {
