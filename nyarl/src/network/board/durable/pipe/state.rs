@@ -30,6 +30,8 @@ const STALE: u64 = 7 * 24 * 60 * 60;
 const SEAL_LABEL: &[u8] = b"nyb4/sidecar";
 /// 重名时试到第几个后缀。
 const MAX_SUFFIX: u32 = 1000;
+/// 跨卷兜底复制用的缓冲：64 KiB 一块，整份不进内存。
+const COPY_BUF: usize = 64 * 1024;
 
 /// sidecar 的状态列（设计 §3.1）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -389,7 +391,8 @@ impl Resumable {
 }
 
 /// 清过期残留（设计 §3.2）：`root` 下每个 `*.parts` 目录里，7 天没动过的 sidecar 连同它的 .part
-/// 一起删掉；没有 sidecar 的 .part 按自己的修改时间同样留 7 天。
+/// 一起删掉；没有 sidecar 的 .part 按自己的修改时间同样留 7 天；终检失败留下的 `.bad` 副本
+/// 不是续传点，同样只留一周。
 ///
 /// sweep 拿不到设备私钥（它不在参数里），所以用「最后一次改动」代替卡片 expires 判定过期：
 /// paused / done / failed_root 三种残留都会在 7 天无进展后清掉。单条删不掉（被别的进程占着）
@@ -413,11 +416,13 @@ fn sweep_dir(dir: &Path, now: u64) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     let mut parts: Vec<PathBuf> = Vec::new();
     let mut sidecars: Vec<PathBuf> = Vec::new();
+    let mut bads: Vec<PathBuf> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         match path.extension().and_then(|ext| ext.to_str()) {
             Some("part") => parts.push(path),
             Some("json") => sidecars.push(path),
+            Some("bad") => bads.push(path),
             _ => {}
         }
     }
@@ -435,6 +440,12 @@ fn sweep_dir(dir: &Path, now: u64) {
             let _ = fs::remove_file(part);
         }
     }
+    // 终检失败的副本（`<name>.bad`）只留一周：它是给人留的现场，不是续传点，过期照删。
+    for bad in &bads {
+        if stale(bad, now) {
+            let _ = fs::remove_file(bad);
+        }
+    }
 }
 
 /// 文件是否已经 7 天没动过；读不到修改时间就当「刚动过」，不清它。
@@ -447,27 +458,74 @@ fn stale(path: &Path, now: u64) -> bool {
 
 /// 把 .part 挪到 `dir/name`，不覆盖已有文件：重名就 `<stem>.1.<ext>`、`.2`……
 ///
-/// 先试硬链接（同一文件系统上原子且不覆盖），跨卷不支持硬链接时退到「查一次存在再改名」。
+/// 先试硬链接（同一文件系统上原子，目标已存在即失败）；跨卷不支持硬链接时走复制退路。
+/// 两条路都以「目标已存在就失败」为准，所以没有「先查一次存在、再写」的那个窗口。
 fn place(part: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
+    place_with(part, dir, name, |part, candidate| fs::hard_link(part, candidate))
+}
+
+/// [`place`] 的本体。`link` 只是把「硬链接」这一步留成可替换的口子：单测拿它模拟跨卷
+/// （让硬链接必然失败）来验证复制退路，正常调用永远传 [`fs::hard_link`]。
+fn place_with(
+    part: &Path,
+    dir: &Path,
+    name: &str,
+    link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<PathBuf> {
     for round in 1..=MAX_SUFFIX {
         let candidate = if round == 1 { dir.join(name) } else { dir.join(suffixed(name, round - 1)) };
-        if candidate.exists() {
-            continue;
-        }
-        match fs::hard_link(part, &candidate) {
+        match link(part, &candidate) {
             Ok(()) => {
                 fs::remove_file(part)?;
                 return Ok(candidate);
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => {
-                if !candidate.exists() && fs::rename(part, &candidate).is_ok() {
+                // 跨卷、或文件系统不给硬链接：改用 create_new 建目标再复制，同样不覆盖。
+                if copy_into_new(part, &candidate)? {
+                    fs::remove_file(part)?;
                     return Ok(candidate);
                 }
             }
         }
     }
     Err(format!("目标目录里同名文件太多：{name}").into())
+}
+
+/// 跨卷落盘的退路：`create_new` 打开目标（已存在就失败，所以绝不覆盖用户文件），把 .part
+/// 流式拷进去（COPY_BUF 一块）、sync_all、关文件。失败留下的半截文件删掉再报错。
+/// 返回 `Ok(false)` 表示目标已存在，由调用方换名重试。
+fn copy_into_new(part: &Path, candidate: &Path) -> Result<bool> {
+    let mut target = match fs::OpenOptions::new().write(true).create_new(true).open(candidate) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(error) => return Err(format!("建不了目标文件：{error}").into()),
+    };
+    let copied = stream_copy(part, &mut target).and_then(|()| {
+        target.sync_all().map_err(|error| format!("目标文件落盘失败：{error}"))?;
+        Ok(())
+    });
+    drop(target);
+    if let Err(error) = copied {
+        // 半截文件不能当成品留着：删掉再报错，不然用户会以为下完的是一份残缺文件。
+        let _ = fs::remove_file(candidate);
+        return Err(error);
+    }
+    Ok(true)
+}
+
+/// 把 `part` 整份拷进 `target`。
+fn stream_copy(part: &Path, target: &mut fs::File) -> Result<()> {
+    let mut source = fs::File::open(part).map_err(|error| format!("读不了续传文件：{error}"))?;
+    let mut buf = vec![0u8; COPY_BUF];
+    loop {
+        let read = match source.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(read) => read,
+            Err(error) => return Err(format!("读续传文件失败：{error}").into()),
+        };
+        target.write_all(&buf[..read]).map_err(|error| format!("写目标文件失败：{error}"))?;
+    }
 }
 
 /// `报告.pdf` + 2 -> `报告.2.pdf`；没有扩展名就是 `报告.2`。
@@ -747,5 +805,46 @@ mod tests {
         let again = Resumable::open(temp.path(), &card, &room(), &seed(), &DEVICE).unwrap();
         assert_eq!(again.side.state, Phase::Removed);
         let _ = data;
+    }
+
+    /// N20：跨卷退路（硬链接失败 -> create_new + 复制）同样不覆盖同名文件，.part 走后不留。
+    #[test]
+    fn place_copy_fallback_never_clobbers() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("下载");
+        fs::create_dir(&target).unwrap();
+        let data = sample(200_000);
+        // 模拟跨卷：硬链接一定失败，落盘只能走 create_new + 复制。
+        let cross = |_: &Path, _: &Path| Err(std::io::Error::other("跨卷：不支持硬链接"));
+        // 目标已存在：退路换名，原文件一个字节都不能动。
+        fs::write(target.join("报告.bin"), b"previous").unwrap();
+        let part = temp.path().join("a.part");
+        fs::write(&part, &data).unwrap();
+        let placed = place_with(&part, &target, "报告.bin", cross).unwrap();
+        assert_eq!(placed.file_name().unwrap().to_str().unwrap(), "报告.1.bin");
+        assert_eq!(fs::read(&placed).unwrap(), data, "复制退路落盘的字节要与 .part 一致");
+        assert_eq!(fs::read(target.join("报告.bin")).unwrap(), b"previous", "原有文件不能被覆盖");
+        assert!(!part.exists(), "落盘后 .part 要删掉");
+        // 目标不存在：直接落到本名。
+        let part = temp.path().join("b.part");
+        fs::write(&part, &data).unwrap();
+        let again = place_with(&part, &target, "另一份.bin", cross).unwrap();
+        assert_eq!(again.file_name().unwrap().to_str().unwrap(), "另一份.bin");
+        assert_eq!(fs::read(&again).unwrap(), data);
+        assert!(!part.exists());
+    }
+
+    /// N13：终检失败的 .bad 副本只留一周，sweep 连它一起清；一周之内的留着。
+    #[test]
+    fn sweep_drops_stale_bad_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = sample(CHUNK_64K as usize * 2);
+        let (_manifest, _card, store) = setup(temp.path(), &data, 2);
+        let bad = store.mark_bad().unwrap();
+        sweep(temp.path(), now()).unwrap();
+        assert!(bad.exists(), "一周内的 .bad 是现场，不能清");
+        backdate(&bad, 8 * 24 * 60 * 60);
+        sweep(temp.path(), now()).unwrap();
+        assert!(!bad.exists(), "过期的 .bad 要清掉");
     }
 }

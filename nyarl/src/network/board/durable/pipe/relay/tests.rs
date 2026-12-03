@@ -284,6 +284,43 @@ async fn sweep_drops_expired_pending() {
     assert_eq!(registry.room_usage(&ROOM).waiting, 0);
 }
 
+/// N12：房间收场后记账条目留到 24 h 才清；还在等配对的房间不清。
+#[tokio::test]
+async fn sweep_drops_idle_room_ledger_but_keeps_waiting_room() {
+    let (mut seed, mut puller, registry, _hub, _dir, transfer) = wired(Limits::default()).await;
+    let data = data_frame(transfer, &vec![1u8; 1024]);
+    seed.write_all(&data).await.unwrap();
+    let mut got = vec![0u8; data.len()];
+    puller.read_exact(&mut got).await.unwrap();
+    drop((seed, puller));
+    for _ in 0..100 {
+        if registry.slots() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(registry.slots(), 0);
+    assert_eq!(registry.rooms(), 1, "跑过数据的房间要留账，24 h 窗口内还算配额");
+    // 24 h 还没到：条目留着。
+    registry.sweep(now() + ROOM_IDLE_SECS - 60);
+    assert_eq!(registry.rooms(), 1, "24 h 之内不能清");
+    // 过了 24 h：没有 slot、也不再有新记账，整条清掉。
+    registry.sweep(now() + ROOM_IDLE_SECS + 60);
+    assert_eq!(registry.rooms(), 0, "空房间的记账条目要清掉");
+    // 还在等配对的房间：账目是空的，但 slot 还在，sweep 不能动它。
+    let (seed_id, puller_id) = ([0xC0u8; 32], [0xC1u8; 32]);
+    let key = PairKey { room: ROOM, cid: [0x21u8; 32], seed: seed_id, puller: puller_id };
+    assert!(matches!(registry.place(key, puller_id, ROLE_PULLER), Place::Wait { .. }));
+    assert_eq!(registry.rooms(), 1);
+    registry.sweep(now());
+    assert_eq!(registry.slots(), 1, "挂起项还在");
+    assert_eq!(registry.rooms(), 1, "还在等配对的房间不能被清");
+    // 挂起项自己过期之后（远没到 24 h）：空账目跟着它一起清。
+    registry.sweep(now() + PAIR_TTL_SECS + 1);
+    assert_eq!(registry.slots(), 0);
+    assert_eq!(registry.rooms(), 0, "空账目随挂起项一起清");
+}
+
 /// H3：配额只数已配对的传输。五个拉取方先各挂一条等待（键互不相同），四个种子逐条到达后
 /// 房间已经跑满 4 条；第五个种子到达仍然必须与自己的 puller 配对（它是已等待键的第二侧，
 /// 不再按新传输拒绝），而真正的新传输才回 REJECT_BUSY。

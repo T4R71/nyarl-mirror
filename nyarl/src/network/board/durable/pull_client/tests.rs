@@ -42,6 +42,11 @@
         }
     }
 
+    /// 同一个 req，但指向本机这颗种子：会走到回 acc 与起种子任务那一步。
+    fn toward_me() -> PullRequest {
+        PullRequest { seed: id_hex(&ME), ..req() }
+    }
+
     /// 会话参数：地址故意留空，`RelayEndpoint::parse` 立刻失败，不起任何网络动作。
     fn fake_net() -> Net {
         Net {
@@ -544,6 +549,36 @@
         assert!(pulls.jobs.contains_key(&(CID, Role::Seed, second)));
         pulls.close();
         assert!(pulls.jobs.is_empty());
+    }
+
+    /// N21：同一拉取方的种子任务还没结束，重复的 req 既不回 acc、也不重起；结束了才替换。
+    #[tokio::test]
+    async fn duplicate_req_keeps_the_running_seed_job() {
+        let path = temp_file("a.bin", &[1u8; 16]);
+        let (mut pulls, _inbox) = Pulls::new(ME);
+        pulls.net = Some(fake_net());
+        pulls.mine.insert(CID, Owned { path: path.clone(), name: "a.bin".into(), seed: ME });
+        // 一条不会自己结束的任务，代表「上一趟连接还在传」。
+        pulls.jobs.insert((CID, Role::Seed, OTHER), tokio::spawn(std::future::pending::<()>()));
+        let mut posted = 0usize;
+        pulls.on_msg(OTHER, Msg::Req(toward_me()), &mut |_| {
+            posted += 1;
+            Ok(())
+        });
+        assert_eq!(posted, 0, "旧任务还活着就不能回 acc");
+        assert!(!pulls.jobs.get(&(CID, Role::Seed, OTHER)).unwrap().is_finished());
+        // 旧任务已经结束：这时才允许替换，acc 也照发。
+        pulls.jobs.insert((CID, Role::Seed, OTHER), tokio::spawn(async {}));
+        tokio::task::yield_now().await;
+        assert!(pulls.jobs.get(&(CID, Role::Seed, OTHER)).unwrap().is_finished(), "替身任务应当已结束");
+        pulls.on_msg(OTHER, Msg::Req(toward_me()), &mut |_| {
+            posted += 1;
+            Ok(())
+        });
+        assert_eq!(posted, 1, "旧任务结束后要回 acc");
+        assert_eq!(pulls.jobs.len(), 1, "同一个拉取方只留一条种子任务");
+        pulls.close();
+        std::fs::remove_file(&path).ok();
     }
 
     /// M3：重试按卡片 seeds 顺序换下一颗种子，不再死钉第一颗。

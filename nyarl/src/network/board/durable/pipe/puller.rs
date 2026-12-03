@@ -257,7 +257,7 @@ impl Puller {
                 PAIRED => continue,
                 REJECT => {
                     let code = reject_parse(&frame)?;
-                    return Ok(Flow::Stop(reject_outcome(code)));
+                    return self.rejected(code, None).map(Flow::Stop);
                 }
                 ABORT => {
                     let (code, msg) = abort_parse(&frame)?;
@@ -297,7 +297,7 @@ impl Puller {
                 PAIRED => continue,
                 REJECT => {
                     let code = reject_parse(&frame)?;
-                    return Ok(Flow::Stop(reject_outcome(code)));
+                    return self.rejected(code, None).map(Flow::Stop);
                 }
                 ABORT => {
                     let (code, msg) = abort_parse(&frame)?;
@@ -338,7 +338,7 @@ impl Puller {
                     }
                     REJECT => {
                         let code = reject_parse(&frame)?;
-                        return Ok(Flow::Stop(reject_outcome(code)));
+                        return self.rejected(code, Some(store)).map(Flow::Stop);
                     }
                     _ => {
                         if !heartbeat(pipe, &frame).await? {
@@ -376,6 +376,33 @@ impl Puller {
             reason: format!("清单验收不通过：{reason}"),
             retry: true,
         }))
+    }
+
+    /// REJECT 收场：removed 要落 removed 状态（清 .part、留 sidecar，设计 §5），其余码原样交回。
+    ///
+    /// `store` 为 None 表示续传点还没打开（准入/握手阶段就被拒）：那时单独开一份，只为了清掉
+    /// 上一趟留下的 .part 并把 sidecar 标成 removed —— 被移出房间之后再续传没有意义。
+    fn rejected(&self, code: u8, store: Option<&mut state::Resumable>) -> Result<Outcome> {
+        let outcome = reject_outcome(code);
+        if !matches!(outcome, Outcome::Removed) {
+            return Ok(outcome);
+        }
+        match store {
+            Some(store) => store.mark_removed()?,
+            None => {
+                let room = id_hex(&self.room);
+                let device = self.device.to_bytes();
+                let mut fresh = state::Resumable::open(
+                    &self.root,
+                    &self.card,
+                    &room,
+                    &id_hex(&self.seed),
+                    &device,
+                )?;
+                fresh.mark_removed()?;
+            }
+        }
+        Ok(outcome)
     }
 
     /// 顺序收片：请求一片、验一片、写一片、落一次 sidecar；每 32 片回一个 ACK（设计 §2.3）。
@@ -438,7 +465,7 @@ impl Puller {
                     }
                     REJECT => {
                         let code = reject_parse(&frame)?;
-                        return Ok(Flow::Stop(reject_outcome(code)));
+                        return self.rejected(code, Some(store)).map(Flow::Stop);
                     }
                     DONE => {
                         let (ok, code) = done_parse(&frame)?;
@@ -543,7 +570,12 @@ fn reject_outcome(code: u8) -> Outcome {
             reason: "种子报告源已变".into(),
             retry: true,
         },
-        REJECT_PERMISSION => Outcome::Failed { reason: "种子拒绝：没有权限".into() },
+        // 被移出房间：与 ABORT_REMOVED 同一条路 —— 清掉 .part、留 removed 的 sidecar、不再重试。
+        // 「没有权限」这句只留在日志里，界面上的文案走 Removed 的既有说法。
+        REJECT_PERMISSION => {
+            eprintln!("种子拒绝：没有权限，按已被移出房间收场");
+            Outcome::Removed
+        }
         REJECT_NO_SEED => Outcome::Paused {
             reason: "没有在线的成员提供这个 cid".into(),
             retry: true,

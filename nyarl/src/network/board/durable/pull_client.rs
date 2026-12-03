@@ -461,6 +461,11 @@ impl Pulls {
         if self.net.is_none() {
             return self.failed(&cid, "本机没有接上中继通道，无法提供种子");
         }
+        // 同一拉取方重复的 req：旧连接还在跑就不回 Acc、也不再起一条 —— 回了 Acc 等于让它另开局，
+        // 重起还会把在传的传输丢掉。旧任务结束之后才按正常的 Acc 重来。
+        if self.seed_running(cid, author) {
+            return;
+        }
         let acc = PullAccept {
             k: K_ACC.to_string(),
             cid: req.cid.clone(),
@@ -674,6 +679,10 @@ impl Pulls {
 
     /// 起一条种子任务：连中继做 HELLO/PAIRED，再把连接交给 seed::serve。
     fn spawn_seed(&mut self, cid: [u8; 32], puller_id: [u8; 32]) {
+        // 同一拉取方的旧任务还活着：不重起。它手上那条连接还在传，换一条就等于把它丢掉。
+        if self.seed_running(cid, puller_id) {
+            return;
+        }
         let Some(net) = self.net.clone() else { return };
         let Some(name) = self.mine.get(&cid).map(|own| own.name.clone()) else { return };
         let cards = self.offers.clone();
@@ -683,10 +692,15 @@ impl Pulls {
                 failed_event(&events, &id_hex(&cid), &format!("种子连接被拒：{error}"));
             }
         });
-        // 每次 Acc 一条独立连接：同 cid 的多个拉取方并存，只替换同一个拉取方的那条。
+        // 每次 Acc 一条独立连接：同 cid 的多个拉取方并存；走到这里说明旧任务已经收场，直接换新。
         if let Some(old) = self.jobs.insert((cid, Role::Seed, puller_id), job) {
             old.abort();
         }
+    }
+
+    /// 某个拉取方的种子任务是否还在跑（起了、还没结束）。
+    fn seed_running(&self, cid: [u8; 32], puller_id: [u8; 32]) -> bool {
+        self.jobs.get(&(cid, Role::Seed, puller_id)).is_some_and(|job| !job.is_finished())
     }
 }
 

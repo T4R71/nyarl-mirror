@@ -1,6 +1,6 @@
 use super::super::seed::{self, Cards, Pairing};
 use super::super::super::now;
-use super::super::{chunk_count, chunk_offset, cid_hex, fingerprint, proof_req, CHUNK_64K, CHUNK_256K, PROOF};
+use super::super::{chunk_count, chunk_offset, cid_hex, fingerprint, proof_req, reject, CHUNK_64K, CHUNK_256K, PROOF};
 use super::*;
 use ed25519_dalek::SigningKey;
 use std::{fs, io::{Seek as _, SeekFrom, Write as _}, pin::Pin, task::{Context, Poll}};
@@ -275,6 +275,32 @@ async fn abort_removed_maps_to_removed() {
     assert!(case.store().sidecar().exists(), "removed 之后 sidecar 要留着");
     handle.await.unwrap();
 }
+
+    /// N19：REJECT(没有权限) 与 ABORT(removed) 同一条路 —— removed 结局、清 .part、sidecar 留成 removed。
+    #[tokio::test]
+    async fn reject_permission_maps_to_removed() {
+        let case = case(4_300_000);
+        // 先跑到断线，盘上留下真的 .part：不然后面「清 .part」验不出东西。
+        let (far, handle) = case.pipe(None);
+        let _ = case.puller().run(Cut { io: far, left: budget() }).await.unwrap();
+        let _ = handle.await;
+        let before = case.store();
+        assert!(before.wrote() > 0 && before.part().exists(), "断线之后应当留了 .part");
+        // 对端在握手阶段就回 REJECT(没有权限)：按已被移出房间收场。
+        let (far, mut seed_io) = duplex(64 * 1024);
+        let peer = tokio::spawn(async move {
+            seed_io.write_all(&reject(7, seed::REJECT_PERMISSION).unwrap()).await.unwrap();
+            seed_io.flush().await.unwrap();
+        });
+        let outcome = case.puller().run(far).await.unwrap();
+        assert_eq!(outcome, Outcome::Removed, "没有权限要按被移出房间收场");
+        peer.await.unwrap();
+        let after = case.store();
+        assert_eq!(after.phase(), state::Phase::Removed);
+        assert!(!after.part().exists(), "被移出房间之后 .part 不能留着");
+        assert!(after.sidecar().exists(), "removed 之后 sidecar 要留着");
+        assert!(fs::read_dir(&case.target).unwrap().next().is_none(), "没下完不能落盘");
+    }
 
 /// 源在 offer 之后被改：种子 ABORT(source_changed) -> Paused，sidecar 标成 paused_source。
 #[tokio::test]

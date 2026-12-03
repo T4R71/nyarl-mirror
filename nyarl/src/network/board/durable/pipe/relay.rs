@@ -54,6 +54,9 @@ const MAX_ROOM_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 /// 挂起项与在跑项的超时（秒）：挂起复用 board.rs 的 LIMIT 语义，在跑项按 §4.2 的 120 s。
 const PAIR_TTL_SECS: u64 = 30;
 const IDLE_SECS: u64 = 120;
+/// 房间记账的保留时长（秒）：没有连接、且最后一次记账已经过去这么久，房间条目就清掉 ——
+/// `bytes_24h` / `transfers_24h` 本来就是 24 h 窗口，过期不清就是随房间数单调涨的内存。
+const ROOM_IDLE_SECS: u64 = 24 * 60 * 60;
 /// 每多少帧重查一次名册（设计 §5）。
 const RECHECK_EVERY: u32 = 64;
 
@@ -114,10 +117,12 @@ impl PairKey {
 
 /// 房间级记账。`active` / `waiting` 不落表：它们是读出时按 `slots` 现算的视图（已配对的
 /// 传输数 / 挂起连接数），所以挂起超时、断开、正常收场之后账目自动跟着走，不存在漏回退。
-/// 表里只存 `bytes_24h` / `transfers_24h`。
+/// 表里存 `bytes_24h` / `transfers_24h` 与最后一次记账的时刻。
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(in crate::network::board) struct RoomUsage {
     pub active: u8, pub waiting: u8, pub bytes_24h: u64, pub transfers_24h: u32,
+    /// 最后一次配对 / 记账 / 有帧流动的时刻（秒）：[`Registry::sweep`] 靠它判房间条目该不该清。
+    pub touched: u64,
 }
 
 /// 全局记账。
@@ -218,6 +223,7 @@ impl Registry {
                 }
                 let ledger = inner.rooms.entry(key.room).or_default();
                 ledger.transfers_24h = ledger.transfers_24h.saturating_add(1);
+                ledger.touched = now();
                 inner.global.active = inner.global.active.saturating_add(1);
                 // 唤醒先到的一方：告诉它对面是什么角色。它已经不在了也算收场。
                 let _ = waiter.ready.send(role);
@@ -252,6 +258,9 @@ impl Registry {
         let wait = Some(Waiter { half: theirs, ready });
         let slot = Slot { transfer, first: role, wait, live: 1, touched: now() };
         inner.slots.insert(key, slot);
+        // 房间从「有人要传」这一刻入账：只等配对、还没跑数据的房间也有 touched 可判，
+        // 挂起项被清掉之后它的空账目不会一直留在表里。
+        inner.rooms.entry(key.room).or_default().touched = now();
         Place::Wait { transfer, half: mine, ready: waiting }
     }
 
@@ -261,6 +270,7 @@ impl Registry {
         let mut inner = self.inner.lock();
         let usage = inner.rooms.entry(key.room).or_default();
         usage.bytes_24h = usage.bytes_24h.saturating_add(data);
+        usage.touched = now();
         inner.global.active = inner.global.active.saturating_sub(1);
         inner.global.bytes = inner.global.bytes.saturating_add(data);
         if timed_out {
@@ -278,11 +288,23 @@ impl Registry {
         }
     }
 
-    /// 清掉过期挂起项与超时空闲项；由 board.rs 现有的 2 s evict tick 调用（接线那一步）。
+    /// 清掉过期挂起项、超时空闲项与过期的房间记账；由 board.rs 现有的 2 s evict tick 调用
+    /// （接线那一步）。
     pub(in crate::network::board) fn sweep(&self, now: u64) {
-        self.inner.lock().slots.retain(|_, slot| {
+        let mut inner = self.inner.lock();
+        inner.slots.retain(|_, slot| {
             let limit = if slot.wait.is_some() { PAIR_TTL_SECS } else { IDLE_SECS };
             now.saturating_sub(slot.touched) <= limit
+        });
+        // 房间记账：还有 slot 的房间（含挂起等配对的）一律留着 —— 它的配额还算在角色上。
+        // 没有 slot 了才可能清：空账（从没人跑过数据）或最后一次记账超过 24 h。
+        let Inner { slots, rooms, .. } = &mut *inner;
+        rooms.retain(|room, usage| {
+            if slots.keys().any(|key| &key.room == room) {
+                return true;
+            }
+            let empty = usage.bytes_24h == 0 && usage.transfers_24h == 0;
+            !empty && now.saturating_sub(usage.touched) <= ROOM_IDLE_SECS
         });
     }
 
@@ -292,8 +314,12 @@ impl Registry {
     }
 
     fn touch(&self, key: &PairKey) {
-        if let Some(slot) = self.inner.lock().slots.get_mut(key) {
+        let mut inner = self.inner.lock();
+        if let Some(slot) = inner.slots.get_mut(key) {
             slot.touched = now();
+        }
+        if let Some(usage) = inner.rooms.get_mut(&key.room) {
+            usage.touched = now();
         }
     }
 
@@ -314,6 +340,12 @@ impl Registry {
     #[cfg(test)]
     pub(in crate::network::board) fn slots(&self) -> usize {
         self.inner.lock().slots.len()
+    }
+
+    /// 现存的房间记账条目数。
+    #[cfg(test)]
+    pub(super) fn rooms(&self) -> usize {
+        self.inner.lock().rooms.len()
     }
 }
 
