@@ -7,9 +7,16 @@ DynamicUser=yes
 StateDirectory=nyarl-board-relay
 StateDirectoryMode=0700
 UMask=0077
-ExecStart=/usr/local/bin/nyarl-board-relay --data-root /var/lib/nyarl-board-relay --board 0.0.0.0:9000
+ExecStart=/usr/local/bin/nyarl-relay --data-root /var/lib/nyarl-board-relay --board 0.0.0.0:9000
+# 资源上限：一个中继进程的内存与 CPU 不该由一个房间或一次攻击决定。
+MemoryMax=2G
+CPUQuota=200%
+TasksMax=512
 Restart=on-failure
 RestartSec=3
+# 端口被占/证书写不进去这类启动即失败的情况别无限重试。
+StartLimitIntervalSec=60
+StartLimitBurst=5
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
