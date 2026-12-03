@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
+import android.util.Base64;
 import android.util.Log;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -11,8 +12,9 @@ import org.json.JSONObject;
 import java.io.File;
 
 /**
- * adb 驱动的调试通道，只在 debuggable 构建里响应：
- * adb shell am broadcast -a org.nyarl.room.DEBUG --es cmd '{"op":"say","text":"hi"}'
+ * adb 驱动的调试通道，只在 debuggable 构建里响应；显式组件广播最可靠：
+ * adb shell am broadcast -n org.nyarl.room/.DebugBridge --es cmd64 (echo -n '{"op":"say","text":"hi"}' | base64 -w0)
+ * cmd 收原始 JSON，cmd64 收其 base64（避免 adb shell 的引号被逐层吃掉）。
  * 每个 Bridge 事件与命令结果都以 "EV {json}" 一行打到 logcat 的 NyarlEvent。
  */
 public final class DebugBridge extends BroadcastReceiver {
@@ -21,7 +23,12 @@ public final class DebugBridge extends BroadcastReceiver {
     @Override public void onReceive(Context context,Intent intent){
         // 发布包没有 FLAG_DEBUGGABLE：直接返回，调试通道在发布包里没有可达路径。
         if((context.getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE)==0)return;
-        String raw=intent.getStringExtra("cmd");
+        String raw=intent.getStringExtra("cmd"),b64=intent.getStringExtra("cmd64");
+        // cmd64 让长 JSON 免于 adb shell 的多层引号；解不出就报错，不猜内容。
+        if(b64!=null){
+            try { raw=new String(Base64.decode(b64.trim(),Base64.NO_WRAP),java.nio.charset.StandardCharsets.UTF_8); }
+            catch(Exception e){ fail("cmd64 解码失败"); return; }
+        }
         if(raw==null){fail("缺少 cmd");return;}
         JSONObject cmd;
         try { cmd=new JSONObject(raw); } catch(JSONException e){ fail("cmd 不是 JSON"); return; }

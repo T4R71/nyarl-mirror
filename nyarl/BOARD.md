@@ -50,15 +50,16 @@ nyarl group open ROOM_ID
 
 ### adb 调试通道
 
-加 `--debug` 会在同一个 `python android/build.py` 里多出一个可调试包 `target/android/Nyarl-Room-arm64-debug.apk`（清单注入 `android:debuggable="true"`），默认产物仍是发布包，两者互不覆盖。安装 `adb -s <序列号> install -r target/android/Nyarl-Room-arm64-debug.apk`，打开界面后用广播驱动（`{"op":"create"|"join"|"invite"|"say"|"offer"|"pull"|"drop"|"leave"|"quit"|"rooms"}`，建房时 `pin` 填中继打印的 TLS 指纹，建房后需再发 `invite` 才拿到邀请码）：
+加 `--debug` 会在同一个 `python android/build.py` 里多出一个可调试包 `target/android/Nyarl-Room-arm64-debug.apk`（清单注入 `android:debuggable="true"`），默认产物仍是发布包，两者互不覆盖。安装 `adb -s <序列号> install -r target/android/Nyarl-Room-arm64-debug.apk`，打开界面后用**显式组件**广播驱动（`-n org.nyarl.room/.DebugBridge`；本机实测只带 `-a` 的隐式广播不投递）。长 JSON 用 `cmd64` 传 base64 原文，避免被 adb shell 的多层引号打散；短命令仍可用 `cmd`。op 集合（`{"op":"create"|"join"|"invite"|"say"|"offer"|"pull"|"drop"|"leave"|"quit"|"rooms"}`，建房时 `pin` 填中继打印的 TLS 指纹，建房后需再发 `invite` 才拿到邀请码）：
 
 ```text
-adb shell am broadcast -a org.nyarl.room.DEBUG --es cmd '{"op":"create","address":"192.168.1.165:19092","pin":"<TLS 指纹>"}'
-adb shell am broadcast -a org.nyarl.room.DEBUG --es cmd '{"op":"say","text":"hi"}'
+JSON='{"op":"create","address":"192.168.1.165:19092","pin":"<TLS 指纹>"}'
+adb shell am broadcast -n org.nyarl.room/.DebugBridge --es cmd64 "$(echo -n "$JSON" | base64 -w0)"
+adb shell am broadcast -n org.nyarl.room/.DebugBridge --es cmd '{"op":"say","text":"hi"}'
 adb logcat -s NyarlEvent:V
 ```
 
-每个 `Bridge.Sink` 事件与每条命令结果都以 `EV {json}` 打到 logcat 的 `NyarlEvent`，命令错误另打 `NyarlDebug`。只有 debuggable 构建响应广播（receiver 先查 `FLAG_DEBUGGABLE`，发布包不响应）；应用目标 SDK 35，清单里的 receiver 收不到隐式广播，界面在前台时另注册了一份运行时 receiver，界面关闭后可用 `-p org.nyarl.room` 定向投递。`offer` 的路径要在应用能读到的位置，实测 `/sdcard/Android/data/org.nyarl.room/files/` 不可读（应用无外部存储权限），私有目录 `/data/user/0/org.nyarl.room/files/` 可用。
+每个 `Bridge.Sink` 事件与每条命令结果都以 `EV {json}` 打到 logcat 的 `NyarlEvent`，命令错误另打 `NyarlDebug`（含 `cmd64 解码失败`）。`cmd64` 收 base64，解出的 UTF-8 再当 JSON 解析，与 `cmd` 等价。只有 debuggable 构建响应广播（receiver 先查 `FLAG_DEBUGGABLE`，发布包不响应）；应用目标 SDK 35，清单里的 receiver 收不到隐式广播，界面在前台时另注册了一份运行时 receiver，用 `-p org.nyarl.room` 也能投到。`offer` 的路径要在应用进程能读到的位置：实测应用 uid 读 `/sdcard/Android/data/org.nyarl.room/files/` 得 `Permission denied`（`run-as` 同样被拒），私有目录 `/data/user/0/org.nyarl.room/files/` 可用；把文件 `adb push /data/local/tmp/` 后 `adb shell run-as org.nyarl.room cp … files/` 即可。`pull` 的下载落在应用私有的 `/data/user/0/org.nyarl.room/no_backup/rooms-v6/downloads/`，完成时事件 `["pulldone",名字,路径,字节]` 会报出绝对路径。
 
 ```text
 rustup target add aarch64-linux-android
