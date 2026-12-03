@@ -2,6 +2,13 @@
 
     use super::*;
     use super::message::{check_replay_counter, replay_sender_key};
+    use super::pq_inner::{
+        HandoffBinding, HANDOFF_HISTORY_GENERATIONS, PQ_HANDOFF_BOUND_VERSION,
+        PQ_HANDOFF_LEGACY_VERSION,
+    };
+
+    /// 测试用的房间代次：同一代内交接，绑定的代次必须一致
+    const HANDOFF_EPOCH: u64 = 7;
 
     fn setup_group_pair() -> (MlsGroupState, MlsGroupState) {
         let group_id = vec![0x55u8; 32];
@@ -460,7 +467,12 @@
 
     #[test]
     fn handoff_payload_roundtrips_and_rejects_malformed_state() {
+        let binding = HandoffBinding {
+            group_id: [0x51; 32],
+            epoch: HANDOFF_EPOCH,
+        };
         let handoff = PqRoomKeyHandoff {
+            binding: Some(binding),
             generation: 3,
             pq_gen: 2,
             encrypt_counter: 27,
@@ -469,14 +481,14 @@
             key: [0x42; 32],
         };
         let encoded = handoff.encode();
+        assert_eq!(encoded.first().copied(), Some(PQ_HANDOFF_BOUND_VERSION));
         let decoded = PqRoomKeyHandoff::decode(&encoded).expect("decode handoff");
+        assert_eq!(decoded.binding, Some(binding));
         assert_eq!(decoded.generation, 3);
         assert_eq!(decoded.pq_gen, 2);
         assert_eq!(decoded.encrypt_counter, 27);
-        assert_eq!(
-            decoded.pq_key_history,
-            vec![(0, [0x01; 32]), (1, [0x02; 32])]
-        );
+        // 历史只带最近 HANDOFF_HISTORY_GENERATIONS 代（H2/L7）
+        assert_eq!(decoded.pq_key_history, vec![(1, [0x02; 32])]);
         assert_eq!(decoded.recv_counters, vec![([0x0A; 32], 5), ([0x0B; 32], 9)]);
         assert_eq!(decoded.key, [0x42; 32]);
 
@@ -506,12 +518,15 @@
         let mut joiner = MlsGroupState::prepare_joiner("joiner").unwrap();
         let joiner_kp = joiner.export_key_package().unwrap();
         // 交接负载走线格式（与 MlsWelcome 一致：encode → 线 → decode）
-        let handoff_bytes = creator.pq_room_key_handoff().expect("handoff").encode();
+        let handoff_bytes = creator
+            .pq_room_key_handoff(HANDOFF_EPOCH)
+            .expect("handoff")
+            .encode();
         let (welcome, tree) = creator.produce_welcome(&joiner_kp).unwrap();
         joiner.join_from_welcome(&welcome, &tree).unwrap();
         let handoff = PqRoomKeyHandoff::decode(&handoff_bytes).expect("decode handoff");
         joiner
-            .install_pq_room_key_handoff(&handoff)
+            .install_pq_room_key_handoff(&handoff, HANDOFF_EPOCH)
             .expect("install handoff");
         assert_eq!(joiner.pq_gen, creator.pq_gen);
         assert_eq!(joiner.encrypt_counter, 12);
@@ -715,8 +730,10 @@
             .expect("凭据仍然唯一定位到一个叶子");
     }
 
-    fn handoff_for(generation: u32, key: [u8; 32]) -> PqRoomKeyHandoff {
+    /// 绑在本状态这一代上的最小交接负载：只带 gen 与 key
+    fn handoff_for(state: &MlsGroupState, generation: u32, key: [u8; 32]) -> PqRoomKeyHandoff {
         PqRoomKeyHandoff {
+            binding: Some(state.handoff_binding(HANDOFF_EPOCH).expect("binding")),
             generation,
             pq_gen: 0,
             encrypt_counter: 0,
@@ -730,8 +747,9 @@
     fn adopt_pq_room_key_handoff_rejects_generation_rollback() {
         let (mut creator, _joiner) = setup_group_pair();
         creator.set_pq_room_key([0x11; 32], 4);
+        let rollback = handoff_for(&creator, 3, [0x22; 32]);
         let err = creator
-            .adopt_pq_room_key_handoff(&handoff_for(3, [0x22; 32]))
+            .adopt_pq_room_key_handoff(&rollback, HANDOFF_EPOCH)
             .expect_err("回滚代次必须拒绝");
         assert!(err.to_string().contains("回滚"), "unexpected: {err}");
         assert_eq!(creator.pq_room_key_gen(), 4, "拒绝时不动本地代次");
@@ -747,13 +765,13 @@
                 .encrypt_message(format!("pre {i}").as_bytes())
                 .expect("creator encrypt");
         }
-        let handoff = creator.pq_room_key_handoff().expect("handoff");
+        let handoff = creator.pq_room_key_handoff(HANDOFF_EPOCH).expect("handoff");
         // 加入者自己发过一条：本地计数器与交接负载不同，幂等采用不得把它改回去
         let ct = joiner.encrypt_message(b"local").expect("joiner encrypt");
         assert!(creator.decrypt_message(&ct).is_ok());
         let counter_before = joiner.encrypt_counter;
         joiner
-            .adopt_pq_room_key_handoff(&handoff)
+            .adopt_pq_room_key_handoff(&handoff, HANDOFF_EPOCH)
             .expect("同代次同钥必须幂等");
         assert_eq!(joiner.encrypt_counter, counter_before, "重复投递不得回退计数器");
         assert_eq!(joiner.pq_room_key_gen(), handoff.generation);
@@ -765,8 +783,9 @@
         let (_creator, mut joiner) = setup_group_pair();
         let before = joiner.pq_room_key_bytes().expect("room key");
         let generation = joiner.pq_room_key_gen();
+        let conflicting = handoff_for(&joiner, generation, [0xEE; 32]);
         let err = joiner
-            .adopt_pq_room_key_handoff(&handoff_for(generation, [0xEE; 32]))
+            .adopt_pq_room_key_handoff(&conflicting, HANDOFF_EPOCH)
             .expect_err("同代次异钥必须拒绝");
         assert!(err.to_string().contains("密钥不同"), "unexpected: {err}");
         assert_eq!(joiner.pq_room_key_bytes(), Some(before));
@@ -777,13 +796,13 @@
     fn adopt_pq_room_key_handoff_installs_newer_generation_and_retires_previous_key() {
         let (_creator, mut joiner) = setup_group_pair();
         let previous = joiner.pq_room_key_bytes().expect("room key");
-        let mut handoff = handoff_for(3, [0x44; 32]);
+        let mut handoff = handoff_for(&joiner, 3, [0x44; 32]);
         handoff.pq_gen = 1;
         handoff.encrypt_counter = 7;
         handoff.pq_key_history = vec![(0, [0x55; 32])];
         handoff.recv_counters = vec![([0x66; 32], 9)];
         joiner
-            .adopt_pq_room_key_handoff(&handoff)
+            .adopt_pq_room_key_handoff(&handoff, HANDOFF_EPOCH)
             .expect("adopt newer generation");
         assert_eq!(joiner.pq_room_key_gen(), 3);
         assert_eq!(joiner.pq_room_key_bytes(), Some([0x44; 32]));
@@ -791,6 +810,97 @@
         assert_eq!(joiner.encrypt_counter, 7);
         assert_eq!(joiner.recv_counters.get(&[0x66; 32]), Some(&9));
         assert_eq!(joiner.retired_pq_room_keys(), vec![(0, previous)]);
+    }
+
+    #[test]
+    fn handoff_binding_mismatch_is_rejected_and_counted() {
+        let (creator, mut joiner) = setup_group_pair();
+        let handoff = creator.pq_room_key_handoff(HANDOFF_EPOCH).expect("handoff");
+        let bound = handoff.binding.expect("绑定版负载必须带绑定");
+        let before = PqRoomKeyHandoff::reject_count();
+        let mut foreign_room = handoff.clone();
+        foreign_room.binding = Some(HandoffBinding { group_id: [0x99; 32], ..bound });
+        let err = joiner
+            .install_pq_room_key_handoff(&foreign_room, HANDOFF_EPOCH)
+            .expect_err("跨房间的交接负载必须拒收");
+        assert!(err.to_string().contains("群标识"), "unexpected: {err}");
+        let mut foreign_epoch = handoff.clone();
+        foreign_epoch.binding = Some(HandoffBinding { epoch: bound.epoch + 1, ..bound });
+        let err = joiner
+            .install_pq_room_key_handoff(&foreign_epoch, HANDOFF_EPOCH)
+            .expect_err("跨代次的交接负载必须拒收");
+        assert!(err.to_string().contains("代次"), "unexpected: {err}");
+        assert_eq!(PqRoomKeyHandoff::reject_count(), before + 2, "两次拒收都要计数");
+        assert_eq!((joiner.pq_gen, joiner.encrypt_counter), (0, 0), "拒收不改本地状态");
+        // 同一份负载绑对了就能装
+        joiner
+            .install_pq_room_key_handoff(&handoff, HANDOFF_EPOCH)
+            .expect("同房间同代次的交接负载必须能装");
+        assert_eq!(joiner.pq_room_key_bytes(), Some(handoff.key));
+    }
+
+    #[test]
+    fn handoff_carries_one_generation_so_new_members_cannot_read_older_traffic() {
+        let (mut creator, mut joiner) = setup_group_pair();
+        let early = creator.encrypt_message(b"gen0 traffic").expect("encrypt");
+        let mut mid = Vec::new();
+        for i in 0..21 {
+            let ct = creator.encrypt_message(format!("pre {i}").as_bytes()).expect("send");
+            if i == 9 {
+                mid = ct;
+            }
+        }
+        assert_eq!(creator.pq_gen, 2);
+        assert_eq!(creator.pq_key_history.len(), 2, "本地仍按 ROOM_RATCHET_HISTORY 留历史");
+        let handoff = creator.pq_room_key_handoff(HANDOFF_EPOCH).expect("handoff");
+        assert_eq!(HANDOFF_HISTORY_GENERATIONS, 1);
+        assert_eq!(handoff.pq_key_history.len(), 1, "交接默认只带当前代");
+        assert_eq!(handoff.pq_key_history[0].0, creator.pq_gen - 1, "带的是紧邻的上一代");
+        // v2 解码守同一个上限：手工塞进第二条历史必须被拒
+        let encoded = handoff.encode();
+        let mut forged = encoded[..52].to_vec();
+        forged.extend_from_slice(&7u16.to_le_bytes());
+        forged.extend_from_slice(&[0x77; 32]);
+        forged.extend_from_slice(&encoded[52 + 34..]);
+        forged[51] = 2;
+        assert!(PqRoomKeyHandoff::decode(&forged).is_err(), "v2 超过 1 代历史必须拒收");
+        joiner
+            .install_pq_room_key_handoff(&handoff, HANDOFF_EPOCH)
+            .expect("install handoff");
+        assert_eq!(joiner.pq_gen, creator.pq_gen);
+        assert!(joiner.decrypt_message(&early).is_err(), "加入前的 gen 0 流量必须解不开");
+        assert_eq!(joiner.decrypt_message(&mid).expect("gen 1 在途消息仍可解"), b"pre 9");
+    }
+
+    #[test]
+    fn legacy_handoff_still_decodes_but_is_refused_on_install() {
+        let legacy = PqRoomKeyHandoff {
+            binding: None,
+            generation: 3,
+            pq_gen: 4,
+            encrypt_counter: 9,
+            pq_key_history: vec![(0, [1; 32]), (1, [2; 32]), (2, [3; 32]), (3, [4; 32])],
+            recv_counters: vec![([0x0A; 32], 5)],
+            key: [0x42; 32],
+        };
+        let encoded = legacy.encode();
+        assert_eq!(encoded.first().copied(), Some(PQ_HANDOFF_LEGACY_VERSION));
+        let decoded = PqRoomKeyHandoff::decode(&encoded).expect("旧格式仍可解码");
+        assert_eq!(decoded.binding, None, "旧格式没有房间/代次绑定");
+        assert_eq!(decoded.pq_key_history.len(), 4, "旧格式按 ROOM_RATCHET_HISTORY 读历史");
+        assert_eq!((decoded.generation, decoded.encrypt_counter), (3, 9));
+        let (creator, mut joiner) = setup_group_pair();
+        let before = PqRoomKeyHandoff::reject_count();
+        let err = joiner
+            .install_pq_room_key_handoff(&decoded, HANDOFF_EPOCH)
+            .expect_err("旧格式交接负载必须拒收");
+        assert!(err.to_string().contains("旧版"), "unexpected: {err}");
+        assert_eq!(PqRoomKeyHandoff::reject_count(), before + 1);
+        // 同一个状态上，绑定正确的 v2 负载照常能装
+        let bound = creator.pq_room_key_handoff(HANDOFF_EPOCH).expect("handoff");
+        joiner
+            .install_pq_room_key_handoff(&bound, HANDOFF_EPOCH)
+            .expect("绑定版可以装");
     }
 
     #[test]

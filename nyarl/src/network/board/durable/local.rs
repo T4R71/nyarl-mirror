@@ -63,7 +63,9 @@ fn ensure_room_dir(dir: &Path) -> Result<()> {
 ///
 /// 已经被别人建好时沿用那一份（`persist_noclobber` 的 AlreadyExists）：换掉密钥
 /// 会让同一个目录下已存在的房间全部打不开。
-#[cfg(not(any(windows, target_os = "android")))]
+/// Windows 上没有 device.key（走 DPAPI），这几个只在 Unix 的生产路径上编译；
+/// 测试仍然全平台编译，好让迁移逻辑在开发机上就跑得起来。
+#[cfg(all(not(target_os = "android"), any(test, not(windows))))]
 fn create_device_key(dir: &Path, file: &Path) -> Result<()> {
     let mut f = tempfile::NamedTempFile::new_in(dir)?;
     crate::file_permissions::restrict_to_owner(f.path())?;
@@ -94,6 +96,51 @@ fn tighten_device_key(file: &Path) -> Result<()> {
 #[cfg(not(any(unix, windows, target_os = "android")))]
 fn tighten_device_key(_file: &Path) -> Result<()> {
     Ok(())
+}
+
+/// 设备密钥的独立子目录：`<房间根>/keys`。
+///
+/// 早先 `device.key` 与 `.room` 同根：能读到密钥文件就能解开这台机器上的所有房间。
+/// 现在密钥单独一层目录（0700），房间根只留房间本身。
+#[cfg(all(not(target_os = "android"), any(test, not(windows))))]
+fn key_dir(dir: &Path) -> PathBuf {
+    dir.join("keys")
+}
+
+/// 设备密钥的落点；需要时把旧布局（与 `.room` 同根）的那把钥搬过来。
+///
+/// 返回值是**应当使用**的密钥路径：新位置能用就用新的；旧钥搬不过去时返回旧路径、继续用
+/// 旧钥——绝不能因为搬家失败就另造一把，那会让同一个目录下已有房间全部打不开。
+/// 迁移幂等：新位置已就位就直接用，不会再动旧的。
+#[cfg(all(not(target_os = "android"), any(test, not(windows))))]
+fn device_key_path(dir: &Path) -> Result<PathBuf> {
+    let keys = key_dir(dir);
+    let new = keys.join("device.key");
+    let old = dir.join("device.key");
+    // 子目录建不出来（权限、被占位……）就守旧：已有房间能不能打开比目录布局重要
+    let ready = fs::create_dir_all(&keys).is_ok()
+        && crate::file_permissions::restrict_to_owner(&keys).is_ok();
+    if !ready && old.exists() {
+        return Ok(old);
+    }
+    if new.exists() {
+        // 上次迁移只差删旧文件：内容一致才删，免得误删人手恢复回来的另一把钥
+        if fs::read(&old).ok() == fs::read(&new).ok() {
+            let _ = fs::remove_file(&old);
+        }
+        return Ok(new);
+    }
+    if !old.exists() {
+        create_device_key(&keys, &new)?;
+        return Ok(new);
+    }
+    // 旧布局：先在新位置落一份同样的钥，成了就删旧文件（删不掉——被另一个进程先删了、
+    // 或者文件被占用——都不影响用新位置）；拷不过去就继续用旧钥，绝不另造一把
+    if atomic(&new, &fs::read(&old)?).is_ok() {
+        let _ = fs::remove_file(&old);
+        return Ok(new);
+    }
+    Ok(old)
 }
 
 fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -172,11 +219,7 @@ fn platform_key() -> Result<Zeroizing<[u8; 32]>> {
     }
     #[cfg(not(target_os = "android"))]
     {
-        let dir = root()?;
-        let file = dir.join("device.key");
-        if !file.exists() {
-            create_device_key(&dir, &file)?;
-        }
+        let file = device_key_path(&root()?)?;
         tighten_device_key(&file)?;
         Ok(Zeroizing::new(
             Zeroizing::new(fs::read(file)?).as_slice().try_into()?,
@@ -335,6 +378,64 @@ mod tests {
         let file = missing.join("device.key");
         create_device_key(&missing, &file).expect_err("父目录不存在必须报错");
         assert!(!file.exists());
+    }
+
+    /// 新布局：密钥落在独立的 keys/ 子目录（Unix 上目录 0700、文件 0600），房间根上不再有设备密钥。
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn device_key_lives_in_its_own_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let path = device_key_path(dir).unwrap();
+        assert_eq!(path, dir.join("keys").join("device.key"));
+        assert_eq!(fs::read(&path).unwrap().len(), 32);
+        assert!(!dir.join("device.key").exists(), "房间根上不该再有密钥");
+        #[cfg(unix)]
+        {
+            assert_eq!(mode_of(&dir.join("keys")), 0o700, "密钥目录只留属主");
+            assert_eq!(mode_of(&path), 0o600, "device.key 只留属主");
+        }
+    }
+
+    /// 旧布局：与 .room 同根的 device.key 搬进 keys/，搬一次就够，再走一次还是同一把钥。
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn legacy_device_key_migrates_once_and_stays_idempotent() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let legacy = dir.join("device.key");
+        fs::write(&legacy, [0x17u8; 32]).unwrap();
+        let path = device_key_path(dir).unwrap();
+        assert_eq!(path, dir.join("keys").join("device.key"));
+        assert_eq!(fs::read(&path).unwrap(), [0x17u8; 32], "搬过去的是同一把钥");
+        assert!(!legacy.exists(), "旧位置那份要删掉");
+        #[cfg(unix)]
+        assert_eq!(mode_of(&path), 0o600, "搬完只留属主");
+        // 幂等：再走一次还是同一个路径、同一把钥
+        assert_eq!(device_key_path(dir).unwrap(), path);
+        assert_eq!(fs::read(&path).unwrap(), [0x17u8; 32]);
+    }
+
+    /// 迁移失败不能丢钥：keys/ 建不出来时退回旧位置，用旧钥仍解得开原有房间资料。
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn failed_key_migration_keeps_the_legacy_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let legacy = dir.join("device.key");
+        fs::write(&legacy, [0x2au8; 32]).unwrap();
+        // 占位：keys 位置上放一个普通文件，迁移必然失败
+        fs::write(dir.join("keys"), b"not a directory").unwrap();
+        let path = device_key_path(dir).unwrap();
+        assert_eq!(path, legacy, "迁移失败必须退回旧钥");
+        assert_eq!(fs::read(&path).unwrap(), [0x2au8; 32], "旧钥内容不能被动");
+        // protect() 读的就是这份字节：同一把钥照样解得开落过盘的房间资料
+        #[cfg(not(windows))]
+        {
+            let key: [u8; 32] = fs::read(&path).unwrap().try_into().unwrap();
+            let sealed = sealed_box::seal(&key, b"room");
+            assert_eq!(sealed_box::open(&key, &sealed).unwrap(), b"room");
+        }
     }
 
     /// 放宽到 0644 的 device.key 收回 0600；已经是 0600 的再调一次也不出错。

@@ -3,7 +3,8 @@
 use super::*;
 
 impl MlsGroupState {
-    pub fn produce_welcome(
+    #[cfg(test)]
+    pub(crate) fn produce_welcome(
         &mut self,
         joiner_key_package: &[u8],
     ) -> Result<(Vec<u8>, Vec<u8>), PqcError> {

@@ -2,14 +2,69 @@
 
 use super::message::check_replay_counter;
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// 房间层密钥交接负载（H1）
+/// 交接负载默认携带的历史 `pq_key` 代数（H2/L7）
+///
+/// 从 5 代降到 1 代（当前代 + 紧邻的上一代）。加入者因此解不开加入之前更早代次的流量：
+/// 那些消息属于它不在场时的历史，一并交出去等于让每一位新成员都持有全量历史解密能力。
+/// 留 1 代是为了让交接瞬间仍在途的延迟消息还能解。
+///
+/// 调大这个常量会放宽上一条限制；上限受 `ROOM_RATCHET_HISTORY`（本地保留代数）约束。
+pub const HANDOFF_HISTORY_GENERATIONS: usize = 1;
+
+/// 带绑定的交接负载线格式版本（v2：加 `group_id` 与 `epoch` 两段）
+pub const PQ_HANDOFF_BOUND_VERSION: u8 = 2;
+
+/// 旧版交接负载线格式版本（v1：无房间/代次绑定，历史最多 `ROOM_RATCHET_HISTORY` 代）
+///
+/// v1 只留读取路径（旧数据与诊断）：读得出来但装不上——没有绑定就证明不了「同一房间
+/// 同一代次」，接受它等于把 H2 修掉的口子重新打开。
+pub const PQ_HANDOFF_LEGACY_VERSION: u8 = PQ_HANDOFF_VERSION;
+
+/// 被安装侧拒收的交接负载累计次数（旧格式、跨房间、跨代次）
+///
+/// 进程内累计，不随房间状态持久化。
+static HANDOFF_REJECTS: AtomicU64 = AtomicU64::new(0);
+
+/// 记一次拒收，并返回带上累计次数的错误
+fn reject_handoff(reason: impl core::fmt::Display) -> PqcError {
+    let total = HANDOFF_REJECTS
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    PqcError::Format(format!("{reason}（累计拒收 {total} 次）"))
+}
+
+/// 交接负载的绑定目标：MLS 群标识 + 房间状态代次（H2/L7）
+///
+/// `group_id` 是本状态 MLS 群标识的 32 字节摘要：durable 房间每次轮换都新建一个 MLS 群
+/// （`rotate_inheriting` 用随机 nonce 当 group id），一个群标识只属于一个房间的一代，
+/// 「群标识不符」同时挡住跨房间与跨代次两种错投；`epoch` 是调用方给的代次（durable 的
+/// `Epoch.n`），把同一群内的新旧倒挂也挡住。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HandoffBinding {
+    /// MLS 群标识的 32 字节摘要
+    pub group_id: [u8; 32],
+    /// 房间状态代次（durable 的 `Epoch.n`）
+    pub epoch: u64,
+}
+
+/// 房间层密钥交接负载（H1；H2/L7 加房间与代次绑定）
 ///
 /// 创建者把 `PqRoomKey` 交给新成员时，必须同时交出内层棘轮状态。
 /// 只给密钥会让加入者的 `pq_gen`/计数器从 0 开始，与创建者已推进的代次错位，
 /// 之后创建者发出的消息加入者永远解不开（反向也永远对不上）。
+///
+/// 传输与签名：这份负载不单独经 MLS 应用消息传输——durable 把整份 MLS 状态快照
+/// （`serialize_encrypted`）装进 `Update` 包加密下发，控制帧只带 `gen` + `key`（设计 §4.3），
+/// `encode`/`decode` 的线格式目前只有测试在走。若改为经 MLS 应用消息传输，可以不另加签名：
+/// MLS 外层已经认证发送者（`decrypt_inner_payload` 的 `sender_key` 取自 MLS 的 `Sender`，
+/// 消息本身由 MLS 认证加密），身份不必在这里再签一遍。
+/// 但绑定校验仍然只在安装侧做：发送者可信不等于这份负载属于本房间本代次。
 #[derive(Clone)]
 pub struct PqRoomKeyHandoff {
+    /// 绑定目标；`None` 只可能来自旧版 v1 负载（无绑定，安装侧拒收）
+    pub binding: Option<HandoffBinding>,
     /// 房间密钥轮换代次
     pub generation: u32,
     /// 内层 pq 棘轮代次
@@ -24,6 +79,17 @@ pub struct PqRoomKeyHandoff {
     pub key: [u8; 32],
 }
 
+/// MLS 群标识的 32 字节摘要：交接绑定里「房间 + 群实例」那一段
+fn group_id_digest(group_id: &[u8]) -> [u8; 32] {
+    let mut hasher = Blake2s256::new();
+    hasher.update(b"nyarl/pq-handoff/group-v2");
+    hasher.update(group_id);
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
 fn handoff_field<const N: usize>(data: &[u8], offset: usize) -> Result<[u8; N], PqcError> {
     data.get(offset..offset + N)
         .ok_or_else(|| PqcError::Format("交接负载截断".into()))?
@@ -32,18 +98,43 @@ fn handoff_field<const N: usize>(data: &[u8], offset: usize) -> Result<[u8; N], 
 }
 
 impl PqRoomKeyHandoff {
-    /// 序列化：[ver:1][gen:4][pq_gen:2][counter:4][hist_len:1][hist(gen:2,key:32)*][recv_len:2][recv(key:32,counter:4)*][key:32]
+    /// 交接负载被安装侧拒收的累计次数（旧格式、跨房间、跨代次）
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn reject_count() -> u64 {
+        HANDOFF_REJECTS.load(Ordering::Relaxed)
+    }
+
+    /// 序列化（v2 带绑定）：
+    /// [ver:1][group_id:32][epoch:8][gen:4][pq_gen:2][counter:4][hist_len:1][hist(gen:2,key:32)*]
+    /// [recv_len:2][recv(key:32,counter:4)*][key:32]
+    ///
+    /// 历史只带最近 [`HANDOFF_HISTORY_GENERATIONS`] 代（H2/L7）。
+    /// `binding` 为 `None` 时按旧版 v1 回写（去掉 `group_id`/`epoch` 段，历史最多
+    /// `ROOM_RATCHET_HISTORY` 代），只用于旧格式的诊断与测试。
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let skip = self.pq_key_history.len().saturating_sub(ROOM_RATCHET_HISTORY);
+        let history_limit = if self.binding.is_some() {
+            HANDOFF_HISTORY_GENERATIONS
+        } else {
+            ROOM_RATCHET_HISTORY
+        };
+        let skip = self.pq_key_history.len().saturating_sub(history_limit);
         let history: Vec<&(u16, [u8; 32])> = self.pq_key_history.iter().skip(skip).collect();
         let recv: Vec<&([u8; 32], u32)> = self
             .recv_counters
             .iter()
             .take(PQ_HANDOFF_MAX_RECV_COUNTERS)
             .collect();
-        let mut out = Vec::with_capacity(12 + history.len() * 34 + 2 + recv.len() * 36 + 32);
-        out.push(PQ_HANDOFF_VERSION);
+        let mut out = Vec::with_capacity(64 + history.len() * 34 + 2 + recv.len() * 36 + 32);
+        match self.binding {
+            Some(binding) => {
+                out.push(PQ_HANDOFF_BOUND_VERSION);
+                out.extend_from_slice(&binding.group_id);
+                out.extend_from_slice(&binding.epoch.to_le_bytes());
+            }
+            None => out.push(PQ_HANDOFF_LEGACY_VERSION),
+        }
         out.extend_from_slice(&self.generation.to_le_bytes());
         out.extend_from_slice(&self.pq_gen.to_le_bytes());
         out.extend_from_slice(&self.encrypt_counter.to_le_bytes());
@@ -63,6 +154,9 @@ impl PqRoomKeyHandoff {
 
     /// 解析并校验交接负载
     ///
+    /// v2 按 [`HANDOFF_HISTORY_GENERATIONS`] 限历史条数；v1（旧格式）没有绑定段，历史按
+    /// `ROOM_RATCHET_HISTORY` 读，读出来的 `binding` 是 `None`，安装侧会拒收。
+    ///
     /// # Errors
     ///
     /// 版本不符、长度不符、历史条数超限或历史代次不早于当前代次时返回错误。
@@ -70,21 +164,37 @@ impl PqRoomKeyHandoff {
         let version = *data
             .first()
             .ok_or_else(|| PqcError::Format("交接负载为空".into()))?;
-        if version != PQ_HANDOFF_VERSION {
+        let (binding, header_len, history_limit) = match version {
+            PQ_HANDOFF_BOUND_VERSION => (
+                Some(HandoffBinding {
+                    group_id: handoff_field::<32>(data, 1)?,
+                    epoch: u64::from_le_bytes(handoff_field::<8>(data, 33)?),
+                }),
+                41,
+                HANDOFF_HISTORY_GENERATIONS,
+            ),
+            PQ_HANDOFF_LEGACY_VERSION => (None, 1, ROOM_RATCHET_HISTORY),
+            other => {
+                return Err(PqcError::Format(format!(
+                    "交接负载版本 {other} 不受支持（只认 {PQ_HANDOFF_LEGACY_VERSION} 与 {PQ_HANDOFF_BOUND_VERSION}）"
+                )))
+            }
+        };
+        let generation = u32::from_le_bytes(handoff_field::<4>(data, header_len)?);
+        let pq_gen = u16::from_le_bytes(handoff_field::<2>(data, header_len + 4)?);
+        let encrypt_counter = u32::from_le_bytes(handoff_field::<4>(data, header_len + 6)?);
+        let mut offset = header_len + 10;
+        let hist_len = usize::from(
+            *data
+                .get(offset)
+                .ok_or_else(|| PqcError::Format("交接负载截断".into()))?,
+        );
+        if hist_len > history_limit {
             return Err(PqcError::Format(format!(
-                "交接负载版本 {version} 不受支持（只认 {PQ_HANDOFF_VERSION}）"
+                "交接负载历史条数 {hist_len} 超过上限 {history_limit}"
             )));
         }
-        let generation = u32::from_le_bytes(handoff_field::<4>(data, 1)?);
-        let pq_gen = u16::from_le_bytes(handoff_field::<2>(data, 5)?);
-        let encrypt_counter = u32::from_le_bytes(handoff_field::<4>(data, 7)?);
-        let hist_len = usize::from(*data.get(11).ok_or_else(|| PqcError::Format("交接负载截断".into()))?);
-        if hist_len > ROOM_RATCHET_HISTORY {
-            return Err(PqcError::Format(format!(
-                "交接负载历史条数 {hist_len} 超过上限 {ROOM_RATCHET_HISTORY}"
-            )));
-        }
-        let mut offset = 12usize;
+        offset += 1;
         let mut pq_key_history = Vec::with_capacity(hist_len);
         for _ in 0..hist_len {
             let generation = u16::from_le_bytes(handoff_field::<2>(data, offset)?);
@@ -117,6 +227,7 @@ impl PqRoomKeyHandoff {
             )));
         }
         Ok(Self {
+            binding,
             generation,
             pq_gen,
             encrypt_counter,
@@ -192,7 +303,8 @@ impl MlsGroupState {
     /// MLS application plaintext 格式:
     /// [counter:4][pq_gen:2][sealed_box(msg_key, payload)]
     /// `sealed_box` 自带 nonce；header 仅放在外层，不再重复塞入密文内部。
-    pub fn encrypt_message(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, PqcError> {
+    #[cfg(test)]
+    pub(crate) fn encrypt_message(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, PqcError> {
         use openmls::prelude::tls_codec::Serialize as _;
         let inner = self.encrypt_inner_payload(plaintext)?;
 
@@ -357,8 +469,9 @@ impl MlsGroupState {
     }
 
     /// 已退役的房间密钥（代次, 密钥），由旧到新，最多 `ROOM_KEY_RETENTION` 代
+    #[cfg(test)]
     #[must_use]
-    pub fn retired_pq_room_keys(&self) -> Vec<(u32, [u8; 32])> {
+    pub(crate) fn retired_pq_room_keys(&self) -> Vec<(u32, [u8; 32])> {
         self.pq_room_key_prev
             .iter()
             .map(|(generation, key)| (*generation, **key))
@@ -377,22 +490,44 @@ impl MlsGroupState {
             .map(|(_, key)| **key)
     }
 
-    /// 构建房间密钥交接负载（创建者调用，H1）
+    /// 本状态的交接绑定目标：MLS 群标识摘要 + 代次（H2/L7）
     ///
     /// # Errors
     ///
-    /// 本地尚未安装 `PqRoomKey` 时返回错误。
-    pub fn pq_room_key_handoff(&self) -> Result<PqRoomKeyHandoff, PqcError> {
+    /// 尚未加入群组时返回错误：没有群就没有可绑定的标识。
+    pub fn handoff_binding(&self, epoch: u64) -> Result<HandoffBinding, PqcError> {
+        let group = self
+            .group
+            .as_ref()
+            .ok_or_else(|| PqcError::Crypto("尚未加入群组，算不出交接绑定".into()))?;
+        Ok(HandoffBinding {
+            group_id: group_id_digest(group.group_id().as_slice()),
+            epoch,
+        })
+    }
+
+    /// 构建房间密钥交接负载（创建者调用，H1；H2/L7 绑定到 `epoch` 这一代的本房间）
+    ///
+    /// # Errors
+    ///
+    /// 本地尚未安装 `PqRoomKey`，或尚未加入群组时返回错误。
+    pub fn pq_room_key_handoff(&self, epoch: u64) -> Result<PqRoomKeyHandoff, PqcError> {
         let key = self.pq_room_key.as_ref().ok_or_else(|| {
             PqcError::Crypto("房间尚未安装 PqRoomKey，无法交接给新成员".into())
         })?;
         Ok(PqRoomKeyHandoff {
+            binding: Some(self.handoff_binding(epoch)?),
             generation: self.pq_room_key_gen,
             pq_gen: self.pq_gen,
             encrypt_counter: self.encrypt_counter,
             pq_key_history: self
                 .pq_key_history
                 .iter()
+                .skip(
+                    self.pq_key_history
+                        .len()
+                        .saturating_sub(HANDOFF_HISTORY_GENERATIONS),
+                )
                 .map(|(generation, key)| (*generation, **key))
                 .collect(),
             recv_counters: self
@@ -404,18 +539,45 @@ impl MlsGroupState {
         })
     }
 
-    /// 安装交接来的房间密钥与其内层棘轮状态（加入者调用，H1）
+    /// 交接负载的绑定是否指向本状态这一代：不符就拒收并计数（H2/L7）
     ///
-    /// 与 `install_initial_pq_room_key` 的区别：代次、发送计数器、历史密钥与
-    /// 接收计数器全部同步安装，加入者从创建者的当前位置继续，而不是从 0 重来。
+    /// 旧格式（`binding` 为 `None`）一律拒收：没有绑定就无法证明同房间同代次。
     ///
     /// # Errors
     ///
-    /// 历史代次不早于当前代次或历史条数超限时返回错误（拒绝被构造的负载）。
+    /// 旧格式、群标识不符、代次不符或尚未加入群组时返回错误。
+    fn check_handoff_binding(
+        &self,
+        handoff: &PqRoomKeyHandoff,
+        epoch: u64,
+    ) -> Result<(), PqcError> {
+        let Some(bound) = handoff.binding else {
+            return Err(reject_handoff(format!(
+                "交接负载是旧版 v{PQ_HANDOFF_LEGACY_VERSION}（无房间/代次绑定），拒绝安装"
+            )));
+        };
+        let expect = self.handoff_binding(epoch)?;
+        if bound.group_id != expect.group_id {
+            return Err(reject_handoff("交接负载的群标识不属于本房间，拒绝安装"));
+        }
+        if bound.epoch != expect.epoch {
+            return Err(reject_handoff(format!(
+                "交接负载代次 {} 不是本状态代次 {}，拒绝安装",
+                bound.epoch, expect.epoch
+            )));
+        }
+        Ok(())
+    }
+
+    /// 交接负载的内部一致性校验：历史条数与代次关系
+    ///
+    /// # Errors
+    ///
+    /// 历史条数超过 [`HANDOFF_HISTORY_GENERATIONS`] 或历史代次不早于当前代次时返回错误。
     fn validate_pq_room_key_handoff(handoff: &PqRoomKeyHandoff) -> Result<(), PqcError> {
-        if handoff.pq_key_history.len() > ROOM_RATCHET_HISTORY {
+        if handoff.pq_key_history.len() > HANDOFF_HISTORY_GENERATIONS {
             return Err(PqcError::Format(format!(
-                "交接历史 {} 条超过上限 {ROOM_RATCHET_HISTORY}",
+                "交接历史 {} 条超过上限 {HANDOFF_HISTORY_GENERATIONS}",
                 handoff.pq_key_history.len()
             )));
         }
@@ -437,13 +599,18 @@ impl MlsGroupState {
     /// 与 `install_initial_pq_room_key` 的区别：代次、发送计数器、历史密钥与
     /// 接收计数器全部同步安装，加入者从创建者的当前位置继续，而不是从 0 重来。
     ///
+    /// `epoch` 是本代的代次（durable 的 `Epoch.n`），必须与负载绑定的代次一致。
+    ///
     /// # Errors
     ///
-    /// 历史代次不早于当前代次或历史条数超限时返回错误（拒绝被构造的负载）。
+    /// 绑定不符（旧格式、跨房间、跨代次）、历史条数超限或历史代次越界时返回错误；
+    /// 绑定拒收计入 `PqRoomKeyHandoff::reject_count`。
     pub fn install_pq_room_key_handoff(
         &mut self,
         handoff: &PqRoomKeyHandoff,
+        epoch: u64,
     ) -> Result<(), PqcError> {
+        self.check_handoff_binding(handoff, epoch)?;
         Self::validate_pq_room_key_handoff(handoff)?;
         self.pq_room_key = Some(Zeroizing::new(handoff.key));
         self.pq_room_key_gen = handoff.generation;
@@ -477,7 +644,9 @@ impl MlsGroupState {
     pub fn adopt_pq_room_key_handoff(
         &mut self,
         handoff: &PqRoomKeyHandoff,
+        epoch: u64,
     ) -> Result<(), PqcError> {
+        self.check_handoff_binding(handoff, epoch)?;
         if handoff.generation < self.pq_room_key_gen {
             return Err(PqcError::Crypto(format!(
                 "房间密钥代次回滚：交接 {} 早于本地 {}",
@@ -497,12 +666,46 @@ impl MlsGroupState {
         }
         Self::validate_pq_room_key_handoff(handoff)?;
         self.retire_current_pq_room_key();
-        self.install_pq_room_key_handoff(handoff)
+        self.install_pq_room_key_handoff(handoff, epoch)
+    }
+
+    /// 把上一代的交接负载带进本代（轮换继承，设计 §3.1）
+    ///
+    /// 轮换会新建 MLS 群，群标识随之改变，所以这里不能按群标识校验；能校验的是
+    /// 「负载绑在紧邻的上一代」：`epoch - 1`。校验通过后把群标识改绑到本状态自己的群，
+    /// 再按 [`Self::install_pq_room_key_handoff`] 安装。
+    ///
+    /// # Errors
+    ///
+    /// 旧格式（无绑定）、代次不是本代的上代、或安装校验失败时返回错误。
+    pub fn inherit_pq_room_key_handoff(
+        &mut self,
+        handoff: &PqRoomKeyHandoff,
+        epoch: u64,
+    ) -> Result<(), PqcError> {
+        let Some(bound) = handoff.binding else {
+            return Err(reject_handoff(format!(
+                "交接负载是旧版 v{PQ_HANDOFF_LEGACY_VERSION}（无房间/代次绑定），拒绝继承"
+            )));
+        };
+        let previous = epoch
+            .checked_sub(1)
+            .ok_or_else(|| reject_handoff(format!("代次 {epoch} 没有上一代，无法继承交接负载")))?;
+        if bound.epoch != previous {
+            return Err(reject_handoff(format!(
+                "交接负载代次 {} 不是本代 {epoch} 的上一代，拒绝继承",
+                bound.epoch
+            )));
+        }
+        let mut carried = handoff.clone();
+        carried.binding = Some(self.handoff_binding(epoch)?);
+        self.install_pq_room_key_handoff(&carried, epoch)
     }
 
     /// 被拒绝的越界 pq_gen 次数（H2）
+    #[cfg(test)]
     #[must_use]
-    pub const fn pq_gen_reject_count(&self) -> u64 {
+    pub(crate) const fn pq_gen_reject_count(&self) -> u64 {
         self.pq_gen_rejects
     }
 

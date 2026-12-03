@@ -69,6 +69,10 @@ pub(super) struct Sidecar {
     /// 上次用的种子，重试优先它。
     pub seed: String,
     pub state: Phase,
+    /// 已经落盘时的落点：只有「落盘成功、但 sidecar 删不掉」那一次会写，其余时候是 None。
+    /// 重下同一个 cid 时据此直接收场，不再并存出 `<name>.1.<ext>`（N14）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<PathBuf>,
 }
 
 impl Sidecar {
@@ -202,6 +206,7 @@ impl Resumable {
             wrote: 0,
             seed: seed.to_owned(),
             state: Phase::PausedOffline,
+            target: None,
         };
         let path = dir.join(format!("{}.json", card.cid));
         let side = match read_sidecar(&path, &seal) {
@@ -352,19 +357,43 @@ impl Resumable {
 
     /// 终检通过：.part 落到用户目录（不覆盖同名文件），删掉 sidecar。
     pub(super) fn finish(self, target: &Path) -> Result<PathBuf> {
+        self.finish_with(target, |path| fs::remove_file(path))
+    }
+
+    /// [`Self::finish`] 的本体。`remove` 只把「删 sidecar」这一步留成可替换的口子：单测拿它
+    /// 模拟删不掉（文件被别的进程占着），验证残留的 done 记录不会让重下并存出第二份。
+    pub(super) fn finish_with(
+        self,
+        target: &Path,
+        remove: impl Fn(&Path) -> std::io::Result<()>,
+    ) -> Result<PathBuf> {
         if !target.is_dir() {
             return Err(format!("目标目录不可用：{}", target.display()).into());
         }
         let path = place(&self.part(), target, &self.side.name)?;
-        if fs::remove_file(self.sidecar()).is_err() {
-            // 删不掉就标 done：sweep 之后会清（设计 §3.2）。
+        if remove(&self.sidecar()).is_err() {
+            // 删不掉就留一条 done 记录，并把落点一起记下：重下同一个 cid 时据此直接收场，
+            // 不会再并存出 `<name>.1.<ext>`；sweep 之后这条记录照旧清掉（设计 §3.2）。
             let mut done = self.side.clone();
             done.state = Phase::Done;
             done.verified = 0;
             done.wrote = 0;
-            write_sidecar(&self.sidecar(), &self.seal, &done)?;
+            done.target = Some(path.clone());
+            // 文件已经落盘：这条记录写不进去只是少一次「不必重下」的提醒，不该把成功报成失败。
+            let _ = write_sidecar(&self.sidecar(), &self.seal, &done);
         }
         Ok(path)
+    }
+
+    /// 上一趟已经落盘（`finish` 删不掉 sidecar 留下的 done 记录）：落点还在、大小对得上就
+    /// 返回它。重下同一个 cid 不该再并存一份；大小对不上说明用户动过文件，宁可不认。
+    pub(super) fn completed(&self) -> Option<PathBuf> {
+        if self.side.state != Phase::Done {
+            return None;
+        }
+        let path = self.side.target.clone()?;
+        let meta = fs::metadata(&path).ok()?;
+        (meta.is_file() && meta.len() == self.side.size).then_some(path)
     }
 
     /// 终检失败：.part 改名 `<name>.bad`（同目录），verified 归零，sidecar 留着可重下（设计 §5）。
@@ -750,6 +779,28 @@ mod tests {
         assert!(!path.with_file_name(format!("{}.part", id_hex(&manifest.cid))).exists());
         let parts = fs::read_dir(temp.path().join(format!("{}{SUFFIX}", room()))).unwrap().count();
         assert_eq!(parts, 0, "落盘后 sidecar 与 .part 都不该剩");
+    }
+
+    /// N14：sidecar 删不掉（被别的进程占着）时把落点写进 done 记录：重下同一个 cid 不再并存
+    /// 一份，落点被挪走之后才重新当「没下过」。
+    #[test]
+    fn finish_keeps_done_record_when_sidecar_is_stuck() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = sample(CHUNK_64K as usize * 2);
+        let (_manifest, card, store) = setup(temp.path(), &data, 2);
+        let target = temp.path().join("下载");
+        fs::create_dir(&target).unwrap();
+        let stuck = |_: &Path| Err(std::io::Error::other("sidecar 被占用"));
+        let path = store.finish_with(&target, stuck).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), data, "落盘本身照旧成功");
+        let again = Resumable::open(temp.path(), &card, &room(), &seed(), &DEVICE).unwrap();
+        assert_eq!(again.phase(), Phase::Done);
+        assert_eq!(again.completed(), Some(path.clone()), "记着落点就不该再下一份");
+        assert!(!again.part().exists(), "只看记录，不该凭空造出一个 .part");
+        // 落点被用户挪走：记录不再算「已下过」，重下照常落一份新的。
+        fs::remove_file(&path).unwrap();
+        let gone = Resumable::open(temp.path(), &card, &room(), &seed(), &DEVICE).unwrap();
+        assert_eq!(gone.completed(), None);
     }
 
     #[test]

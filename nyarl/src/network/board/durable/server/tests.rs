@@ -319,3 +319,123 @@
         // 已降到目标值：再次调用不再驱逐
         assert_eq!(hub.evict_waiters(), 0);
     }
+    /// L28：control 包有期限——到点由 sweep 从内存和磁盘上清掉，普通消息一条不少；
+    /// 过期之后连 peek 都不该再把它取出来。
+    #[test]
+    fn control_items_expire_on_sweep_and_normal_messages_survive() {
+        let (dir, hub) = open();
+        let (owner, public, room) = create(&hub);
+        let joined = admit(&hub, &owner, &public, &room);
+        // 一次轮换给两位成员各留一条成员更新包，期限是 CONTROL_TTL 而不是 DAY
+        let control: Vec<Id> = {
+            let all = hub.rooms.lock();
+            let queue = &all.get(&room).unwrap().room.queue;
+            assert_eq!(queue.len(), 2, "此时队列里只有两条成员更新包");
+            let now = now();
+            for item in queue.iter().filter(|i| i.control) {
+                assert!(
+                    item.until <= now + CONTROL_TTL,
+                    "control 包的期限仍是 {} 秒，没有收成 CONTROL_TTL",
+                    item.until - now
+                );
+            }
+            queue.iter().filter(|i| i.control).map(|i| i.key.clone()).collect()
+        };
+        // 房主再投一条普通消息：它按 DAY 保留
+        hub.change(&request(
+            &room,
+            &public.ed,
+            Command::Post {
+                epoch: 1,
+                blob: enc(b"hello"),
+            },
+        ))
+        .unwrap();
+        // 把成员更新包拨到过期（普通消息不动）：peek 不该再取出它们
+        {
+            let mut all = hub.rooms.lock();
+            let stored = all.get_mut(&room).unwrap();
+            for item in &mut stored.room.queue {
+                if item.control {
+                    item.until = now() - 1;
+                }
+            }
+        }
+        let (reply, _changed) = hub.peek(&request(&room, &joined.ed, Command::Next)).unwrap();
+        assert!(
+            matches!(reply, Some(Reply::Entry { control: false, .. })),
+            "过期的成员更新包不该再被取出来"
+        );
+        // sweep 之后内存里只剩普通消息，磁盘上的 control 包文件也一并清掉
+        hub.sweep().unwrap();
+        let normal: Vec<Id> = {
+            let all = hub.rooms.lock();
+            let queue = &all.get(&room).unwrap().room.queue;
+            assert!(queue.iter().all(|i| !i.control), "到点必须扫干净");
+            queue.iter().map(|i| i.key.clone()).collect()
+        };
+        assert_eq!(normal.len(), 1, "普通消息应当原样留着");
+        assert!(dir.path().join(&room).join(&normal[0]).exists());
+        for key in &control {
+            assert!(
+                !dir.path().join(&room).join(key).exists(),
+                "过期的成员更新包文件应当被删掉"
+            );
+        }
+    }
+
+    /// L28：单房的 control 包有数量上限——只留最新的 MAX_CONTROL 条，正常消息一条不动。
+    #[test]
+    fn control_items_are_capped_and_never_crowd_out_normal_messages() {
+        let t = now();
+        let owner = "a".repeat(64);
+        let member = "b".repeat(64);
+        let normal = |key: String| Item {
+            key,
+            epoch: 1,
+            control: false,
+            until: t + DAY,
+            bytes: 8,
+            waiting: [member.clone()].into(),
+        };
+        let mut room = Room {
+            owner: owner.clone(),
+            epoch: 1,
+            last: String::new(),
+            members: [owner.clone(), member.clone()].into(),
+            departed: Default::default(),
+            tickets: Default::default(),
+            queue: vec![normal("f".repeat(64))],
+            seen: Default::default(),
+            touched: t,
+        };
+        for i in 0..MAX_CONTROL + 8 {
+            room.queue.push(Item {
+                key: format!("{i:064x}"),
+                epoch: 1,
+                control: true,
+                until: t + CONTROL_TTL,
+                bytes: 8,
+                waiting: [member.clone()].into(),
+            });
+        }
+        room.queue.push(normal("0".repeat(64)));
+        room.prune(t);
+        let kept: Vec<Id> = room
+            .queue
+            .iter()
+            .filter(|i| i.control)
+            .map(|i| i.key.clone())
+            .collect();
+        let expected: Vec<Id> = (8..MAX_CONTROL + 8).map(|i| format!("{i:064x}")).collect();
+        assert_eq!(kept, expected, "留最新的一批，最老的 8 条先丢");
+        assert!(
+            room.queue.iter().any(|i| i.key == "f".repeat(64)),
+            "上限只针对 control 包，普通消息不动"
+        );
+        assert!(room.queue.iter().any(|i| i.key == "0".repeat(64)));
+        // 到点之后 control 包全清，普通消息（DAY）一条不少
+        room.prune(t + CONTROL_TTL + 1);
+        assert!(room.queue.iter().all(|i| !i.control), "到点必须清干净");
+        assert_eq!(room.queue.len(), 2, "两条普通消息都还在");
+    }

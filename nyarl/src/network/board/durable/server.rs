@@ -45,9 +45,33 @@ struct Room {
 impl Room {
     fn prune(&mut self, t: u64) {
         self.tickets.retain(|_, v| v.until > t);
-        self.queue
-            .retain(|i| !i.waiting.is_empty() && (i.control || i.until > t));
+        // L28：control 包同样按期限过期，不再永久占位
+        self.queue.retain(|i| !i.waiting.is_empty() && i.until > t);
+        self.cap_control();
         self.seen.retain(|_, v| *v > t);
+    }
+    /// L28：单房最多留最新的 [`MAX_CONTROL`] 条 control 包，超出时先丢最老的。
+    ///
+    /// 队列按投递先后排，所以「丢最老的」等于保留最近几次轮换留下的那些：还在等自己那代
+    /// 更新包的成员拿到的仍是最新的一批，正常消息一条都不动。异常堆积（同一个人长期离线、
+    /// 反复轮换）因此既吃不掉 [`MAX_QUEUE`] 的名额，也吃不掉单房的字节预算。
+    fn cap_control(&mut self) {
+        let mut excess = self
+            .queue
+            .iter()
+            .filter(|i| i.control)
+            .count()
+            .saturating_sub(MAX_CONTROL);
+        if excess == 0 {
+            return;
+        }
+        self.queue.retain(|i| {
+            let gone = i.control && excess > 0;
+            if gone {
+                excess -= 1;
+            }
+            !gone
+        });
     }
     fn active(&self, who: &str) -> bool {
         self.members.contains(who) && !self.departed.contains(who)
@@ -100,6 +124,18 @@ const MAX_ROOMS: usize = 128;
 /// 缓解 H6 的是 [`RECYCLE_IDLE`] 的空置回收。取 8：一个正常用户的群远不到 10 个。
 const MAX_ROOMS_PER_CREATOR: usize = 8;
 const MAX_QUEUE: usize = 1024;
+/// L28：control 包（每次轮换给每位成员各一条的成员更新包）的存活上限。
+///
+/// 它原先没有期限，永久占位：一次轮换留下的包能在队列里躺到房间被回收，长期离线的成员
+/// 回来还会被它们挡在正常消息前面。1 小时足够覆盖一次短暂离线；更久的离线本来也接不上
+/// ——链密钥每代推进一次，中间少一代就再也解不开，客户端按「这一段不可读」降级并要求
+/// 重新入群（见 client/gap.rs 的 Lost）。
+const CONTROL_TTL: u64 = 3600;
+/// L28：单房最多保留多少条未确认的 control 包，超出时先丢最老的。
+///
+/// 8 人的房间一次轮换最多 8 条，32 条 = 4 次轮换；只占 [`MAX_QUEUE`] 的 3%，
+/// 正常消息的保留窗口不会被它们挤掉。
+const MAX_CONTROL: usize = 32;
 /// 单房配额 512 MiB：两人各发一个 128 MiB 文件，在途约 342 MiB blob（333 MiB 数据 + 哨兵帧开销），
 /// 留 170 MiB 给文字消息与收尾写入（设计 §2.5）。
 const MAX_ROOM_BYTES: usize = 512 * 1024 * 1024;
@@ -193,7 +229,15 @@ impl Hub {
                 clean_files(&entry.path(), &BTreeSet::new())?;
                 continue;
             }
-            let room: Room = parse(&fs::read(meta)?)?;
+            let mut room: Room = parse(&fs::read(meta)?)?;
+            // L28：老版本把 control 包的期限写成「1 天后」。装载时夹到现行 TTL：升级后
+            // 它们最多再占一小时，而不是再占一整天。
+            let t = now();
+            for item in &mut room.queue {
+                if item.control {
+                    item.until = item.until.min(t.saturating_add(CONTROL_TTL));
+                }
+            }
             rooms.insert(
                 name,
                 Stored {
@@ -349,7 +393,7 @@ impl Hub {
                 }
             } else if let Some(i) = r.queue[start..]
                 .iter()
-                .find(|i| i.waiting.contains(who) && (i.control || i.until > now()))
+                .find(|i| i.waiting.contains(who) && i.until > now())
             {
                 Picked::Entry {
                     key: i.key.clone(),
@@ -622,7 +666,8 @@ impl Hub {
                 key,
                 epoch: r.epoch,
                 control,
-                until: t + DAY,
+                // L28：control 包有期限，普通投递仍是 DAY
+                until: t + if control { CONTROL_TTL } else { DAY },
                 bytes,
                 waiting,
             });

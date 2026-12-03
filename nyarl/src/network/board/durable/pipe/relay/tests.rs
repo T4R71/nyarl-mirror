@@ -102,18 +102,20 @@ async fn hello_reply(io: &mut DuplexStream, peer: &Peer) -> Frame {
 }
 
 /// 在给定的 registry / 名册上起一对连接，走完握手与配对，返回两侧的对端流与 transfer。
+/// 两侧的 Limits 分开传：超时类用例要把两侧的死线错开，否则对侧先收场会把连接直接关掉。
 async fn wire_pair(
     registry: &Arc<Registry>,
     hub: &Arc<Hub>,
     seed: &Peer,
     puller: &Peer,
-    limits: Limits,
+    seed_limits: Limits,
+    puller_limits: Limits,
 ) -> (DuplexStream, DuplexStream, u32) {
     let (seed_io, mut seed_end) = tokio::io::duplex(BUF);
-    run(seed_io, hub, registry, limits);
+    run(seed_io, hub, registry, seed_limits);
     let first = hello_ok_parse(&hello_reply(&mut seed_end, seed).await).unwrap();
     let (puller_io, mut puller_end) = tokio::io::duplex(BUF);
-    run(puller_io, hub, registry, limits);
+    run(puller_io, hub, registry, puller_limits);
     let second = hello_ok_parse(&hello_reply(&mut puller_end, puller).await).unwrap();
     assert_eq!(first, second);
     assert_eq!(paired_parse(&recv(&mut seed_end).await).unwrap(), ROLE_PULLER);
@@ -125,10 +127,19 @@ async fn wire_pair(
 async fn wired(
     limits: Limits,
 ) -> (DuplexStream, DuplexStream, Arc<Registry>, Arc<Hub>, TempDir, u32) {
-    let registry = Arc::new(Registry::new(limits));
+    wired_as(limits, limits).await
+}
+
+/// 两侧超时不同的 [`wired`]。
+async fn wired_as(
+    seed_limits: Limits,
+    puller_limits: Limits,
+) -> (DuplexStream, DuplexStream, Arc<Registry>, Arc<Hub>, TempDir, u32) {
+    let registry = Arc::new(Registry::new(seed_limits));
     let (seed, puller) = couple();
     let (dir, hub) = hub(&[seed.id(), puller.id()]);
-    let (seed_end, puller_end, transfer) = wire_pair(&registry, &hub, &seed, &puller, limits).await;
+    let (seed_end, puller_end, transfer) =
+        wire_pair(&registry, &hub, &seed, &puller, seed_limits, puller_limits).await;
     (seed_end, puller_end, registry, hub, dir, transfer)
 }
 
@@ -137,23 +148,44 @@ fn data_frame(transfer: u32, body: &[u8]) -> Vec<u8> {
     let payload = seal_chunk(&[3u8; 32], CHUNK_1M, 0, 0, body).unwrap();
     Frame::new(DATA, transfer, payload).encode(CHUNK_1M).unwrap()
 }
+/// N18：同键同角色的重复 HELLO 不让对端吃 BUSY 后干等 PAIR_TTL —— 旧的挂起项让位，新连接
+/// 接替等待，transfer 照旧；对端到达时与接替的那一条配对。已经配对的键仍是 BUSY。
 #[tokio::test]
-async fn same_key_twice_gets_same_transfer() {
-    let limits = Limits { pair: Duration::from_secs(5), ..Limits::default() };
+async fn same_key_twice_joins_the_wait() {
+    let limits = Limits { pair: Duration::from_secs(30), ..Limits::default() };
     let registry = Arc::new(Registry::new(limits));
     let (seed, puller) = couple();
     let (_dir, hub) = hub(&[seed.id(), puller.id()]);
     let (first_io, mut first) = tokio::io::duplex(BUF);
     run(first_io, &hub, &registry, limits);
     let transfer = hello_ok_parse(&hello_reply(&mut first, &seed).await).unwrap();
-    // 同一个键、同一个角色再来一次：transfer 照旧，但不再接进这条传输。
+    // 同一个键、同一个角色再来一次：transfer 照旧，旧的那条让位。
     let (second_io, mut second) = tokio::io::duplex(BUF);
     run(second_io, &hub, &registry, limits);
     let again = hello_reply(&mut second, &seed).await;
-    assert_eq!(hello_ok_parse(&again).unwrap(), transfer);
-    let reject = recv(&mut second).await;
-    assert_eq!(reject_parse(&reject).unwrap(), REJECT_BUSY);
-    assert_eq!(registry.slots(), 1);
+    assert_eq!(hello_ok_parse(&again).unwrap(), transfer, "同一个键照旧报同一个 transfer");
+    let old = recv(&mut first).await;
+    assert_eq!(reject_parse(&old).unwrap(), REJECT_NO_SEED, "旧连接要让位并明确收场");
+    assert_eq!(registry.slots(), 1, "接替不新增挂起槽");
+    assert_eq!(registry.room_usage(&ROOM).waiting, 1);
+    for _ in 0..100 {
+        if registry.global().active == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(registry.global().active, 1, "旧连接收场之后只算一条");
+    // 对端到达：与接替的那条配对。
+    let (third_io, mut third) = tokio::io::duplex(BUF);
+    run(third_io, &hub, &registry, limits);
+    assert!(hello_ok_parse(&hello_reply(&mut third, &puller).await).is_ok());
+    assert_eq!(paired_parse(&recv(&mut third).await).unwrap(), ROLE_SEED);
+    assert_eq!(paired_parse(&recv(&mut second).await).unwrap(), ROLE_PULLER);
+    // 已配对的键再来一次同角色 HELLO：一条连接只服务一次传输，仍是 BUSY。
+    let (fourth_io, mut fourth) = tokio::io::duplex(BUF);
+    run(fourth_io, &hub, &registry, limits);
+    assert_eq!(hello_ok_parse(&hello_reply(&mut fourth, &seed).await).unwrap(), transfer);
+    assert_eq!(reject_parse(&recv(&mut fourth).await).unwrap(), REJECT_BUSY);
 }
 
 #[tokio::test]
@@ -388,8 +420,11 @@ fn member_waiting_is_capped() {
 /// H4：一端只发 PONG、另一端不产出数据：进展死线一到就 ABORT_IDLE 关连接。
 #[tokio::test]
 async fn ping_only_peer_is_aborted_idle() {
-    let limits = Limits { progress: Duration::from_millis(80), ..Limits::default() };
-    let (seed, _puller, _registry, _hub, _dir, transfer) = wired(limits).await;
+    // 两侧的死线要错开：只让种子侧那条先到点。对侧先收场等于整条传输结束，本侧会直接
+    // 关连接而不写 ABORT（那是正常收场），这条用例就变成看谁先到点。
+    let seed_limits = Limits { progress: Duration::from_millis(80), ..Limits::default() };
+    let puller_limits = Limits { progress: Duration::from_secs(30), ..Limits::default() };
+    let (seed, _puller, _registry, _hub, _dir, transfer) = wired_as(seed_limits, puller_limits).await;
     let (mut rd, mut wr) = tokio::io::split(seed);
     let frame = pong(transfer).unwrap();
     tokio::spawn(async move {

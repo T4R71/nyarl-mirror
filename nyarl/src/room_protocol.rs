@@ -11,7 +11,8 @@ use base64::Engine as _;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, Verifier as _, VerifyingKey};
 use sha2::{Digest as _, Sha256};
 
-pub const DEVELOPMENT_PROTOCOL_RELEASE_BLOCKER: &str =
+#[cfg(test)]
+const DEVELOPMENT_PROTOCOL_RELEASE_BLOCKER: &str =
     "development room bootstrap protocol is active; frozen RoomGenesisCore/InviteCore is absent";
 pub const DEVELOPMENT_INVITE_TTL_MS: u64 = 1_800_000;
 pub const DEVELOPMENT_CREATE_CAPABILITY_TTL_MS: u64 = 1_800_000;
@@ -52,8 +53,9 @@ const SIGNED_GENESIS_LEN: usize = 2 + 32 + 32 + 32 + 32 + 1 + 32 + 64;
 /// v3 的签名 genesis：单指纹位换成固定指纹槽（主 + 备用）。
 const SIGNED_GENESIS_LEN_V3: usize = SIGNED_GENESIS_LEN - FINGERPRINT_LEN + FINGERPRINT_SET_SLOT_LEN;
 
+#[cfg(test)]
 #[must_use]
-pub const fn formal_release_eligible() -> bool {
+const fn formal_release_eligible() -> bool {
     false
 }
 

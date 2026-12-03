@@ -6,12 +6,16 @@
 //! `NYARL_LYREBIRD_BIN` to select explicitly installed binaries.
 
 pub use super::endpoint::{parse_host_port, validate_direct_local_endpoint_import, is_direct_local_ip};
-use super::endpoint::{normalize_socket_addr, validate_direct_local_host, validate_destination, parse_port};
+use super::endpoint::{validate_destination, parse_port};
+#[cfg(test)]
+use super::endpoint::{normalize_socket_addr, validate_direct_local_host};
 use fast_socks5::client::{Config as SocksConfig, Socks5Stream};
 use parking_lot::RwLock;
 use rand::RngCore as _;
 use std::ffi::OsString;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
+#[cfg(test)]
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -125,7 +129,8 @@ pub fn is_tor_ready() -> bool {
 /// # Errors
 ///
 /// Returns an error when address validation or connection setup fails.
-pub async fn connect_with_tor(
+#[cfg(test)]
+pub(crate) async fn connect_with_tor(
     host: &str,
     port: u16,
     use_tor: bool,
@@ -140,6 +145,7 @@ pub async fn connect_with_tor(
     }
 }
 
+#[cfg(test)]
 async fn connect_direct_local(host: &str, port: u16) -> Result<tokio::net::TcpStream, String> {
     tokio::time::timeout(SOCKS_CONNECT_TIMEOUT, async {
         let endpoints = resolve_direct_local_endpoints(host, port).await?;
@@ -171,6 +177,7 @@ async fn connect_direct_local(host: &str, port: u16) -> Result<tokio::net::TcpSt
     .map_err(|_elapsed| "direct local connection timed out".to_owned())?
 }
 
+#[cfg(test)]
 async fn resolve_direct_local_endpoints(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
     validate_direct_local_host(host)?;
 
@@ -682,7 +689,6 @@ mod tests {
             "10.0.0.1",
             "172.16.0.1",
             "192.168.1.1",
-            "169.254.1.1",
             "::1",
             "fc00::1",
             "fdff::1",
@@ -701,6 +707,7 @@ mod tests {
             "192.0.2.1",
             "224.0.0.1",
             "255.255.255.255",
+            "169.254.1.1",
             "::",
             "2001:4860:4860::8888",
             "fe80::1",

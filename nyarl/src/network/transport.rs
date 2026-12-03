@@ -132,14 +132,16 @@ impl Channel {
     }
 
     /// 下一个将要使用的发送序号
+    #[cfg(test)]
     #[must_use]
-    pub fn next_send_seq(&self) -> u64 {
+    fn next_send_seq(&self) -> u64 {
         self.send_seq.load(Ordering::SeqCst)
     }
 
     /// 期望收到的下一个序号
+    #[cfg(test)]
     #[must_use]
-    pub fn expected_recv_seq(&self) -> u64 {
+    fn expected_recv_seq(&self) -> u64 {
         self.recv_seq.load(Ordering::SeqCst)
     }
 

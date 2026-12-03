@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, ToSocketAddrs as _};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs as _};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -116,11 +116,55 @@ pub(super) fn normalize_socket_addr(endpoint: SocketAddr) -> Result<SocketAddr, 
 }
 
 /// Return whether an address is permitted by the `DirectLocalOnly` profile.
+///
+/// The profile exists so a room code can point at this host or at a peer on the
+/// same LAN. That admits exactly two families: loopback (`127.0.0.0/8`, `::1`)
+/// and the private-use blocks (`10.0.0.0/8`, `172.16.0.0/12`,
+/// `192.168.0.0/16`, `fc00::/7`). Every other class below is refused by an
+/// explicit rule, because each one fails the "this is the machine or its LAN"
+/// test for its own reason:
+///
+/// - Unspecified (`0.0.0.0`, `::`) carries no destination: the kernel picks a
+///   local address at connect time, so the peer that answers is not the address
+///   this function approved and the post-connect peer check can never match.
+/// - Multicast (`224.0.0.0/4`, `ff00::/8`) and broadcast (`255.255.255.255`)
+///   name a group instead of a peer; a TCP connection to them either fails or
+///   reaches whichever member won the race, so the validated address says
+///   nothing about who was reached.
+/// - Link-local (`169.254.0.0/16`, `fe80::/10`) is not part of the LAN a room
+///   code is meant to name, and `169.254.169.254` is the instance metadata
+///   service on cloud hosts, so admitting the block turns "import this room
+///   code" into a request to that host's credentials. IPv6 link-local is
+///   unusable here anyway: it needs a scope id to be routable and the wire
+///   format carries none (see `validate_direct_local_host`). The cost of this
+///   rule is that a machine with no DHCP lease only holds an APIPA
+///   `169.254.x.x` address and has to be reached over loopback or RFC 1918
+///   instead.
+/// - Public, CGNAT (`100.64.0.0/10`), documentation and reserved ranges are
+///   simply not local, so the profile does not cover them.
+///
+/// IPv4-mapped IPv6 input is normalized to IPv4 first, so
+/// `::ffff:169.254.169.254` is subject to the IPv4 rules rather than slipping
+/// through as an unrelated `::ffff:0:0/96` address.
 pub fn is_direct_local_ip(ip: IpAddr) -> bool {
     match normalize_ip(ip) {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
-        IpAddr::V6(v6) => v6 == Ipv6Addr::LOCALHOST || is_ipv6_unique_local(v6),
+        IpAddr::V4(v4) => is_direct_local_v4(v4),
+        IpAddr::V6(v6) => is_direct_local_v6(v6),
     }
+}
+
+fn is_direct_local_v4(ip: Ipv4Addr) -> bool {
+    if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() || ip.is_link_local() {
+        return false;
+    }
+    ip.is_loopback() || ip.is_private()
+}
+
+fn is_direct_local_v6(ip: Ipv6Addr) -> bool {
+    if ip.is_unspecified() || ip.is_multicast() || is_ipv6_link_local(ip) {
+        return false;
+    }
+    ip.is_loopback() || is_ipv6_unique_local(ip)
 }
 
 fn normalize_ip(ip: IpAddr) -> IpAddr {
@@ -132,6 +176,12 @@ fn normalize_ip(ip: IpAddr) -> IpAddr {
 
 const fn is_ipv6_unique_local(ip: Ipv6Addr) -> bool {
     ip.octets()[0] & 0xfe == 0xfc
+}
+
+/// `fe80::/10`: the first ten bits are `1111111010`, i.e. first octet
+/// `0xfe` and the top two bits of the second octet `10`.
+const fn is_ipv6_link_local(ip: Ipv6Addr) -> bool {
+    ip.octets()[0] == 0xfe && ip.octets()[1] & 0xc0 == 0x80
 }
 
 pub(super) fn validate_destination(host: &str, port: u16) -> Result<(), String> {
@@ -158,4 +208,47 @@ pub(super) fn parse_port(value: &str) -> Result<u16, String> {
         return Err("port must not be zero".to_owned());
     }
     Ok(port)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn allowed(value: &str) -> bool {
+        is_direct_local_ip(value.parse().expect("valid IP literal"))
+    }
+
+    #[test]
+    fn direct_local_allows_loopback_and_rfc1918() {
+        for value in ["127.0.0.1", "10.1.2.3", "192.168.1.10", "::1"] {
+            assert!(allowed(value), "expected {value} to be allowed");
+        }
+    }
+
+    #[test]
+    fn direct_local_rejects_unspecified_multicast_and_broadcast() {
+        for value in [
+            "0.0.0.0",
+            "::",
+            "224.0.0.1",
+            "239.255.255.250",
+            "255.255.255.255",
+            "ff02::1",
+        ] {
+            assert!(!allowed(value), "expected {value} to be rejected");
+        }
+    }
+
+    #[test]
+    fn direct_local_rejects_link_local_and_metadata_endpoint() {
+        for value in [
+            "169.254.169.254",
+            "169.254.0.1",
+            "fe80::1",
+            "febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "::ffff:169.254.169.254",
+        ] {
+            assert!(!allowed(value), "expected {value} to be rejected");
+        }
+    }
 }

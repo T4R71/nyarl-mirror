@@ -150,7 +150,8 @@ struct Waiter {
     ready: oneshot::Sender<u8>,
 }
 
-/// 配对表里的一条登记：先到者的角色（后到者眼中的「对面是谁」）、已登记连接数（0..=2）、
+/// 配对表里的一条登记：先到者的角色（后到者眼中的「对面是谁」）、已登记连接数（正常 1..=2；
+/// 同键同角色接替时旧连接还没收场会短暂更大，每条连接收场各减一，减到 0 才摘掉登记）、
 /// 最后活动时刻（秒）：挂起项用它判 30 s，在跑项用它判 120 s。
 struct Slot {
     transfer: u32,
@@ -230,6 +231,22 @@ impl Registry {
                 return Place::Paired { transfer, peer: first, half: waiter.half };
             }
         }
+        if let Some((transfer, _, true, _)) = state {
+            // 同一个键、同一个角色又报了一次 HELLO（多半是对端的上一条连接死在没察觉的时候）：
+            // 让旧的那条让位、新连接接替等待，transfer 照旧（N18）。这里不占新额度 —— 挂起
+            // 项本来就按槽计数，接替不改变槽数；旧连接的 ready 通道在这里被丢掉，它的
+            // `timeout(pair, ready)` 立刻返回 Ok(Err)，回一帧 REJECT(no_seed) 后关掉。
+            let (mine, theirs) = channels();
+            let (ready, waiting) = oneshot::channel();
+            if let Some(slot) = inner.slots.get_mut(&key) {
+                slot.wait = Some(Waiter { half: theirs, ready });
+                slot.live = slot.live.saturating_add(1);
+                slot.touched = now();
+            }
+            inner.global.active = inner.global.active.saturating_add(1);
+            inner.rooms.entry(key.room).or_default().touched = now();
+            return Place::Wait { transfer, half: mine, ready: waiting };
+        }
         {
             let (active, _) = tally(&inner, &key.room, None);
             let (mine, hanging) = tally(&inner, &key.room, Some(who));
@@ -241,7 +258,7 @@ impl Registry {
                 return Place::Denied { code: REJECT_BUSY };
             }
         }
-        // 同一个键上一次传输还没收场：一条连接只服务一次传输，回 BUSY。收场过（live == 0）
+        // 同一个键上一次传输已经配对在跑：一条连接只服务一次传输，回 BUSY。收场过（live == 0）
         // 就沿用 transfer 重开一次等待。
         if let Some((transfer, _, _, live)) = state {
             if live > 0 {

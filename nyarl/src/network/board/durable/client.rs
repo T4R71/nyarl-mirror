@@ -1,7 +1,7 @@
 use super::super::{Attachment, BoardEvent as Ev, BoardInput as Input};
 use super::{
     cipher::{self, Epoch, JoinKeys, Joiner, Keys, Member, Payload, Public},
-    local::Store,
+    local::{StorageFailure, Store},
     *,
 };
 use super::pull_client::{self, PullEvent, Pulls};
@@ -14,6 +14,9 @@ use std::{
     sync::Arc,
 };
 use tokio::sync::mpsc;
+
+mod gap;
+use gap::Lost;
 
 #[derive(Serialize, Deserialize)]
 struct Admin {
@@ -159,6 +162,26 @@ impl Disk {
         a.txn = Some(Txn { cmd, next });
         Ok(())
     }
+    /// 原子「读并推进」（L6）：同一把锁内解出一条投递，并把推进后的读取位置整份落盘。
+    ///
+    /// 崩溃只可能落在这两步之前或之后：之前位置没动，重投还能读出（at-least-once）；
+    /// 之后位置已在盘上，同一条重投由 `Epoch::seen` 认出来（`Ok(None)`），调用方确认掉即可，
+    /// 不再当新消息投一次。落盘失败直接把会话打断（`StorageFailure`），不会留下盘上盘下不一致。
+    fn deliver(&mut self, store: &Store, epoch: u64, blob: &str) -> Result<Option<Payload>> {
+        let key = id(blob.as_bytes());
+        let state = self
+            .epoch
+            .as_mut()
+            .filter(|e| e.n == epoch)
+            .ok_or("缺少本代入群凭据")?;
+        if state.seen(&key) {
+            return Ok(None);
+        }
+        let owner = self.owner.as_ref().ok_or("缺少群主身份")?;
+        let payload = state.read(&self.room, owner, blob)?;
+        store.save(self)?;
+        Ok(Some(payload))
+    }
 }
 #[derive(Debug)]
 struct Denied(String);
@@ -259,10 +282,6 @@ async fn commit_admin(d: &mut Disk, store: &Store) -> Result<()> {
     a.members = txn.next;
     store.save(d)
 }
-struct Shown {
-    key: Id,
-    snapshot: String,
-}
 enum Event {
     Net(Result<Reply>),
     Ack(Result<()>),
@@ -273,7 +292,7 @@ struct Chat<'a, F: FnMut(Ev)> {
     d: Disk,
     store: Store,
     emit: &'a mut F,
-    shown: Option<Shown>,
+    shown: Option<Id>,
     skip: Option<Id>,
     deferred: VecDeque<Input>,
     last_file: Option<Attachment>,
@@ -285,6 +304,8 @@ struct Chat<'a, F: FnMut(Ev)> {
     pulls: Pulls,
     /// 拉取通道的事件：会话主循环的第三条分支
     pulls_inbox: mpsc::UnboundedReceiver<PullEvent>,
+    /// L28：读不出来的那一段（只报一次，见 gap.rs）
+    lost: Lost,
 }
 impl<F: FnMut(Ev)> Chat<'_, F> {
     async fn ack(&mut self) -> Result<()> {
@@ -329,18 +350,24 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
                     return Err("投递摘要无效".into());
                 }
                 if control {
-                    let d = &mut self.d;
-                    if epoch == 0 || d.n() != 0 && epoch != d.n() + 1 {
-                        return Err("成员更新顺序异常".into());
+                    // L28：已越过的代次直接确认、缺代的这一段降级；只有相邻代要装
+                    if self.control_skip(&key, epoch)? {
+                        return Ok(());
                     }
-                    let (state, owner, chain) = cipher::install(
-                        &d.room,
-                        &d.who,
+                    let installed = cipher::install(
+                        &self.d.room,
+                        &self.d.who,
                         epoch,
                         &blob,
-                        d.chain,
-                        d.joining.as_ref().map(|j| &j.keys),
-                    )?;
+                        self.d.chain,
+                        self.d.joining.as_ref().map(|j| &j.keys),
+                    );
+                    let (state, owner, chain) = match installed {
+                        Ok(installed) => installed,
+                        // 相邻代却装不上（链密钥对不上、包已损坏）：同样只降级、不断连
+                        Err(e) => return self.hole(key, Some(e.to_string())),
+                    };
+                    let d = &mut self.d;
                     d.owner = Some(owner);
                     d.chain = chain;
                     d.epoch = Some(state);
@@ -351,19 +378,15 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
                     // 成员变更之后房主补发一次本代的 op 1（幂等，设计 §4.4）
                     self.announce_room_key().await;
                 } else {
-                    let read = {
-                        let state = self
-                            .d
-                            .epoch
-                            .as_ref()
-                            .filter(|e| e.n == epoch)
-                            .ok_or("缺少本代入群凭据")?;
-                        let owner = self.d.owner.as_ref().ok_or("缺少群主身份")?;
-                        state.read(&self.d.room, owner, &blob)
-                    };
-                    let payload = match read {
-                        Ok(payload) => payload,
-                        Err(_) => return self.rejected(key).await,
+                    let payload = match self.d.deliver(&self.store, epoch, &blob) {
+                        Ok(Some(payload)) => payload,
+                        // 崩溃前已读过、位置也落了盘：同一条重投直接确认掉，不再投一次
+                        Ok(None) => {
+                            self.d.ack = Some(key);
+                            return Ok(());
+                        }
+                        Err(e) if e.is::<StorageFailure>() => return Err(e),
+                        Err(_) => return self.rejected(epoch, key).await,
                     };
                     if payload.control() {
                         return self.control(key, payload).await;
@@ -380,10 +403,7 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
                         for notice in step.notices {
                             self.announce(notice);
                         }
-                        // 帧已经解开：无论收没收下都要推进本机读状态，否则后续帧解不开
-                        if let Some(epoch) = self.d.epoch.as_mut() {
-                            epoch.commit_read(payload.snapshot);
-                        }
+                        // 读取位置已由 deliver 先落盘：这里只决定确认还是跳过
                         if step.ack {
                             self.d.ack = Some(key);
                         } else {
@@ -403,9 +423,6 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
                                 out.push(bytes.to_vec());
                                 Ok(())
                             });
-                        }
-                        if let Some(epoch) = self.d.epoch.as_mut() {
-                            epoch.commit_read(payload.snapshot);
                         }
                         self.d.ack = Some(key);
                         for bytes in out {
@@ -432,10 +449,7 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
                             file,
                         })
                     }
-                    self.shown = Some(Shown {
-                        key: key.clone(),
-                        snapshot: payload.snapshot,
-                    });
+                    self.shown = Some(key.clone());
                     (self.emit)(Ev::DisplayToken(key));
                 }
             }
@@ -468,7 +482,11 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
         (self.emit)(ev);
     }
     /// 读不开的投递：缺房间密钥就请房主补发 op 1，否则按旧做法跳过并不确认（设计 §4.4）
-    async fn rejected(&mut self, key: Id) -> Result<()> {
+    async fn rejected(&mut self, epoch: u64, key: Id) -> Result<()> {
+        // L28：代次比本机新——这一段的成员更新包已经不在中继上了，这些消息永远解不开
+        if epoch > self.d.n() {
+            return self.hole(key, None);
+        }
         self.skip = Some(key);
         if self.d.epoch.as_ref().is_some_and(|e| !e.has_room_key()) {
             (self.emit)(Ev::Problem("房间密钥未安装，已向房主请求重发。".into()));
@@ -620,13 +638,8 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
     async fn input(&mut self, action: Input, inbox: &mut mpsc::Receiver<Input>) -> Result<bool> {
         let action = match action {
             Input::Displayed(key) => {
-                if self.shown.as_ref().is_some_and(|p| p.key == key) {
-                    let p = self.shown.take().unwrap();
-                    self.d
-                        .epoch
-                        .as_mut()
-                        .ok_or("缺少群状态")?
-                        .commit_read(p.snapshot);
+                if self.shown.as_ref() == Some(&key) {
+                    self.shown = None;
                     self.d.ack = Some(key);
                     self.store.save(&self.d)?;
                 }
@@ -900,6 +913,7 @@ pub(in crate::network::board) async fn session(
         incoming,
         pulls,
         pulls_inbox,
+        lost: Lost::default(),
     };
     // 房主在会话开始时补发一次本代的 op 1（幂等，设计 §4.4）
     c.announce_room_key().await;

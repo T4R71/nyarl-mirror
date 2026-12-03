@@ -5,16 +5,23 @@
 mod room;
 pub use room::*;
 
+#[cfg(test)]
 use crate::error::PqcError;
+#[cfg(test)]
 use blake2::Digest as _;
+#[cfg(test)]
 use hkdf::Hkdf;
+#[cfg(test)]
 use sha2::Sha256;
+#[cfg(test)]
 use zeroize::Zeroizing;
 
 /// 房间历史消息密钥派生标签（v4：派生源是房间的 `PqRoomKey`）
-pub const HISTORY_KEY_INFO_LABEL: &[u8] = b"nyarl-history-v4";
+#[cfg(test)]
+const HISTORY_KEY_INFO_LABEL: &[u8] = b"nyarl-history-v4";
 /// 房间历史条目 MAC 密钥派生标签
-pub const HISTORY_MAC_INFO_LABEL: &[u8] = b"nyarl-history-v4-mac";
+#[cfg(test)]
+const HISTORY_MAC_INFO_LABEL: &[u8] = b"nyarl-history-v4-mac";
 
 /// HKDF-SHA256 扩展：从主密钥派生长度为 `key_len` 的派生密钥
 ///
@@ -23,7 +30,8 @@ pub const HISTORY_MAC_INFO_LABEL: &[u8] = b"nyarl-history-v4-mac";
 /// # Errors
 ///
 /// 当 HKDF 扩展失败时返回 `PqcError`。
-pub fn hkdf_expand(
+#[cfg(test)]
+fn hkdf_expand(
     master: &[u8],
     info: &[u8],
     key_len: usize,
@@ -40,7 +48,8 @@ pub fn hkdf_expand(
 /// # Errors
 ///
 /// 当 HKDF 扩展失败时返回 `PqcError`。
-pub fn hkdf_expand_32(master: &[u8], info: &[u8]) -> Result<[u8; 32], PqcError> {
+#[cfg(test)]
+fn hkdf_expand_32(master: &[u8], info: &[u8]) -> Result<[u8; 32], PqcError> {
     let okm = hkdf_expand(master, info, 32)?;
     let mut key = [0u8; 32];
     key.copy_from_slice(&okm);
@@ -57,7 +66,8 @@ pub fn hkdf_expand_32(master: &[u8], info: &[u8]) -> Result<[u8; 32], PqcError> 
 /// # Errors
 ///
 /// 当 HKDF 扩展失败时返回 `PqcError`。
-pub fn derive_history_key(
+#[cfg(test)]
+fn derive_history_key(
     room_key: &[u8; 32],
     room_id: &[u8; 32],
     generation: u32,
@@ -85,7 +95,8 @@ pub fn derive_history_key(
 /// # Errors
 ///
 /// 当 HKDF 扩展失败时返回 `PqcError`。
-pub fn derive_history_mac_key(history_key: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, PqcError> {
+#[cfg(test)]
+fn derive_history_mac_key(history_key: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>, PqcError> {
     let mut mac_key = Zeroizing::new([0u8; 32]);
     hkdf_expand_into(history_key, HISTORY_MAC_INFO_LABEL, mac_key.as_mut())?;
     Ok(mac_key)
@@ -98,7 +109,8 @@ pub fn derive_history_mac_key(history_key: &[u8; 32]) -> Result<Zeroizing<[u8; 3
 /// # Panics
 ///
 /// 当 `BLAKE2b` 输出不足 32 字节时崩溃（理论上不会发生）。
-pub fn derive_transport_key(shared_secret: &[u8; 32]) -> [u8; 32] {
+#[cfg(test)]
+fn derive_transport_key(shared_secret: &[u8; 32]) -> [u8; 32] {
     let mut hasher = blake2::Blake2b512::new();
     hasher.update(shared_secret);
     hasher.update(b"nyarl-transport-v1");

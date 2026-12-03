@@ -197,6 +197,10 @@ impl Puller {
         let device = self.device.to_bytes();
         let mut store =
             state::Resumable::open(&self.root, &self.card, &room, &id_hex(&self.seed), &device)?;
+        // 上一趟已经落盘、只是 sidecar 删不掉：同一个 cid 直接收场，不再下第二份（N14）。
+        if let Some(path) = store.completed() {
+            return Ok(Outcome::Done { path, size: self.card.size });
+        }
         if store.manifest().is_none() {
             match self.manifest(pipe, &mut store).await? {
                 Flow::Go => {}
@@ -596,11 +600,13 @@ struct Pipe<S> {
     moved: Instant,
 }
 
-/// 读到的结果：一帧、空闲超时、对端断开。
+/// 读到的结果：一帧、空闲超时、对端断开、或帧长超过卡片这一档的上限。
 enum Incoming {
     Frame(Frame),
     Idle,
     Closed,
+    /// 对端声明的帧尾超过卡片这一档允许的上限（典型：种子按 1 MiB 档发，卡片是 64 KiB 档）。
+    Oversize { kind: u8, tail: usize, limit: usize },
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Pipe<S> {
@@ -652,8 +658,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Pipe<S> {
             ABORT => u16::from_be_bytes([payload[1], payload[2]]) as usize,
             _ => 0,
         };
-        if tail > tail_limit(kind, self.chunk) {
-            return Err(format!("帧尾巴超过上限：{tail} 字节").into());
+        let limit = tail_limit(kind, self.chunk);
+        if tail > limit {
+            return Ok(Incoming::Oversize { kind, tail, limit });
         }
         let at = raw.len();
         raw.resize(at + tail, 0);
@@ -687,6 +694,8 @@ fn fixed_len(kind: u8) -> Result<usize> {
 
 /// 变长帧的续读上限：先量再分配，不让对端的声明长度变成我们的内存。
 /// DATA 的尾巴是密文：片明文（chunk + 48B 内头）再加 sealed_box 的 24B nonce 与 16B tag。
+/// 这里用的是**卡片自己的 chunk**，所以比中继的 CHUNK_1M 上限严：别档的帧在 [`reply`] 里
+/// 折成可重试的暂停（N16）。
 fn tail_limit(kind: u8, chunk: u32) -> usize {
     match kind {
         DATA => chunk as usize + super::DATA_FIXED - HEADER - 16,
@@ -733,6 +742,19 @@ where
             reason: "连接断开了".into(),
             retry: true,
         }),
+        Incoming::Oversize { kind, tail, limit } => {
+            // 中继看不到卡片的分档（chunk 在 MLS 密文里），DATA 只能按 CHUNK_1M 的上限放行，
+            // 所以「帧比我们这一档能吃的还大」只能在拉取侧判（N16）。这是对端的协议错，不是
+            // 本机的故障：换一颗种子还有救，按可重试的暂停收场，不把整份文件判死。
+            let bytes = abort(pipe.transfer, ABORT_FRAME, "帧超过卡片的分片大小")?;
+            let _ = pipe.write(&bytes).await;
+            Reply::Outcome(Outcome::Paused {
+                reason: format!(
+                    "对端发的帧超过卡片上限：0x{kind:02x} 声明 {tail} 字节 > {limit} 字节"
+                ),
+                retry: true,
+            })
+        }
     })
 }
 

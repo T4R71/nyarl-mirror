@@ -4,14 +4,14 @@
 //! 改名只改这一处。
 //!
 //! 对外不显示任何名字：窗口标题是空串，引导文案与磁盘上的目录名、文件名都是纯
-//! 功能名。旧数据靠 [`migrate_legacy_layout`] / [`migrate_legacy_log`] 按名字链
+//! 功能名。旧数据靠 `migrate_legacy_layout` / [`migrate_legacy_log`] 按名字链
 //! 迁到当前名，因此旧名常量（`LEGACY_*` / `ORIGINAL_*`）必须保留。
 //!
 //! 不在这里的东西：`b"nyarl-*"` 密码学域标签与 `default_room_id` 的域串。它们参与
 //! 密钥派生与房间标识，改名会让已加密数据解不开、旧房间对不上。
 //!
 //! 文件系统路径不参与任何密钥派生（见 `crate::crypto::kdf`：输入是固定标签与
-//! 主机名/机器码），所以数据目录与容器文件名可以整体改名，见 [`migrate_legacy_layout`]。
+//! 主机名/机器码），所以数据目录与容器文件名可以整体改名，见 `migrate_legacy_layout`。
 //!
 //! ## 数据根
 //!
@@ -27,41 +27,55 @@ use std::sync::OnceLock;
 ///
 /// 日志与提示都写成不含名字的整句，不再把本值拼进句子里：空串拼进
 /// 「{} 守护进程」这类模板会留下双空格与空冒号。
-pub const DISPLAY_NAME: &str = "";
+#[cfg(test)]
+const DISPLAY_NAME: &str = "";
 /// 窗口标题：对外不显示任何名字。
 pub const WINDOW_TITLE: &str = "";
 
 /// 首次引导标题（中/英）。
-pub const ONBOARDING_TITLE_ZH: &str = "欢迎";
-pub const ONBOARDING_TITLE_EN: &str = "Welcome";
+#[cfg(test)]
+const ONBOARDING_TITLE_ZH: &str = "欢迎";
+#[cfg(test)]
+const ONBOARDING_TITLE_EN: &str = "Welcome";
 /// 首次引导完成按钮（中/英）。
-pub const ONBOARDING_FINISH_ZH: &str = "开始";
-pub const ONBOARDING_FINISH_EN: &str = "Start";
+#[cfg(test)]
+const ONBOARDING_FINISH_ZH: &str = "开始";
+#[cfg(test)]
+const ONBOARDING_FINISH_EN: &str = "Start";
 
 // 落盘名字只用功能名。每个名字有两代旧名：`LEGACY_*` 是上一代，`ORIGINAL_*` 是
 // 最初那一代；`migrate_legacy_layout` / `migrate_legacy_log` 按这条链把旧数据搬到
 // 当前名（见 [`migrate_name_chain`]）。
 
 /// 数据目录名前缀，目录为 `./<前缀>-<端口>`。
-pub const DATA_DIR_PREFIX: &str = "data";
+#[cfg(test)]
+const DATA_DIR_PREFIX: &str = "data";
 /// 上一代数据目录名前缀（`archive-data-<端口>`）。
-pub const LEGACY_DATA_DIR_PREFIX: &str = "archive-data";
+#[cfg(test)]
+const LEGACY_DATA_DIR_PREFIX: &str = "archive-data";
 /// 最初的数据目录名前缀（`nyarl-data-<端口>`）。
-pub const ORIGINAL_DATA_DIR_PREFIX: &str = "nyarl-data";
+#[cfg(test)]
+const ORIGINAL_DATA_DIR_PREFIX: &str = "nyarl-data";
 
 /// 数据目录里的单文件加密容器名。
-pub const CONTAINER_FILE_NAME: &str = "store.dat";
+#[cfg(test)]
+const CONTAINER_FILE_NAME: &str = "store.dat";
 /// 上一代容器名。
-pub const LEGACY_CONTAINER_FILE_NAME: &str = "archive.dat";
+#[cfg(test)]
+const LEGACY_CONTAINER_FILE_NAME: &str = "archive.dat";
 /// 最初的容器名。
-pub const ORIGINAL_CONTAINER_FILE_NAME: &str = "vault.dat";
+#[cfg(test)]
+const ORIGINAL_CONTAINER_FILE_NAME: &str = "vault.dat";
 
 /// daemon 状态文件名（IPC 端口 + 一次性 auth token + pid）。
-pub const STATE_FILE_NAME: &str = "state.json";
+#[cfg(test)]
+const STATE_FILE_NAME: &str = "state.json";
 /// 上一代状态文件名。
-pub const LEGACY_STATE_FILE_NAME: &str = "session.json";
+#[cfg(test)]
+const LEGACY_STATE_FILE_NAME: &str = "session.json";
 /// 最初的状态文件名。
-pub const ORIGINAL_STATE_FILE_NAME: &str = "daemon.json";
+#[cfg(test)]
+const ORIGINAL_STATE_FILE_NAME: &str = "daemon.json";
 
 /// 调试日志文件名（放在工作目录）。
 pub const LOG_FILE_NAME: &str = "app.log";
@@ -74,7 +88,8 @@ pub const ORIGINAL_LOG_FILE_NAME: &str = "nyarl.log";
 pub const TEMP_PREFIX: &str = "tmp-";
 
 /// 软件设备锚的密钥文件名（放在数据目录里，仅当前用户可读）。
-pub const SOFTWARE_ANCHOR_FILE_NAME: &str = "device-anchor.key";
+#[cfg(test)]
+const SOFTWARE_ANCHOR_FILE_NAME: &str = "device-anchor.key";
 
 /// 数据根的来源：命令行参数优先于环境变量，都没有就是当前工作目录。
 pub const DATA_ROOT_ENV: &str = "NYARL_DATA_ROOT";
@@ -128,32 +143,37 @@ pub fn resolve_data_root(explicit: Option<PathBuf>) -> PathBuf {
 }
 
 /// 指定端口的数据目录名（不含父目录）。
+#[cfg(test)]
 #[must_use]
-pub fn data_dir_name_for_port(port: u16) -> String {
+fn data_dir_name_for_port(port: u16) -> String {
     format!("{DATA_DIR_PREFIX}-{port}")
 }
 
 /// 上一代使用的数据目录名（不含父目录）。
+#[cfg(test)]
 #[must_use]
-pub fn legacy_data_dir_name_for_port(port: u16) -> String {
+fn legacy_data_dir_name_for_port(port: u16) -> String {
     format!("{LEGACY_DATA_DIR_PREFIX}-{port}")
 }
 
 /// 最初那代使用的数据目录名（不含父目录）。
+#[cfg(test)]
 #[must_use]
-pub fn original_data_dir_name_for_port(port: u16) -> String {
+fn original_data_dir_name_for_port(port: u16) -> String {
     format!("{ORIGINAL_DATA_DIR_PREFIX}-{port}")
 }
 
 /// 指定端口的数据目录（拼在当前数据根下）。
+#[cfg(test)]
 #[must_use]
-pub fn data_dir_for_port(port: u16) -> PathBuf {
+fn data_dir_for_port(port: u16) -> PathBuf {
     data_dir_for_port_at(&data_root(), port)
 }
 
 /// 指定数据根下、指定端口的数据目录。
+#[cfg(test)]
 #[must_use]
-pub fn data_dir_for_port_at(root: &Path, port: u16) -> PathBuf {
+fn data_dir_for_port_at(root: &Path, port: u16) -> PathBuf {
     root.join(data_dir_name_for_port(port))
 }
 
@@ -170,14 +190,16 @@ pub fn log_path_at(root: &Path) -> PathBuf {
 }
 
 /// 数据根下的一个唯一临时路径，文件名以 [`TEMP_PREFIX`] 开头。
+#[cfg(test)]
 #[must_use]
-pub fn temp_path(kind: &str) -> PathBuf {
+fn temp_path(kind: &str) -> PathBuf {
     temp_path_at(&data_root(), kind)
 }
 
 /// 指定数据根下的一个唯一临时路径。
+#[cfg(test)]
 #[must_use]
-pub fn temp_path_at(root: &Path, kind: &str) -> PathBuf {
+fn temp_path_at(root: &Path, kind: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -214,7 +236,8 @@ pub struct MigrationReport {
 /// # Errors
 ///
 /// 目标路径存在但不是目录，或搬迁失败时返回错误描述（不含旧文件内容）。
-pub fn migrate_legacy_layout(root: &Path, port: u16) -> Result<MigrationReport, String> {
+#[cfg(test)]
+fn migrate_legacy_layout(root: &Path, port: u16) -> Result<MigrationReport, String> {
     let mut report = MigrationReport::default();
     migrate_name_chain(root, &data_dir_names(port), &mut report)?;
 
@@ -240,11 +263,13 @@ pub fn migrate_legacy_log(root: &Path) -> Result<(), String> {
 }
 
 /// 一条名字链：`[当前名, 上一代旧名, 最初旧名]`。
+#[cfg(test)]
 const CONTAINER_FILE_NAMES: [&str; 3] = [
     CONTAINER_FILE_NAME,
     LEGACY_CONTAINER_FILE_NAME,
     ORIGINAL_CONTAINER_FILE_NAME,
 ];
+#[cfg(test)]
 const STATE_FILE_NAMES: [&str; 3] = [
     STATE_FILE_NAME,
     LEGACY_STATE_FILE_NAME,
@@ -257,6 +282,7 @@ const LOG_FILE_NAMES: [&str; 3] = [
 ];
 
 /// 指定端口的数据目录三代完整目录名：当前、上一代、最初。
+#[cfg(test)]
 fn data_dir_names(port: u16) -> [String; 3] {
     [
         data_dir_name_for_port(port),

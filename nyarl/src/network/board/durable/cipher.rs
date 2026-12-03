@@ -8,8 +8,11 @@ use crate::crypto::{
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use ml_dsa::{KeyInit, MlDsa65, Signer as _, Verifier as _};
 use rand::seq::SliceRandom;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use zeroize::{Zeroize, ZeroizeOnDrop};
+
+/// 记住多少条最近读过的消息 id：崩溃后重投时按它去重，不必留着全部历史。
+const SEEN_KEEP: usize = 64;
 
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub(super) struct Keys {
@@ -143,6 +146,9 @@ pub(super) struct Epoch {
     sk: [u8; 32],
     mls: String,
     cert: Signatures,
+    /// 最近读出并推进过的消息 id：崩溃后重投时按它去重（与读取位置同一次落盘）
+    #[serde(default)]
+    seen: VecDeque<Id>,
 }
 #[derive(Serialize, Deserialize)]
 struct Update {
@@ -182,6 +188,9 @@ pub(super) fn rotate(
     rotate_inheriting(keys, n, members, joining, None)
 }
 /// 同 `rotate`，并把 `inherit` 这把房间密钥连同内层棘轮位置带进新代（设计 §3.1）
+///
+/// 交接负载带房间与代次绑定（H2/L7）：`inherit` 必须绑在上一代（`n - 1`）上，
+/// 本代导出给成员的 `shared` 绑在本代（`n`）与本代 MLS 群的标识上，成员装不上别处来的负载。
 pub(super) fn rotate_inheriting(
     keys: &Keys,
     n: u64,
@@ -203,9 +212,9 @@ pub(super) fn rotate_inheriting(
     // 可继承的密钥，用 create 现造的这把；下面统一装给每位成员，让新代一开始全房间同钥，
     // op 1 只留作修复与自愈（设计 §4.3）。
     if let Some(handoff) = inherit {
-        creator.install_pq_room_key_handoff(handoff)?;
+        creator.inherit_pq_room_key_handoff(handoff, n)?;
     }
-    let shared = creator.pq_room_key_handoff()?;
+    let shared = creator.pq_room_key_handoff(n)?;
     let mut joiners = slots[1..]
         .iter()
         .map(|slot| MlsGroupState::prepare_joiner(slot))
@@ -236,7 +245,7 @@ pub(super) fn rotate_inheriting(
         } else {
             None
         };
-        state.install_pq_room_key_handoff(&shared)?;
+        state.install_pq_room_key_handoff(&shared, n)?;
         state.configure_offline_delivery()?;
         let sk = nonce();
         let epoch = Epoch {
@@ -246,6 +255,7 @@ pub(super) fn rotate_inheriting(
             route,
             cert: keys.sign(&certify(&room, n, &slot, &member.author)?)?,
             slot,
+            seen: VecDeque::new(),
         };
         let body = Zeroizing::new(json(&Update {
             owner: owner.clone(),
@@ -358,7 +368,6 @@ pub(super) struct Payload {
     pub(super) author: Id,
     pub(super) name: String,
     pub(super) data: Zeroizing<Vec<u8>>,
-    pub(super) snapshot: String,
     /// 载荷未加内层信封：控制帧或旧格式消息
     pub(super) legacy: bool,
 }
@@ -424,7 +433,15 @@ impl Epoch {
         self.mls = enc(mls.serialize_encrypted(&self.sk)?);
         Ok(enc(sealed_box::seal(&self.route, &wire)))
     }
-    pub fn read(&self, room: &str, owner: &Public, blob: &str) -> Result<Payload> {
+    /// 读一条投递，并在同一次调用里推进本代读取位置（内存）。
+    ///
+    /// 落盘由 `client::Disk::deliver` 在同一次整份保存里完成，单独调用只出现在测试里。
+    /// 同一条消息不会读出第二次（`seen` 记着它的 id），重投由调用方确认掉。
+    pub fn read(&mut self, room: &str, owner: &Public, blob: &str) -> Result<Payload> {
+        let key = id(blob.as_bytes());
+        if self.seen(&key) {
+            return Err("这条消息已经读过".into());
+        }
         let wire = Zeroizing::new(sealed_box::open(&self.route, &dec(blob)?)?);
         let (n, rest) = wire.split_at_checked(4).ok_or("消息损坏")?;
         let (header, body) = rest
@@ -458,11 +475,11 @@ impl Epoch {
         if name == super::file::SENTINEL {
             // 大文件分块帧：名字与长度由 file.rs 校验、由 incoming.rs 落盘，
             // 既不是用户文件名也不是 8 MiB 单帧路径，这里原样放行（设计 §2.2）。
+            self.advance(&m, &key)?;
             return Ok(Payload {
                 author: h.author.ed,
                 name: name.to_owned(),
                 data: Zeroizing::new(data.to_vec()),
-                snapshot: enc(m.serialize_encrypted(&self.sk)?),
                 legacy,
             });
         }
@@ -481,13 +498,26 @@ impl Epoch {
         {
             return Err("文件无效".into());
         }
+        self.advance(&m, &key)?;
         Ok(Payload {
             author: h.author.ed,
             name: name.to_owned(),
             data: Zeroizing::new(data.to_vec()),
-            snapshot: enc(m.serialize_encrypted(&self.sk)?),
             legacy,
         })
+    }
+    /// 推进本代读取位置，并把这条消息的 id 记进 `seen`——两者随下一次整份落盘一起生效
+    fn advance(&mut self, m: &MlsGroupState, key: &str) -> Result<()> {
+        self.mls = enc(m.serialize_encrypted(&self.sk)?);
+        if self.seen.len() >= SEEN_KEEP {
+            self.seen.pop_front();
+        }
+        self.seen.push_back(key.to_owned());
+        Ok(())
+    }
+    /// 这条消息 id 是否已经读过并推进过（重投时据此去重）
+    pub fn seen(&self, key: &str) -> bool {
+        self.seen.iter().any(|k| k == key)
     }
     /// 本代是否已装房间密钥
     pub fn has_room_key(&self) -> bool {
@@ -495,7 +525,7 @@ impl Epoch {
     }
     /// 本代房间密钥的交接负载（轮换把它带进下一代）
     pub fn handoff(&self) -> Result<PqRoomKeyHandoff> {
-        Ok(self.state()?.pq_room_key_handoff()?)
+        Ok(self.state()?.pq_room_key_handoff(self.n)?)
     }
     /// 按控制帧装房间密钥：代次严格单调、同代同钥幂等（设计 §5），返回本代是否真的变了。
     ///
@@ -506,19 +536,23 @@ impl Epoch {
         if mls.pq_room_key_at(generation) == Some(key) {
             return Ok(false);
         }
-        mls.adopt_pq_room_key_handoff(&PqRoomKeyHandoff {
-            generation,
-            pq_gen: 0,
-            encrypt_counter: 0,
-            pq_key_history: Vec::new(),
-            recv_counters: Vec::new(),
-            key,
-        })?;
+        // 控制帧只带 gen + key（设计 §4.3），没有可校验的绑定：这里的绑定是本机按本代
+        // 群标识与代次自贴的，让这条路径与交接路径走同一套安装校验。
+        let binding = mls.handoff_binding(self.n)?;
+        mls.adopt_pq_room_key_handoff(
+            &PqRoomKeyHandoff {
+                binding: Some(binding),
+                generation,
+                pq_gen: 0,
+                encrypt_counter: 0,
+                pq_key_history: Vec::new(),
+                recv_counters: Vec::new(),
+                key,
+            },
+            self.n,
+        )?;
         self.mls = enc(mls.serialize_encrypted(&self.sk)?);
         Ok(true)
-    }
-    pub fn commit_read(&mut self, snapshot: String) {
-        self.mls = snapshot
     }
 }
 
@@ -555,13 +589,12 @@ mod tests {
         let writer = states.get_mut(&owner.public().ed).unwrap();
         let real = writer.post(&owner, &room, "", b"text").unwrap();
         let wrong = writer.post(&silent, &room, "", b"text").unwrap();
-        let state = &mut states.get_mut(&reader.public().ed).unwrap();
+        let state = states.get_mut(&reader.public().ed).unwrap();
         assert!(state.read(&room, &owner.public(), &wrong).is_err());
         let read = state.read(&room, &owner.public(), &real).unwrap();
         assert_eq!(read.author, owner.public().ed);
         assert_eq!(read.data.as_slice(), b"text");
-        assert!(state.read(&room, &owner.public(), &real).is_ok());
-        state.commit_read(read.snapshot);
+        // 读过即推进：同一条再读不出第二次
         assert!(state.read(&room, &owner.public(), &real).is_err());
     }
 
@@ -704,7 +737,7 @@ mod tests {
         let mut room = Room::build(1, &keys, None);
         let name = room.name.clone();
         let first = room.state(&owner).handoff().unwrap();
-        let stale = room.state(&reader).clone();
+        let mut stale = room.state(&reader).clone();
         // 第 1 代发出、还没读的一条
         let late = room.state(&owner).post(&owner, &name, "", b"late").unwrap();
         room.rotate(&owner, 2, Some(&first));
@@ -728,6 +761,36 @@ mod tests {
         assert_eq!(read.data.as_slice(), b"after");
     }
 
+    /// L6：读完一条消息、把读取位置落盘之后崩溃，重启不会把同一条消息当新消息再投一次。
+    #[test]
+    fn read_advances_the_durable_position_and_dedupes_after_a_restart() {
+        let owner = Keys::new();
+        let reader = Keys::new();
+        let mut room = Room::build(1, &[&owner, &reader], None);
+        let name = room.name.clone();
+        let first = room.state(&owner).post(&owner, &name, "", b"once").unwrap();
+        let second = room.state(&owner).post(&owner, &name, "", b"next").unwrap();
+        let read = room
+            .state(&reader)
+            .read(&name, &owner.public(), &first)
+            .unwrap();
+        assert_eq!(read.data.as_slice(), b"once");
+        // 模拟重启：房间文件里存的就是这份 Epoch 的 JSON，原样读回来
+        let mut restarted = parse::<Epoch>(&json(&*room.state(&reader)).unwrap()).unwrap();
+        assert!(
+            restarted.seen(&id(first.as_bytes())),
+            "读过的消息 id 必须随读取位置一起落盘"
+        );
+        // 重投：不再当成新消息读出来（客户端据此确认掉，不重复投递）
+        assert!(
+            restarted.read(&name, &owner.public(), &first).is_err(),
+            "重投同一条消息不能再读一次"
+        );
+        // 推进读取位置不能把后面那条也挡掉
+        let next = restarted.read(&name, &owner.public(), &second).unwrap();
+        assert_eq!(next.data.as_slice(), b"next");
+    }
+
     #[test]
     fn member_without_room_key_is_refused_user_content_and_can_request() {
         // 旧版本写下的成员状态：有群、没有房间密钥（设计 §4.3 鸡生蛋）
@@ -748,6 +811,7 @@ mod tests {
                 ed: String::new(),
                 pq: String::new(),
             },
+            seen: VecDeque::new(),
         };
         let keys = Keys::new();
         assert!(

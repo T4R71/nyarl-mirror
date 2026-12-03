@@ -18,6 +18,7 @@ unsafe impl<const N: usize> Sync for SecureBuf<N> {}
 #[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
+    #[cfg(test)]
     fn VirtualAlloc(
         address: *mut std::ffi::c_void,
         size: usize,
@@ -25,12 +26,14 @@ extern "system" {
         protection: u32,
     ) -> *mut std::ffi::c_void;
     fn VirtualFree(address: *mut std::ffi::c_void, size: usize, kind: u32) -> i32;
+    #[cfg(test)]
     fn VirtualLock(address: *mut std::ffi::c_void, size: usize) -> i32;
     fn VirtualUnlock(address: *mut std::ffi::c_void, size: usize) -> i32;
 }
 
 impl<const N: usize> SecureBuf<N> {
-    pub fn try_from_slice(src: &[u8]) -> std::io::Result<Self> {
+    #[cfg(test)]
+    fn try_from_slice(src: &[u8]) -> std::io::Result<Self> {
         if N == 0 || src.len() != N {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,

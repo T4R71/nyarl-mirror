@@ -1,6 +1,8 @@
 use crate::error::PqcError;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
-use zeroize::{Zeroize as _, Zeroizing};
+use zeroize::Zeroize as _;
+#[cfg(test)]
+use zeroize::Zeroizing;
 
 pub struct Identity {
     pub signing_key: SigningKey,
@@ -34,7 +36,8 @@ impl Identity {
         })
     }
 
-    pub fn to_seed(&self) -> Zeroizing<[u8; 32]> {
+    #[cfg(test)]
+    fn to_seed(&self) -> Zeroizing<[u8; 32]> {
         Zeroizing::new(self.signing_key.to_bytes())
     }
 

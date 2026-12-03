@@ -20,8 +20,9 @@ pub enum PqcError {
 
 impl PqcError {
     /// 给用户看的原因类别。不带内部细节，只说哪一类失败。
+    #[cfg(test)]
     #[must_use]
-    pub const fn category(&self) -> &'static str {
+    const fn category(&self) -> &'static str {
         match self {
             Self::Crypto(_) => "加密校验失败",
             Self::Io(_) => "读写失败",

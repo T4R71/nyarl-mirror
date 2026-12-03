@@ -198,7 +198,8 @@ pub struct TlsCertIdentity {
 }
 
 impl TlsCertIdentity {
-    pub fn generate_self_signed(subject_alt_names: Vec<String>) -> Result<Self, PqcError> {
+    #[cfg(test)]
+    pub(crate) fn generate_self_signed(subject_alt_names: Vec<String>) -> Result<Self, PqcError> {
         Self::generate_self_signed_with_algorithm(subject_alt_names, FingerprintAlgorithm::Sha256)
     }
 
@@ -504,7 +505,8 @@ pub fn fingerprint_from_certificate_der(
     }
 }
 
-pub fn format_fingerprint_hex(fingerprint: &Fingerprint) -> String {
+#[cfg(test)]
+pub(crate) fn format_fingerprint_hex(fingerprint: &Fingerprint) -> String {
     hex::encode(fingerprint)
 }
 

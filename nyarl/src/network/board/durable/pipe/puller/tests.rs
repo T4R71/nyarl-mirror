@@ -1,6 +1,6 @@
 use super::super::seed::{self, Cards, Pairing};
 use super::super::super::now;
-use super::super::{chunk_count, chunk_offset, cid_hex, fingerprint, proof_req, reject, CHUNK_64K, CHUNK_256K, PROOF};
+use super::super::{chunk_count, chunk_offset, cid_hex, fingerprint, proof_req, reject, Chunk, CHUNK_64K, CHUNK_256K, PROOF};
 use super::*;
 use ed25519_dalek::SigningKey;
 use std::{fs, io::{Seek as _, SeekFrom, Write as _}, pin::Pin, task::{Context, Poll}};
@@ -354,4 +354,99 @@ async fn pong_only_peer_hits_progress_deadline() {
         panic!("只发 PONG 的对端必须转 Paused：{settled:?}");
     };
     assert!(reason.contains("进展"), "{reason}");
+}
+
+/// 用 state 层把 .part 填满，再按「落盘成功、但 sidecar 删不掉」收场：盘上留下 done 记录与成品。
+fn parked(case: &Case) -> PathBuf {
+    let mut store = case.store();
+    let chunk = case.card.chunk;
+    for index in 0..case.card.chunks {
+        let offset = chunk_offset(index, chunk) as usize;
+        let end = (offset + chunk as usize).min(case.data.len());
+        let body = case.data[offset..end].to_vec();
+        let sha = fingerprint(&body);
+        store.write_chunk(&Chunk { index, offset: offset as u64, body, sha }).unwrap();
+    }
+    store.finish_with(&case.target, |_| Err(std::io::Error::other("sidecar 被占用"))).unwrap()
+}
+
+/// N14：上一趟落盘成功、只是 sidecar 删不掉留下的 done 记录：重下同一个 cid 直接收场，
+/// 不再向种子要清单或数据，也不并存出第二份。
+#[tokio::test]
+async fn done_record_short_circuits_repull() {
+    let case = case(4_300_000);
+    let size = case.data.len() as u64;
+    let placed = parked(&case);
+    assert_eq!(fs::read(&placed).unwrap(), case.data, "落盘的字节要与源一致");
+    let (far, mut seed_io) = duplex(64 * 1024);
+    let peer = tokio::spawn(async move {
+        seed_io.write_all(&proof_req(7, &[0u8; 32]).unwrap()).await.unwrap();
+        let mut proof_frame = [0u8; HEADER + 64];
+        seed_io.read_exact(&mut proof_frame).await.unwrap();
+        assert_eq!(proof_frame[0], PROOF);
+        // 只该收场：不该再要清单段或数据片（超时与对端关连接都算「没再要」）。
+        let mut want = [0u8; 1];
+        if let Ok(Ok(_)) =
+            tokio::time::timeout(Duration::from_millis(300), seed_io.read_exact(&mut want)).await
+        {
+            panic!("已经落盘过就不该再向种子要东西");
+        }
+    });
+    let outcome = case.puller().run(far).await.unwrap();
+    assert_eq!(outcome, Outcome::Done { path: placed.clone(), size });
+    peer.await.unwrap();
+    assert_eq!(fs::read_dir(&case.target).unwrap().count(), 1, "不能并存第二份");
+}
+
+/// N16：中继看不到卡片的分档（chunk 在 MLS 密文里），DATA 只能按 CHUNK_1M 放行；64 KiB 档
+/// 卡片收到 1 MiB 帧只能在拉取侧判成「可重试的暂停」，不能把整份文件判死。
+#[tokio::test]
+async fn oversized_data_frame_pauses_instead_of_failing() {
+    let case = case(200_000);
+    assert_eq!(case.card.chunk, CHUNK_64K);
+    let key = id32(&case.card.key).unwrap();
+    let hashes = hashes_of(&case.data, case.card.chunk);
+    let manifest = Manifest {
+        cid: id32(&case.card.cid).unwrap(),
+        size: case.data.len() as u64,
+        chunk: case.card.chunk,
+        chunks: case.card.chunks,
+        hashes,
+    };
+    let segment = manifest.part_payload(&key, 0).unwrap();
+    let manifest_frame = Frame::new(MANIFEST, 7, segment).encode(case.card.chunk).unwrap();
+    let (far, mut seed_io) = duplex(1024 * 1024);
+    let peer = tokio::spawn(async move {
+        seed_io.write_all(&proof_req(7, &[0u8; 32]).unwrap()).await.unwrap();
+        let mut proof_frame = [0u8; HEADER + 64];
+        seed_io.read_exact(&mut proof_frame).await.unwrap();
+        assert_eq!(proof_frame[0], PROOF);
+        let mut ask = [0u8; HEADER + 12];
+        seed_io.read_exact(&mut ask).await.unwrap();
+        assert_eq!(ask[0], MANIFEST, "第一位应当是清单请求");
+        seed_io.write_all(&manifest_frame).await.unwrap();
+        seed_io.flush().await.unwrap();
+        let mut want = [0u8; HEADER + 16];
+        seed_io.read_exact(&mut want).await.unwrap();
+        assert_eq!(want[0], DATA, "清单之后应当来要数据片");
+        // 1 MiB 档的 DATA 帧头：按 CHUNK_1M 档合法，中继也会放行。
+        let mut huge = vec![DATA];
+        huge.extend_from_slice(&7u32.to_be_bytes());
+        huge.extend_from_slice(&0u32.to_be_bytes());
+        huge.extend_from_slice(&0u64.to_be_bytes());
+        huge.extend_from_slice(&(1024u32 * 1024).to_be_bytes());
+        seed_io.write_all(&huge).await.unwrap();
+        seed_io.flush().await.unwrap();
+        let mut back = [0u8; HEADER + 3];
+        seed_io.read_exact(&mut back).await.unwrap();
+        assert_eq!(back[0], ABORT, "超大帧要用 ABORT 收场");
+        assert_eq!(back[HEADER], ABORT_FRAME);
+    });
+    let outcome = case.puller().run(far).await.unwrap();
+    let Outcome::Paused { reason, retry: true } = outcome else {
+        panic!("超大帧应当按可重试的暂停收场：{outcome:?}");
+    };
+    assert!(reason.contains("超过卡片"), "{reason}");
+    peer.await.unwrap();
+    assert!(fs::read_dir(&case.target).unwrap().next().is_none(), "没下完不能落盘");
 }

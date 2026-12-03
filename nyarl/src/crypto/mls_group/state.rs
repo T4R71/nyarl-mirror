@@ -142,8 +142,9 @@ impl MlsGroupState {
     }
 
     /// 群内成员数（包含自身）
+    #[cfg(test)]
     #[must_use]
-    pub fn member_count(&self) -> u32 {
+    pub(crate) fn member_count(&self) -> u32 {
         self.group.as_ref().map_or(0, |group| {
             u32::try_from(group.members().count()).unwrap_or(u32::MAX)
         })

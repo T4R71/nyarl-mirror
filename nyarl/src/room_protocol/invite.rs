@@ -82,7 +82,8 @@ impl DevelopmentRoomInviteCore {
     }
 
     /// 附上直连地址（写入邀请码 v2）。地址数量上限 `MAX_INVITE_DIRECT_ENDPOINTS`。
-    pub fn with_direct_endpoints(
+    #[cfg(test)]
+    pub(crate) fn with_direct_endpoints(
         mut self,
         creator_identity_pk: [u8; 32],
         endpoints: Vec<(String, [u8; 32])>,
@@ -101,8 +102,9 @@ impl DevelopmentRoomInviteCore {
     }
 
     /// 创建者的网络 peer id（v2 才有；旧码无法校验地址归属）。
+    #[cfg(test)]
     #[must_use]
-    pub fn creator_peer_id(&self) -> Option<[u8; 32]> {
+    pub(crate) fn creator_peer_id(&self) -> Option<[u8; 32]> {
         self.creator_identity_pk
             .map(|pk| crate::crypto::kdf::peer_id_from_pk(&pk))
     }
@@ -110,8 +112,9 @@ impl DevelopmentRoomInviteCore {
     /// 可用直连候选：只保留 peer_id 与创建者一致的条目。
     ///
     /// 不符的条目在这里被拒（不会进入连接候选集），而不是让整张邀请码失效。
+    #[cfg(test)]
     #[must_use]
-    pub fn direct_endpoints(&self) -> Vec<(String, [u8; 32])> {
+    pub(crate) fn direct_endpoints(&self) -> Vec<(String, [u8; 32])> {
         let Some(creator_peer_id) = self.creator_peer_id() else {
             return Vec::new();
         };
@@ -123,8 +126,9 @@ impl DevelopmentRoomInviteCore {
     }
 
     /// 因 peer_id 与创建者不符而被拒的地址条数。
+    #[cfg(test)]
     #[must_use]
-    pub fn rejected_endpoint_count(&self) -> usize {
+    pub(crate) fn rejected_endpoint_count(&self) -> usize {
         self.endpoints.len() - self.direct_endpoints().len()
     }
 
