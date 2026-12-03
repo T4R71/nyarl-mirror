@@ -471,7 +471,7 @@ impl BoardWindow {
                 ctx.request_repaint_after(clip::TICK);
                 self.room.issuing = false;
                 self.status =
-                    "邀请码已复制。发给一位朋友，10 分钟内有效。邀请码将在 60 秒后从剪贴板清除。"
+                    "邀请码已复制。发给一位朋友，有效期见邀请码（默认 24 小时），只能使用一次；对方提交申请后需要你批准。邀请码将在 60 秒后从剪贴板清除。"
                         .into();
             }
             BoardEvent::Problem(s) => {
