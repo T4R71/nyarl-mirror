@@ -45,6 +45,17 @@ const SLOTS: usize = 8;
 #[cfg(not(target_os = "android"))]
 const PUBLICATION_GAP: Duration = Duration::from_millis(125);
 const LIMIT: Duration = Duration::from_secs(30);
+/// H13/M14 首帧超时：TLS 握手并回显 magic 之后，客户端必须在 30 秒内发来第一帧的首字节。
+///
+/// 旧实现里这一读没有上限，一条只说 4 字节 magic、之后静默的连接会无限期占住 128 个
+/// accept 许可之一；128 条这样的连接就能让中继不再接受任何新连接。取 30 秒等于 [`LIMIT`]：
+/// 一次握手到首帧的正常往返，留足慢网络余量又不让人白占许可。
+#[cfg(not(target_os = "android"))]
+const FIRST_BYTE: Duration = Duration::from_secs(30);
+/// live 空闲超时：订阅广播之后连续 120 秒没有来自客户端的数据就关掉连接、归还许可。
+/// 正常发言远密于此；静默订阅者照旧收广播，客户端断线后按既有语义重连即可。
+#[cfg(not(target_os = "android"))]
+const LIVE_IDLE: Duration = Duration::from_secs(120);
 const MAGIC: &[u8; 4] = b"NYB2";
 const DATA: u8 = 1;
 const ACK: u8 = 2;
@@ -209,11 +220,13 @@ async fn relay_session(
     // 防的是「8 条静默连接把全局 live 槽全占住」：说对 MAGIC 不需要任何认证，槽位
     // 改为第一次真的发数据时才占，未发言的连接不再占位（仍照旧转发广播给它）。
     let mut live: Option<tokio::sync::OwnedSemaphorePermit> = None;
+    let mut first = true;
     let publish = async {
         loop {
             let mut data = vec![0u8; CELL + 1];
             data[0] = DATA;
-            reader.read_exact(&mut data[1..2]).await?;
+            // H13/M14：首帧 30 秒、此后每帧间隔 120 秒，超时就断开这条连接、归还 accept 许可。
+            read_frame_head(&mut reader, &mut data[1..2], &mut first, FRAME_WAITS).await?;
             if live.is_none() {
                 live = Some(live_capacity.clone().try_acquire_owned()?);
             }
@@ -347,6 +360,43 @@ async fn read_frame(stream: &mut (impl AsyncRead + Unpin)) -> Result<Frame> {
         }
         _ => Err("无效的中继帧类型".into()),
     }
+}
+
+/// “等客户端下一个字节”的两个上限。抽成可注入的值，单测才能用毫秒级替换跑起
+/// 真实计时；线上取 [`FIRST_BYTE`] 与 [`LIVE_IDLE`]。
+#[cfg(not(target_os = "android"))]
+#[derive(Clone, Copy)]
+struct FrameWaits {
+    first: Duration,
+    idle: Duration,
+}
+
+#[cfg(not(target_os = "android"))]
+const FRAME_WAITS: FrameWaits = FrameWaits {
+    first: FIRST_BYTE,
+    idle: LIVE_IDLE,
+};
+
+/// 等客户端下一帧的首字节：首帧用 [`FrameWaits::first`]，之后的帧间隔用 [`FrameWaits::idle`]。
+///
+/// 超时返回错误，调用方随即关掉连接；accept 许可随连接活，连接一关就归还（H13/M14）。
+/// 只包住「下一个字节」，帧体照旧走 [`LIMIT`]，已发数据的连接语义不变。
+#[cfg(not(target_os = "android"))]
+async fn read_frame_head<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    head: &mut [u8],
+    first: &mut bool,
+    waits: FrameWaits,
+) -> Result<()> {
+    let deadline = if *first { waits.first } else { waits.idle };
+    match timeout(deadline, reader.read_exact(head)).await {
+        Ok(read) => {
+            read?;
+        }
+        Err(_) => return Err("客户端长时间没有发来数据，已断开这条中继连接".into()),
+    }
+    *first = false;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -543,5 +593,56 @@ mod tests {
         assert_eq!(registry.slots(), 0);
         let usage = registry.room_usage(&[7u8; 32]);
         assert_eq!((usage.active, usage.bytes_24h, usage.transfers_24h), (0, 0, 0));
+    }
+
+    /// H13/M14：说对 magic 之后不发数据的连接，首帧超时一到就必须断开（返回错误）；
+    /// 已经发来首字节的连接不受首帧超时影响，并转入空闲上限。
+    #[cfg(not(target_os = "android"))]
+    #[tokio::test]
+    async fn silent_live_connection_is_closed_after_the_first_byte_timeout() {
+        // 注入毫秒级替换值：线上首帧 30 秒，单测不真等 30 秒。
+        let waits = FrameWaits {
+            first: Duration::from_millis(50),
+            idle: Duration::from_secs(30),
+        };
+        let (mut client, mut server) = tokio::io::duplex(8);
+        let mut first = true;
+        let mut head = [0u8; 1];
+        let started = std::time::Instant::now();
+        let closed = read_frame_head(&mut server, &mut head, &mut first, waits).await;
+        assert!(closed.is_err(), "静默连接过了首帧超时仍然被保留");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "首帧超时没有按注入的上限生效"
+        );
+        // 已发首字节的连接照旧通过，而且之后的帧间隔按空闲上限（不是首帧上限）计时。
+        client.write_all(&[DATA]).await.unwrap();
+        assert!(read_frame_head(&mut server, &mut head, &mut first, waits)
+            .await
+            .is_ok());
+        assert_eq!(head[0], DATA);
+        assert!(!first, "读过首帧之后不应再按首帧上限计时");
+    }
+
+    /// H13/M14：订阅广播后连续没有客户端数据、超过空闲上限就断开；
+    /// 即使前一帧刚过上限的一半也照旧能发下一帧，已发数据的连接不被误杀。
+    #[cfg(not(target_os = "android"))]
+    #[tokio::test]
+    async fn idle_live_connection_is_closed_after_the_idle_timeout() {
+        let waits = FrameWaits {
+            first: Duration::from_secs(30),
+            idle: Duration::from_millis(50),
+        };
+        let (mut client, mut server) = tokio::io::duplex(8);
+        // 首帧已经过：这条连接已订阅广播，只是不再发言。
+        let mut first = false;
+        let mut head = [0u8; 1];
+        let closed = read_frame_head(&mut server, &mut head, &mut first, waits).await;
+        assert!(closed.is_err(), "空闲超过上限的连接没有被关掉");
+        client.write_all(&[DATA]).await.unwrap();
+        assert!(read_frame_head(&mut server, &mut head, &mut first, waits)
+            .await
+            .is_ok());
+        assert_eq!(head[0], DATA);
     }
 }

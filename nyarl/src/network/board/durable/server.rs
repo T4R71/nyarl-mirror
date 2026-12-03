@@ -36,6 +36,11 @@ struct Room {
     tickets: BTreeMap<Id, Ticket>,
     queue: Vec<Item>,
     seen: BTreeMap<Id, u64>,
+    /// H6b：最后一次有意义活动（建房、入群、轮换、投递、确认、成员变更）的秒级时间戳。
+    /// 老状态文件没有这个字段，读入时按「现在」算：升级后的首次 sweep 不会顺手删掉既有房间，
+    /// 而是从那一刻起重新计 1 小时静置。
+    #[serde(default = "now")]
+    touched: u64,
 }
 impl Room {
     fn prune(&mut self, t: u64) {
@@ -90,6 +95,10 @@ struct Stored {
 /// 全局磁盘配额缺省值；实际值从 <root>/quota.json 的 {"total_bytes": N} 读（设计 §5.2）。
 const DEFAULT_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_ROOMS: usize = 128;
+/// H6a：同一创建者最多同时持有 8 个未回收房间。现行协议里房间 id 由创建者身份密钥唯一
+/// 确定（`cipher::Public::room`），一个 who 线上只可能有一个房间，这一层是纵深防御；真正
+/// 缓解 H6 的是 [`RECYCLE_IDLE`] 的空置回收。取 8：一个正常用户的群远不到 10 个。
+const MAX_ROOMS_PER_CREATOR: usize = 8;
 const MAX_QUEUE: usize = 1024;
 /// 单房配额 512 MiB：两人各发一个 128 MiB 文件，在途约 342 MiB blob（333 MiB 数据 + 哨兵帧开销），
 /// 留 170 MiB 给文字消息与收尾写入（设计 §2.5）。
@@ -129,15 +138,19 @@ const WAITERS_EVICT_TO: usize = 56;
 fn queue_bytes(r: &Room) -> u64 {
     r.queue.iter().map(|i| i.bytes as u64).sum()
 }
-/// H6a：只有「确定无用」的房间可回收——队列空、没有未过期票据、成员只剩从未成功加入的 owner。
-/// epoch == 0 是「从未有成员成功入群」的判据：一次成功入群必须经 Rotate 把 epoch 推到 ≥1。
+/// H6b：空置多久才算可回收。邀请票据、投递票据的期限都在分钟级（600 s 与 DAY），1 小时
+/// 远大于前者，所以「连续 1 小时无活动」的房间只可能是用完就丢的空壳或彻底放弃的群。
+const RECYCLE_IDLE: u64 = 3600;
+/// H6a/H6b：只有「确定无用」的房间可回收——队列空、没有未过期票据、名册里没有已确认成员、
+/// 且最后活动已超过 [`RECYCLE_IDLE`]。已确认成员 = 除 owner 以外还在名册里的人：一个成员
+/// 只能经 Join 认领票据、再由 owner 的 Rotate 推进 epoch 后才能进名册；它们还在，就说明群在用。
 fn recyclable(r: &Room, t: u64) -> bool {
     let mut probe = r.clone();
     probe.prune(t);
-    probe.epoch == 0
-        && probe.queue.is_empty()
+    probe.queue.is_empty()
         && probe.tickets.is_empty()
         && probe.members.iter().all(|m| *m == probe.owner)
+        && t.saturating_sub(probe.touched) > RECYCLE_IDLE
 }
 pub(in crate::network::board) struct Hub {
     root: PathBuf,
@@ -242,13 +255,26 @@ impl Hub {
         self.rooms.lock().get(room).is_some_and(|stored| stored.room.active(who))
     }
     pub fn sweep(&self) -> Result<()> {
-        // 锁内只做过期剪除与记账，写盘与文件清理在锁外按房间串行进行（M25）。
+        // 锁内只做过期剪除、回收判定与记账，写盘与文件清理在锁外按房间串行进行（M25）。
         let mut jobs: Vec<(Id, watch::Sender<u64>, Arc<Mutex<()>>, bool)> = Vec::new();
+        let mut dead: Vec<(Id, Arc<Mutex<()>>)> = Vec::new();
         {
             let mut all = self.rooms.lock();
+            let t = now();
+            // H6b：启动时（Hub::open 末尾的第一次 sweep）与周期性 sweep 走同一条判定。
+            for (id, stored) in all.iter() {
+                if recyclable(&stored.room, t) {
+                    dead.push((id.clone(), stored.io.clone()));
+                }
+            }
+            for (id, _) in &dead {
+                if let Some(old) = all.remove(id) {
+                    self.account(queue_bytes(&old.room), 0);
+                }
+            }
             for (id, stored) in all.iter_mut() {
                 let mut next = stored.room.clone();
-                next.prune(now());
+                next.prune(t);
                 let dirty = next.queue.len() != stored.room.queue.len()
                     || next.tickets.len() != stored.room.tickets.len()
                     || next.seen.len() != stored.room.seen.len();
@@ -258,6 +284,17 @@ impl Hub {
                 }
                 jobs.push((id.clone(), stored.signal.clone(), stored.io.clone(), dirty));
             }
+        }
+        // 回收的空置房间在它自己的串行锁内删除，与 change 的加锁顺序一致（本房锁 → 全局锁）。
+        for (id, io) in dead {
+            let _io = io.lock();
+            let dir = self.root.join(&id);
+            let _ = fs::remove_file(dir.join("state"));
+            if dir.is_dir() {
+                clean_files(&dir, &BTreeSet::new())?;
+            }
+            let _ = fs::remove_dir(&dir);
+            eprintln!("已回收一个空置房间：{id}");
         }
         for (id, signal, io, dirty) in jobs {
             let dir = self.root.join(&id);
@@ -376,6 +413,12 @@ impl Hub {
                     if all.contains_key(&q.room) {
                         return Ok(Reply::Ok);
                     }
+                    // H6a：按创建者计房，同一人最多同时持有 MAX_ROOMS_PER_CREATOR 个未回收房间。
+                    if all.values().filter(|s| s.room.owner == q.who).count()
+                        >= MAX_ROOMS_PER_CREATOR
+                    {
+                        return Err("建房配额已满：同一创建者最多同时持有 8 个未回收房间".into());
+                    }
                     if all.len() >= MAX_ROOMS {
                         // H6a：撞上限时只回收「确定无用」的房间，活跃房间一律不动。
                         let t = now();
@@ -399,6 +442,7 @@ impl Hub {
                         tickets: Default::default(),
                         queue: vec![],
                         seen: Default::default(),
+                        touched: now(),
                     };
                     all.insert(
                         q.room.clone(),
@@ -548,6 +592,8 @@ impl Hub {
             _ => return Err("操作未获授权".into()),
         }
         r.prune(t);
+        // H6b：任何被接受的变更都刷新最后活动时间，静置满 1 小时的房间才会被回收。
+        r.touched = t;
         let pending: Vec<_> = added
             .into_iter()
             .filter(|(_, waiting, _)| !waiting.is_empty())
@@ -667,246 +713,4 @@ pub(in crate::network::board) async fn serve(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn request(room: &str, who: &str, cmd: Command) -> Request {
-        Request {
-            room: room.to_owned(),
-            who: who.to_owned(),
-            cmd,
-            sig: String::new(),
-        }
-    }
-    fn open() -> (tempfile::TempDir, Arc<Hub>) {
-        let dir = tempfile::tempdir().unwrap();
-        let hub = Hub::open(dir.path().to_path_buf()).unwrap();
-        (dir, hub)
-    }
-    #[test]
-    fn quota_file_sets_the_global_budget() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("quota.json"), br#"{"total_bytes": 4096}"#).unwrap();
-        let hub = Hub::open(dir.path().to_path_buf()).unwrap();
-        assert_eq!(hub.total, 4096);
-    }
-    #[test]
-    fn broken_quota_file_falls_back_to_the_default() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("quota.json"), b"not json").unwrap();
-        let hub = Hub::open(dir.path().to_path_buf()).unwrap();
-        assert_eq!(hub.total, DEFAULT_TOTAL_BYTES);
-    }
-    fn create(hub: &Hub) -> (cipher::Keys, cipher::Public, Id) {
-        let owner = cipher::Keys::new();
-        let public = owner.public();
-        let room = public.room().unwrap();
-        let reply = hub
-            .change(&request(
-                &room,
-                &public.ed,
-                Command::Create {
-                    owner: public.clone(),
-                },
-            ))
-            .unwrap();
-        assert!(matches!(reply, Reply::Ok));
-        (owner, public, room)
-    }
-    /// 走完邀请→申请→成员变更，把房间推到 epoch 1 并多出一个成员（投递才会进队列）。
-    fn admit(
-        hub: &Hub,
-        owner: &cipher::Keys,
-        public: &cipher::Public,
-        room: &str,
-    ) -> cipher::Public {
-        let joiner = cipher::Keys::new();
-        let joined = joiner.public();
-        let tag = hex::encode(nonce());
-        let reply = hub
-            .change(&request(room, &public.ed, Command::Ticket { tag: tag.clone() }))
-            .unwrap();
-        assert!(matches!(reply, Reply::Ok));
-        let reply = hub
-            .change(&request(
-                room,
-                &joined.ed,
-                Command::Join {
-                    tag: tag.clone(),
-                    request: "申请".into(),
-                },
-            ))
-            .unwrap();
-        assert!(matches!(reply, Reply::Ok));
-        let mut members: BTreeMap<Id, cipher::Member> = BTreeMap::new();
-        members.insert(
-            public.ed.clone(),
-            cipher::Member {
-                author: public.clone(),
-                chain: nonce(),
-            },
-        );
-        members.insert(
-            joined.ed.clone(),
-            cipher::Member {
-                author: joined.clone(),
-                chain: nonce(),
-            },
-        );
-        let packets = cipher::rotate(owner, 1, &mut members, None).unwrap();
-        let reply = hub
-            .change(&request(
-                room,
-                &public.ed,
-                Command::Rotate {
-                    previous: 0,
-                    token: hex::encode(nonce()),
-                    add: Some((tag, joined.ed.clone())),
-                    remove: None,
-                    packets,
-                },
-            ))
-            .unwrap();
-        assert!(matches!(reply, Reply::Ok));
-        joined
-    }
-
-    #[test]
-    fn global_quota_rejects_new_post_but_accepts_normal_write() {
-        let (_dir, hub) = open();
-        let (owner, public, room) = create(&hub);
-        let _joined = admit(&hub, &owner, &public, &room);
-        // 配额余量充足时正常投递不受影响
-        let reply = hub
-            .change(&request(
-                &room,
-                &public.ed,
-                Command::Post {
-                    epoch: 1,
-                    blob: enc(b"hello"),
-                },
-            ))
-            .unwrap();
-        assert!(matches!(reply, Reply::Ok));
-        assert!(hub.used.load(Ordering::Relaxed) > 0);
-        // 把全局用量推到上限：新投递必须被拒，且不得落地
-        hub.used.store(hub.total - 1, Ordering::Relaxed);
-        let before = hub.rooms.lock().get(&room).unwrap().room.queue.len();
-        let denied = match hub.change(&request(
-            &room,
-            &public.ed,
-            Command::Post {
-                epoch: 1,
-                blob: enc(b"another payload"),
-            },
-        )) {
-            Err(e) => e.to_string(),
-            Ok(_) => panic!("配额用满时仍然接受了投递"),
-        };
-        assert!(denied.contains("中继总容量已满"), "{denied}");
-        assert_eq!(hub.rooms.lock().get(&room).unwrap().room.queue.len(), before);
-    }
-
-    #[test]
-    fn create_at_capacity_recycles_an_idle_room() {
-        let (_dir, hub) = open();
-        for _ in 0..MAX_ROOMS {
-            create(&hub);
-        }
-        assert_eq!(hub.rooms.lock().len(), MAX_ROOMS);
-        // 第 129 个：回收一个空置房间后正常创建
-        let (_, _, room) = create(&hub);
-        assert_eq!(hub.rooms.lock().len(), MAX_ROOMS);
-        assert!(hub.rooms.lock().contains_key(&room));
-    }
-
-    #[test]
-    fn recyclable_only_when_never_joined_and_idle() {
-        let t = now();
-        let owner = "a".repeat(64);
-        let base = Room {
-            owner: owner.clone(),
-            epoch: 0,
-            last: String::new(),
-            members: [owner].into(),
-            departed: Default::default(),
-            tickets: Default::default(),
-            queue: vec![],
-            seen: Default::default(),
-        };
-        assert!(recyclable(&base, t));
-        let mut live_ticket = base.clone();
-        live_ticket.tickets.insert(
-            "b".repeat(64),
-            Ticket {
-                until: t + 600,
-                claim: None,
-            },
-        );
-        assert!(!recyclable(&live_ticket, t));
-        let mut expired = base.clone();
-        expired.tickets.insert(
-            "b".repeat(64),
-            Ticket {
-                until: t.saturating_sub(1),
-                claim: None,
-            },
-        );
-        assert!(recyclable(&expired, t));
-        let mut joined = base.clone();
-        joined.epoch = 1;
-        joined.members.insert("c".repeat(64));
-        assert!(!recyclable(&joined, t));
-        let mut queued = base.clone();
-        queued.queue.push(Item {
-            key: "d".repeat(64),
-            epoch: 1,
-            control: false,
-            until: t + 600,
-            bytes: 8,
-            waiting: ["c".repeat(64)].into(),
-        });
-        assert!(!recyclable(&queued, t));
-        let mut other_member = base.clone();
-        other_member.members.insert("c".repeat(64));
-        assert!(!recyclable(&other_member, t));
-    }
-
-    /// H13：正常空闲（等待者少）不得被驱逐，正常用户不会看到任何连接关闭。
-    #[tokio::test]
-    async fn eviction_is_silent_below_the_soft_limit() {
-        let (_dir, hub) = open();
-        let mut waiting = vec![];
-        for _ in 0..WAITERS_SOFT_MAX - 1 {
-            waiting.push(hub.register_waiter().1);
-        }
-        assert_eq!(hub.evict_waiters(), 0);
-        assert_eq!(hub.waiters.lock().len(), WAITERS_SOFT_MAX - 1);
-        for wake in &waiting {
-            let woke = tokio::time::timeout(std::time::Duration::from_millis(20), wake.notified())
-                .await
-                .is_ok();
-            assert!(!woke, "未达阈值时不应驱逐任何等待者");
-        }
-    }
-
-    /// H13：等待者压满许可时，按登记先后驱逐最老的若干个，只降到阈值以下，其余不动。
-    #[tokio::test]
-    async fn eviction_notifies_the_oldest_down_to_the_target() {
-        let (_dir, hub) = open();
-        let mut waiting = vec![];
-        for _ in 0..WAITERS_SOFT_MAX {
-            waiting.push(hub.register_waiter());
-        }
-        let kicked = hub.evict_waiters();
-        assert_eq!(kicked, WAITERS_SOFT_MAX - WAITERS_EVICT_TO);
-        assert_eq!(hub.waiters.lock().len(), WAITERS_EVICT_TO);
-        let probe = std::time::Duration::from_millis(20);
-        for (i, (id, wake)) in waiting.iter().enumerate() {
-            let woke = tokio::time::timeout(probe, wake.notified()).await.is_ok();
-            assert_eq!(woke, i < kicked, "第 {id} 个等待者的驱逐结果不符");
-        }
-        // 已降到目标值：再次调用不再驱逐
-        assert_eq!(hub.evict_waiters(), 0);
-    }
-}
+mod tests;
