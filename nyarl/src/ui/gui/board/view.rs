@@ -1,5 +1,6 @@
 use super::{BoardWindow, Page};
 use egui::{vec2, Align, Button, Color32 as C, Frame, Layout, Margin, Rect, RichText, Stroke, Ui};
+use std::time::Instant;
 
 pub(super) const INK: C = C::from_rgb(37, 39, 55);
 pub(super) const MUTED: C = C::from_rgb(92, 96, 118);
@@ -9,6 +10,8 @@ const ACCENT: C = C::from_rgb(86, 73, 182);
 const SOFT: C = C::from_rgb(234, 230, 253);
 const DARK: C = C::from_rgb(41, 40, 67);
 const WHITE: C = C::WHITE;
+/// 加入页的定性：信封只是编码，谁都能自造一个自洽的邀请码，没有可核验的签名。
+const INVITE_WARNING: &str = "邀请码可以被伪造，只加入你信任的人发来的邀请码。";
 
 pub(super) fn label(s: impl Into<String>, size: f32, color: C) -> RichText {
     RichText::new(s).size(size).color(color)
@@ -288,6 +291,7 @@ impl BoardWindow {
                                                     .hint_text("粘贴朋友发来的邀请码")
                                                     .desired_width(width),
                                             );
+                                            ui.label(label(INVITE_WARNING, 12., MUTED));
                                             let enter = field.lost_focus()
                                                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
                                             if button(
@@ -383,6 +387,18 @@ impl BoardWindow {
     fn notice(&self, ui: &mut Ui) {
         if !self.status.is_empty() {
             ui.label(label(&self.status, 13., MUTED));
+        }
+        if let Some(left) = self
+            .clipboard
+            .as_ref()
+            .map(|lease| lease.remaining(Instant::now()))
+        {
+            let text = if left == 0 {
+                "正在清除剪贴板里的邀请码…".to_owned()
+            } else {
+                format!("剪贴板里的邀请码还剩 {left} 秒")
+            };
+            ui.label(label(text, 12., MUTED));
         }
     }
 
@@ -683,5 +699,95 @@ impl BoardWindow {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 收一帧里画出来的全部文本（含嵌套图元），用来断言某句话真的上了界面。
+    fn painted(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        walk(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            walk(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// 跑一帧真实渲染，收下界面画出来的全部文本。
+    fn frame_texts(view: &mut BoardWindow) -> Vec<String> {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(420., 900.));
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_pass(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let mut ui = Ui::new(
+                    ctx.clone(),
+                    egui::Id::unique("board-root"),
+                    egui::UiBuilder::new().max_rect(screen),
+                );
+                view.render(&mut ui);
+            },
+        );
+        output.textures_delta.clear();
+        painted(&output.shapes)
+    }
+
+    /// 加入页必须把提示画出来。
+    #[test]
+    fn join_form_paints_the_forgery_warning() {
+        let mut view = BoardWindow {
+            join_form: true,
+            ..BoardWindow::default()
+        };
+        let texts = frame_texts(&mut view);
+        assert!(
+            texts.iter().any(|text| text == INVITE_WARNING),
+            "加入页没有画出伪造提示，画出的文本是 {texts:?}"
+        );
+    }
+
+    /// 提示紧挨着输入框：输入框提示语 → 伪造提示 → 加入按钮，按绘制顺序。
+    #[test]
+    fn the_warning_sits_between_the_invite_field_and_the_join_button() {
+        let mut view = BoardWindow {
+            join_form: true,
+            ..BoardWindow::default()
+        };
+        let texts = frame_texts(&mut view);
+        let at = |needle: &str| {
+            texts
+                .iter()
+                .position(|text| text == needle)
+                .unwrap_or_else(|| panic!("没有画出「{needle}」，画出的文本是 {texts:?}"))
+        };
+        assert!(at("粘贴朋友发来的邀请码") < at(INVITE_WARNING));
+        assert!(at(INVITE_WARNING) < at("加入房间"));
+    }
+
+    /// 提示只留在加入页，首页不重复。
+    #[test]
+    fn forgery_warning_stays_off_the_landing_page() {
+        let mut view = BoardWindow::default();
+        let texts = frame_texts(&mut view);
+        assert!(
+            !texts.iter().any(|text| text == INVITE_WARNING),
+            "首页不该出现伪造提示，画出的文本是 {texts:?}"
+        );
     }
 }

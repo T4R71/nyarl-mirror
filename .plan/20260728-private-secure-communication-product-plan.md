@@ -275,7 +275,7 @@ Nyarl 是供个人及少量受邀成员长期使用的私人加密通讯工具�
 
 - 首版纳入 Tor。其主要目的为隐藏成员真实 IP、降低本地网络运营者和不可信公网 relay 对通信关系的可见性；使用 onion relay 时还可降低 relay 位置暴露。Tor 不被宣传为能够抵抗已控制端点或全球级观察者的绝对匿名保证。
 - 客户端捆绑经过验证并固定版本的官方 Windows x64 Tor Expert Bundle，不采用内嵌 Arti 作为首版发行基线，也不依赖普通成员自行安装或配置第三方 Tor/SOCKS 代理。
-- 公网 relay 房间默认采用 `TorRequired`；其 EndpointSet 可以包含 Tor v3 onion、IPv4/IPv6 literal 或普通 DNS endpoint，但每一项都只能经 Tor SOCKS 连接，DNS 名称必须由 Tor 远端解析，IP literal 也不得本机直连，Tor 失败时禁止使用相同 endpoint 降级。本机或局域网 relay 只能在创世时明确采用 `DirectLocalOnly`，且该策略禁止 onion endpoint。直连在规范化 IPv4-mapped IPv6 后仅允许 IPv4 loopback/RFC1918/link-local 和 IPv6 loopback/ULA；IPv6 link-local、任何 scope/zone ID、CGNAT、保留、多播、未指定和公网地址全部拒绝。DirectLocalOnly 主机名在创世、邀请生成/导入和每次连接都必须解析全部 A/AAAA，任一混合或非允许答案失败关闭，连接后还要复核实际 peer 地址。
+- 公网 relay 房间默认采用 `TorRequired`；其 EndpointSet 可以包含 Tor v3 onion、IPv4/IPv6 literal 或普通 DNS endpoint，但每一项都只能经 Tor SOCKS 连接，DNS 名称必须由 Tor 远端解析，IP literal 也不得本机直连，Tor 失败时禁止使用相同 endpoint 降级。本机或局域网 relay 只能在创世时明确采用 `DirectLocalOnly`，且该策略禁止 onion endpoint。直连在规范化 IPv4-mapped IPv6 后仅允许 IPv4 loopback/RFC1918 和 IPv6 loopback/ULA；IPv4 link-local `169.254.0.0/16`（含实例元数据地址）、IPv6 link-local、任何 scope/zone ID、CGNAT、保留、多播、未指定和公网地址全部拒绝。DirectLocalOnly 主机名在创世、邀请生成/导入和每次连接都必须解析全部 A/AAAA，任一混合或非允许答案失败关闭，连接后还要复核实际 peer 地址。
 - 传输策略必须绑定房间及其邀请码或创建授权材料，不能仅由接收方客户端的临时开关决定。客户端必须在连接前展示并验证该策略，策略不匹配时拒绝连接。
 - 对 `TorRequired` 房间，Tor 未就绪、进程退出、SOCKS 失败或桥接失败时必须拒绝连接并保留本地加密队列，不得静默或自动回退到普通 TCP。
 - 普通未受封锁网络中的 Tor 路径必须零配置；普通成员不应手工安装驱动、编辑配置文件、寻找可执行文件或选择代理端口。

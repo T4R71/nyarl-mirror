@@ -197,7 +197,7 @@ GUI 可以看到用户当前要求展示的明文，但不能直接读取数据�
 - Tor、SOCKS、远端 DNS、桥接或进程异常时，`TorRequired` 房间不得建立直连或本地 DNS 回退；`.onion` 不得进入本机 DNS 查询。
 - Relay TLS 稳定身份和规范 SPKI 通过创世/邀请固定。证书链只能在使用同一 TLS 私钥且 `canonical_tls_spki_der` 逐字节不变时续签或更换；SPKI、稳定签名公钥或 Relay 实例 ID 任一变化都必须建立新 Relay 身份和新房间，不能由 endpoint revision 或运维声明原地迁移。
 - TLS 1.3 之外不再叠加自定义 Relay ECDH + SecretBox 传输协议；业务认证严格使用 RFC 9266 `tls-exporter` 通道绑定和房间作用域密钥。
-- `DirectLocalOnly` 在规范化 IPv4-mapped IPv6 后只允许 IPv4 loopback/RFC1918/link-local 和 IPv6 loopback/ULA 单播。首版 endpoint wire 不编码 scope/zone ID，因此 IPv6 link-local 必须拒绝；CGNAT、保留、多播、未指定和公网地址同样拒绝。创世、邀请生成/导入和每次连接均解析全部 A/AAAA 并要求非空且每个答案都在允许集合；混合或非法答案整体拒绝。连接只能使用本次已验证集合，并在建立后复核实际 peer 地址；TLS Relay 身份仍必须固定，DNS 重绑定不能放宽地址或身份边界。
+- `DirectLocalOnly` 在规范化 IPv4-mapped IPv6 后只允许 IPv4 loopback/RFC1918 和 IPv6 loopback/ULA 单播。IPv4 link-local `169.254.0.0/16` 与 IPv6 link-local `fe80::/10` 都必须拒绝：前者的 `169.254.169.254` 是云主机的实例元数据地址，放行等于把「导入邀请码」变成访问该主机凭据；后者需要 scope/zone ID 才能路由，而首版 endpoint wire 不编码它。CGNAT、保留、多播、未指定和公网地址同样拒绝。创世、邀请生成/导入和每次连接均解析全部 A/AAAA 并要求非空且每个答案都在允许集合；混合或非法答案整体拒绝。连接只能使用本次已验证集合，并在建立后复核实际 peer 地址；TLS Relay 身份仍必须固定，DNS 重绑定不能放宽地址或身份边界。
 
 ### 7.6 本地锁定和销毁
 
@@ -421,4 +421,4 @@ Relay 的房间生命周期表、期限终止和防复活状态也必须由不�
 - 覆盖文件上传初始化授权/配额预留、recipient 集合、1 TiB/262,144 块边界、u32 索引到 nonce 的零扩展、固定 4,194,422 字节 chunk wire、manifest nonce/AAD/commitment、接收端块布局与 MAC、Available/DeletedTombstone 检查点转换、30 天自然到期不伪造删除事件，以及对象包装密钥先销毁、物理清理失败不恢复访问。
 - 对密码协议 Profile、邀请状态机、销毁能力和本地密钥层次完成独立安全审查。
 - 依赖、工具链、vendored 差异、第三方二进制和发行物以零已知漏洞、零静默豁免通过门禁。
-- 在多台真实 Windows 11 x64 物理 TPM 2.0 设备上验证 NV 定义/授权、未来锚 `PolicyNV`、候选特定 envelope/sidecar、候选全局锁和每个断电点、旧快照、同代替代候选、NV 重定义、TPM Clear、固件/平台变化、NV Extend 耗尽/限流/寿命；同时验证 BitLocker 覆盖系统、安装、消息数据库、受管理文件库、outbox、上传 staging、Relay data/blob、状态、临时、pagefile、hiberfil 和 crash dump 所在卷及 ProtectionOn/suspended/解密中状态，拒绝未保护外部/可移动卷并审计恢复材料不被在线托管；还要覆盖锁屏/休眠、进程隔离、`DirectLocalOnly` 地址分类/DNS 重绑定/IPv6 link-local 拒绝、`TorRequired` TorV3/IP/DNS 全部仅经 Tor 且远端解析、Tor 失败关闭、同 SPKI 证书续签和 SPKI 变化拒绝，以及卸载清理。
+- 在多台真实 Windows 11 x64 物理 TPM 2.0 设备上验证 NV 定义/授权、未来锚 `PolicyNV`、候选特定 envelope/sidecar、候选全局锁和每个断电点、旧快照、同代替代候选、NV 重定义、TPM Clear、固件/平台变化、NV Extend 耗尽/限流/寿命；同时验证 BitLocker 覆盖系统、安装、消息数据库、受管理文件库、outbox、上传 staging、Relay data/blob、状态、临时、pagefile、hiberfil 和 crash dump 所在卷及 ProtectionOn/suspended/解密中状态，拒绝未保护外部/可移动卷并审计恢复材料不被在线托管；还要覆盖锁屏/休眠、进程隔离、`DirectLocalOnly` 地址分类/DNS 重绑定、IPv4/IPv6 link-local 拒绝、`TorRequired` TorV3/IP/DNS 全部仅经 Tor 且远端解析、Tor 失败关闭、同 SPKI 证书续签和 SPKI 变化拒绝，以及卸载清理。

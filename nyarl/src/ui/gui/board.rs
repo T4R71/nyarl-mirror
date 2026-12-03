@@ -1,4 +1,5 @@
 //! Live group window. Session data lives only in this window's memory.
+mod clip;
 mod files;
 mod pulls;
 mod view;
@@ -9,6 +10,7 @@ use pulls::CardView;
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
+use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
 
 /// 分块通道的单文件上限，与网络侧 `file::MAX_TOTAL` 一致：超过这个大小直接拒绝。
@@ -146,6 +148,8 @@ pub(super) struct BoardWindow {
     session: Option<Session>,
     room: Room,
     status: String,
+    /// 复制出去的邀请码租约：到期只在剪贴板仍是它时清空。
+    clipboard: Option<clip::Lease>,
     custom: bool,
     address: String,
     pin: String,
@@ -462,9 +466,13 @@ impl BoardWindow {
                 }
             }
             BoardEvent::Invite(code) => {
-                ctx.copy_text(code);
+                ctx.copy_text(code.clone());
+                self.clipboard = Some(clip::Lease::start(code, Instant::now()));
+                ctx.request_repaint_after(clip::TICK);
                 self.room.issuing = false;
-                self.status = "邀请码已复制。发给一位朋友，10 分钟内有效。".into();
+                self.status =
+                    "邀请码已复制。发给一位朋友，10 分钟内有效。邀请码将在 60 秒后从剪贴板清除。"
+                        .into();
             }
             BoardEvent::Problem(s) => {
                 self.room.issuing = false;
@@ -512,6 +520,45 @@ impl BoardWindow {
                 Ok(Output::End(Err(e))) => self.reset(&format!("会话已结束。{e}")),
                 _ => self.reset("连接已断开。请检查网络，再创建或加入群聊。"),
             }
+        }
+        self.sweep(ctx);
+    }
+
+    /// 邀请码租约到期：只在剪贴板仍是它时清空。
+    ///
+    /// 读剪贴板只能借 `RequestPaste`：本帧发出请求，集成层帧末读一次系统剪贴板，下一帧以
+    /// `Event::Paste` 送回。送回来那份读完就从输入里摘掉，免得它顺带被粘进用户的输入框。
+    fn sweep(&mut self, ctx: &egui::Context) {
+        let Some(lease) = self.clipboard.as_mut() else {
+            return;
+        };
+        let pasted = ctx.input(|input| {
+            input.events.iter().find_map(|event| match event {
+                egui::Event::Paste(text) => Some(text.clone()),
+                _ => None,
+            })
+        });
+        let awaiting = lease.awaiting();
+        let step = lease.sweep(Instant::now(), pasted.as_deref());
+        if awaiting && pasted.is_some() {
+            ctx.input_mut(|input| {
+                input
+                    .events
+                    .retain(|event| !matches!(event, egui::Event::Paste(_)));
+            });
+        }
+        match step {
+            clip::Step::Wait => ctx.request_repaint_after(clip::TICK),
+            clip::Step::Probe => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                ctx.request_repaint();
+            }
+            clip::Step::Clear => {
+                ctx.copy_text(String::new());
+                self.clipboard = None;
+                self.status = "邀请码已从剪贴板清除。".into();
+            }
+            clip::Step::Keep => self.clipboard = None,
         }
     }
 }
@@ -719,5 +766,111 @@ mod tests {
         assert_eq!(pulls::human_size(1536), "1.5 KiB");
         assert_eq!(pulls::human_size(8 * 1024 * 1024), "8.0 MiB");
         assert_eq!(pulls::human_size(3 * 1024 * 1024 * 1024), "3.0 GiB");
+    }
+
+    #[test]
+    fn copying_an_invite_starts_the_sixty_second_clipboard_lease() {
+        let mut view = BoardWindow::default();
+        view.room.issuing = true;
+        view.apply(
+            BoardEvent::Invite("nyarl://invite/AAAA".into()),
+            &egui::Context::default(),
+        );
+        let lease = view.clipboard.as_ref().expect("复制后应留下租约");
+        assert!(lease.remaining(Instant::now()) >= 59);
+        assert!(!view.room.issuing);
+        assert!(view.status.contains("邀请码将在 60 秒后从剪贴板清除"));
+    }
+
+    /// 跑一帧并返回输出；贴图增量直接丢掉，免得 `Drop` 里的断言炸掉。
+    fn frame(
+        view: &mut BoardWindow,
+        ctx: &egui::Context,
+        input: egui::RawInput,
+    ) -> egui::FullOutput {
+        let mut output = ctx.run_pass(input, |ctx| view.poll(ctx));
+        output.textures_delta.clear();
+        output
+    }
+
+    /// 端到端走一遍 egui 输出：到期发读取请求，下一帧拿到粘贴内容，仍是邀请码就写空串清掉。
+    #[test]
+    fn an_expired_lease_reads_the_clipboard_through_egui_and_clears_it() {
+        let code = "nyarl://invite/AAAA".to_owned();
+        let mut view = BoardWindow {
+            clipboard: Some(clip::Lease::expired(code.clone(), Instant::now())),
+            ..BoardWindow::default()
+        };
+        let ctx = egui::Context::default();
+
+        let first = frame(&mut view, &ctx, egui::RawInput::default());
+        let asked = first
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .is_some_and(|output| {
+                output
+                    .commands
+                    .iter()
+                    .any(|command| matches!(command, egui::ViewportCommand::RequestPaste))
+            });
+        assert!(asked, "到期时应当请求读一次剪贴板");
+
+        // 集成层把剪贴板内容作为 Paste 送回；这一帧里读掉之后，输入里不该再留着它。
+        let mut kept = true;
+        let mut second = ctx.run_pass(
+            egui::RawInput {
+                events: vec![egui::Event::Paste(code)],
+                ..Default::default()
+            },
+            |ctx| {
+                view.poll(ctx);
+                kept = ctx.input(|input| {
+                    input
+                        .events
+                        .iter()
+                        .any(|event| matches!(event, egui::Event::Paste(_)))
+                });
+            },
+        );
+        second.textures_delta.clear();
+        assert!(!kept, "用掉的那份粘贴要从输入里摘掉，别让它被粘进输入框");
+        assert!(view.clipboard.is_none(), "租约处理完就结束");
+        let cleared = second.platform_output.commands.iter().any(|command| {
+            matches!(
+                command,
+                egui::OutputCommand::CopyText(text) if text.is_empty()
+            )
+        });
+        assert!(cleared, "剪贴板里仍是邀请码，应当写空串清掉");
+    }
+
+    #[test]
+    fn an_expired_lease_leaves_a_later_copy_alone() {
+        let mut view = BoardWindow {
+            clipboard: Some(clip::Lease::expired(
+                "nyarl://invite/AAAA".to_owned(),
+                Instant::now(),
+            )),
+            ..BoardWindow::default()
+        };
+        let ctx = egui::Context::default();
+        let _first = frame(&mut view, &ctx, egui::RawInput::default());
+        let second = frame(
+            &mut view,
+            &ctx,
+            egui::RawInput {
+                events: vec![egui::Event::Paste("用户后来复制的".to_owned())],
+                ..Default::default()
+            },
+        );
+        assert!(view.clipboard.is_none());
+        assert!(
+            !second
+                .platform_output
+                .commands
+                .iter()
+                .any(|command| matches!(command, egui::OutputCommand::CopyText(_))),
+            "剪贴板已换成别的内容，不能动"
+        );
     }
 }
