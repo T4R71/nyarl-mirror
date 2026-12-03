@@ -14,10 +14,20 @@ use std::{
 };
 use tokio::sync::{watch, Notify};
 
+mod catchup;
+mod dissolve;
+mod pending;
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Ticket {
     until: u64,
     claim: Option<(Id, String)>,
+    /// 提交申请的时刻（秒）。老状态文件没有这一项：缺了按 0 读，排在待批队列最前面。
+    #[serde(default)]
+    claimed_at: u64,
+    /// 旧格式票据：旧客户端发 `Ticket{tag}` 不申报时效，中继按 600 秒记并标成旧票。
+    #[serde(default)]
+    old: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Item {
@@ -48,6 +58,10 @@ struct Room {
     members: BTreeSet<Id>,
     departed: BTreeSet<Id>,
     tickets: BTreeMap<Id, Ticket>,
+    /// 待批视图的版本号：票据或 claim 一变就加一；`Command::Pending{have}` 靠它判断
+    /// 「自上次看到的以来有没有变」。老状态文件没有这一项，缺省 0。
+    #[serde(default)]
+    seq: u64,
     queue: Vec<Item>,
     seen: BTreeMap<Id, u64>,
     /// H6b：最后一次有意义活动（建房、入群、轮换、投递、确认、成员变更）的秒级时间戳。
@@ -55,51 +69,40 @@ struct Room {
     /// 而是从那一刻起重新计 1 小时静置。
     #[serde(default = "now")]
     touched: u64,
+    /// 房主最后一次在中继上被验证的时刻（秒）。只在 `who == owner` 的 `change`/`peek` 与建房时
+    /// 刷新：成员活跃不续命（产品口径是房主）。老状态文件没有这一项，按「现在」读入。
+    #[serde(default = "now")]
+    owner_seen: u64,
+    /// `owner_seen` 上一次落盘的时刻（秒）。不序列化：内存值每次请求都刷新，落盘按
+    /// [`OWNER_SEEN_FLUSH`] 节流；`Hub::open` 读入时取盘上的 `owner_seen`。
+    #[serde(skip)]
+    owner_flush: u64,
 }
 impl Room {
-    /// 按时间剪除：票据、投递、内容去重表。
+    /// 按时间与预算剪除：票据、投递、control 包、内容去重表（设计 §8 的六步）。
     ///
-    /// 普通投递的到期时间每轮都按「出生时刻 + 当前保留期」现算，所以改配置对既有消息同样
-    /// 生效；control 包不吃保留期，仍按写入时的 [`CONTROL_TTL`] 到期（[Self::cap_control]
-    /// 另管条数）。
+    /// 1 票据按 `until`；2 普通投递按 `created + 当前保留期` 现算到期，所以改配置对既有消息
+    /// 同样生效；3–5 control 包只按 [`Room::evict_control`] 选出的「(成员, 代次) 组」整组走，
+    /// 不再按条数单独丢包；6 去重表按 `until`。
     fn prune(&mut self, t: u64, retention: u64) {
+        let tickets = self.tickets.len();
         self.tickets.retain(|_, v| v.until > t);
-        for item in &mut self.queue {
-            if !item.control {
-                // 出生时刻算一次就写回（老状态文件只有 `until`，反推过一次之后就该固定下来，
-                // 否则每轮扫都会再往后挪一整天，既删不掉也每轮都改写 state）。
-                let born = item.born();
-                item.created = Some(born);
-                item.until = born.saturating_add(retention);
-            }
+        if self.tickets.len() != tickets {
+            self.seq = self.seq.wrapping_add(1);
         }
-        // L28：control 包同样按期限过期，不再永久占位
+        for item in self.queue.iter_mut().filter(|i| !i.control) {
+            // 出生时刻算一次就写回（老状态文件只有 `until`，反推过一次之后就该固定下来，
+            // 否则每轮扫都会再往后挪一整天，既删不掉也每轮都改写 state）。
+            let born = item.born();
+            item.created = Some(born);
+            item.until = born.saturating_add(retention);
+        }
+        // 2. 到期的普通条目当场删（先删消息、后删密钥），留到最后的收尾 retain 会晚一步。
+        self.queue.retain(|i| i.control || i.until > t);
+        // 3–5. control 包只按 (成员, 代次) 整组走：先摘该成员在该代的等待位，再删包。
+        self.evict_control(t, retention, catchup::B_CONTROL);
         self.queue.retain(|i| !i.waiting.is_empty() && i.until > t);
-        self.cap_control();
         self.seen.retain(|_, v| *v > t);
-    }
-    /// L28：单房最多留最新的 [`MAX_CONTROL`] 条 control 包，超出时先丢最老的。
-    ///
-    /// 队列按投递先后排，所以「丢最老的」等于保留最近几次轮换留下的那些：还在等自己那代
-    /// 更新包的成员拿到的仍是最新的一批，正常消息一条都不动。异常堆积（同一个人长期离线、
-    /// 反复轮换）因此既吃不掉 [`MAX_QUEUE`] 的名额，也吃不掉单房的字节预算。
-    fn cap_control(&mut self) {
-        let mut excess = self
-            .queue
-            .iter()
-            .filter(|i| i.control)
-            .count()
-            .saturating_sub(MAX_CONTROL);
-        if excess == 0 {
-            return;
-        }
-        self.queue.retain(|i| {
-            let gone = i.control && excess > 0;
-            if gone {
-                excess -= 1;
-            }
-            !gone
-        });
     }
     fn active(&self, who: &str) -> bool {
         self.members.contains(who) && !self.departed.contains(who)
@@ -164,18 +167,6 @@ const MAX_ROOMS: usize = 128;
 /// 缓解 H6 的是 [`RECYCLE_IDLE`] 的空置回收。取 8：一个正常用户的群远不到 10 个。
 const MAX_ROOMS_PER_CREATOR: usize = 8;
 const MAX_QUEUE: usize = 1024;
-/// L28：control 包（每次轮换给每位成员各一条的成员更新包）的存活上限。
-///
-/// 它原先没有期限，永久占位：一次轮换留下的包能在队列里躺到房间被回收，长期离线的成员
-/// 回来还会被它们挡在正常消息前面。1 小时足够覆盖一次短暂离线；更久的离线本来也接不上
-/// ——链密钥每代推进一次，中间少一代就再也解不开，客户端按「这一段不可读」降级并要求
-/// 重新入群（见 client/gap.rs 的 Lost）。
-const CONTROL_TTL: u64 = 3600;
-/// L28：单房最多保留多少条未确认的 control 包，超出时先丢最老的。
-///
-/// 8 人的房间一次轮换最多 8 条，32 条 = 4 次轮换；只占 [`MAX_QUEUE`] 的 3%，
-/// 正常消息的保留窗口不会被它们挤掉。
-const MAX_CONTROL: usize = 32;
 /// 单房配额 512 MiB：两人各发一个 128 MiB 文件，在途约 342 MiB blob（333 MiB 数据 + 哨兵帧开销），
 /// 留 170 MiB 给文字消息与收尾写入（设计 §2.5）。
 const MAX_ROOM_BYTES: usize = 512 * 1024 * 1024;
@@ -188,32 +179,35 @@ struct Quota {
     /// 用 `Value` 接：要区分「没写」与「写了但不是正整数」，后者留一行 stderr。
     #[serde(default)]
     retention_hours: Option<serde_json::Value>,
+    /// 同上：`0` = 关闭解散，`1..=3650` = 生效，其余回落 14 天。
+    #[serde(default)]
+    dissolve_days: Option<serde_json::Value>,
 }
-/// 读全局配额与消息保留期：没有文件、文件读不了、整份解析不了都按缺省，只留一行 stderr
-/// （设计 §5.2）。返回 `(全局字节配额, 保留期秒数)`。
-fn quota(root: &Path) -> (u64, u64) {
+/// 读全局配额、消息保留期与解散宽限期：没有文件、文件读不了、整份解析不了都按缺省，只留一行
+/// stderr（设计 §5.2）。返回 `(全局字节配额, 保留期秒数, 解散宽限期秒数)`。
+fn quota(root: &Path) -> (u64, u64, u64) {
     let path = root.join("quota.json");
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return (DEFAULT_TOTAL_BYTES, DEFAULT_RETENTION);
+            return (DEFAULT_TOTAL_BYTES, DEFAULT_RETENTION, DEFAULT_DISSOLVE);
         }
         Err(e) => {
             eprintln!(
                 "读取 {} 失败（{e}），全局配额与保留期按缺省值处理",
                 path.display()
             );
-            return (DEFAULT_TOTAL_BYTES, DEFAULT_RETENTION);
+            return (DEFAULT_TOTAL_BYTES, DEFAULT_RETENTION, DEFAULT_DISSOLVE);
         }
     };
-    let (total, retention) = match parse::<Quota>(&bytes) {
-        Ok(q) => (q.total_bytes, q.retention_hours),
+    let (total, retention, dissolve) = match parse::<Quota>(&bytes) {
+        Ok(q) => (q.total_bytes, q.retention_hours, q.dissolve_days),
         Err(e) => {
             eprintln!(
                 "{} 解析失败（{e}），全局配额与保留期按缺省值处理",
                 path.display()
             );
-            return (DEFAULT_TOTAL_BYTES, DEFAULT_RETENTION);
+            return (DEFAULT_TOTAL_BYTES, DEFAULT_RETENTION, DEFAULT_DISSOLVE);
         }
     };
     let total = match total {
@@ -226,7 +220,11 @@ fn quota(root: &Path) -> (u64, u64) {
             DEFAULT_TOTAL_BYTES
         }
     };
-    (total, retention_secs(retention.as_ref(), &path))
+    (
+        total,
+        retention_secs(retention.as_ref(), &path),
+        dissolve::secs(dissolve.as_ref(), &path),
+    )
 }
 /// 保留期秒数。`retention_hours` 缺失、不是整数、为 0、超过一年都回落缺省并留一行 stderr
 /// —— 与 `total_bytes` 同一条规矩：写坏了按缺省，不让中继起不来。
@@ -253,9 +251,27 @@ const WAITERS_EVICT_TO: usize = 56;
 fn queue_bytes(r: &Room) -> u64 {
     r.queue.iter().map(|i| i.bytes as u64).sum()
 }
+/// 待批 claim 占的字节：申请正文也吃磁盘，不能不计入用量。
+fn claim_bytes(r: &Room) -> u64 {
+    r.tickets
+        .values()
+        .filter_map(|k| k.claim.as_ref())
+        .map(|(_, request)| request.len() as u64)
+        .sum()
+}
+/// 整房用量：队列 + 待批 claim。全局配额与单房上限都按这个数记。
+fn room_bytes(r: &Room) -> u64 {
+    queue_bytes(r) + claim_bytes(r)
+}
 /// H6b：空置多久才算可回收。邀请票据、投递票据的期限都在分钟级（600 s 与 DAY），1 小时
 /// 远大于前者，所以「连续 1 小时无活动」的房间只可能是用完就丢的空壳或彻底放弃的群。
 const RECYCLE_IDLE: u64 = 3600;
+/// `owner_seen` 的落盘节流（秒）：房主每次 `peek` 都刷新内存值，但最多每小时写一次 `state`。
+const OWNER_SEEN_FLUSH: u64 = 3600;
+/// `dissolve_days` 缺省值（秒），用于 quota.json 缺省与解析失败。
+const DEFAULT_DISSOLVE: u64 = dissolve::DEFAULT_DAYS * DAY;
+/// 长轮询心跳（秒）：到点回到循环顶部再 `peek` 一次，不产出回复，只为刷新房主的 `owner_seen`。
+const HEARTBEAT: u64 = 60;
 /// H6a/H6b：只有「确定无用」的房间可回收——队列空、没有未过期票据、名册里没有已确认成员、
 /// 且最后活动已超过 [`RECYCLE_IDLE`]。已确认成员 = 除 owner 以外还在名册里的人：一个成员
 /// 只能经 Join 认领票据、再由 owner 的 Rotate 推进 epoch 后才能进名册；它们还在，就说明群在用。
@@ -274,8 +290,16 @@ pub(in crate::network::board) struct Hub {
     /// 普通消息的保留期（秒），启动时读 quota.json 的 `retention_hours`
     retention: u64,
     rooms: Mutex<BTreeMap<Id, Stored>>,
-    /// 所有房间队列字节数之和，只在持有 rooms 锁时更新（M26）。
+    /// 房主多久没连上中继就解散房间（秒），启动时读 quota.json 的 `dissolve_days`；0 = 关闭。
+    grace: u64,
+    /// 墓碑：房间号 → 解散记录。插入只在持有 `rooms` 锁时做（`sweep` 与 `Hub::open`）。
+    tombs: Mutex<BTreeMap<Id, dissolve::Tombstone>>,
+    /// 上一轮 sweep 的中继墙钟（秒）：本轮比它早就说明时钟回退了，跳过本轮解散判定。
+    swept: AtomicU64,
+    /// 所有房间队列字节数之和（含 control），只在持有 rooms 锁时更新（M26）。
     used: AtomicU64,
+    /// 其中 control 条目的字节之和：控制面单独一本账（设计 §4.3）。
+    used_control: AtomicU64,
     _lock: fs::File,
     /// H13：长轮询等待者登记表（登记序号 → 唤醒器）；只在过载时按序号从小到大驱逐。
     waiters: Mutex<BTreeMap<u64, Arc<Notify>>>,
@@ -298,11 +322,18 @@ impl Hub {
             .truncate(false)
             .open(root.join("service.lock"))?;
         lock.try_lock().map_err(|_| "已有中继在使用这个数据目录")?;
+        // 先装载墓碑（顺带清过期/超限），再扫房间目录：有墓碑的房间目录是「墓碑写了、目录没删」
+        // 的崩溃残留，直接清掉，别让它带着旧的 `owner_seen` 复活。
+        let tombs = dissolve::adopt(&root);
         let mut rooms = BTreeMap::new();
         for entry in fs::read_dir(&root)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().to_string();
             if !valid_id(&name) {
+                continue;
+            }
+            if tombs.contains_key(&name) {
+                dissolve::erase(&entry.path())?;
                 continue;
             }
             let meta = entry.path().join("state");
@@ -311,14 +342,10 @@ impl Hub {
                 continue;
             }
             let mut room: Room = parse(&fs::read(meta)?)?;
-            // L28：老版本把 control 包的期限写成「1 天后」。装载时夹到现行 TTL：升级后
-            // 它们最多再占一小时，而不是再占一整天。
-            let t = now();
-            for item in &mut room.queue {
-                if item.control {
-                    item.until = item.until.min(t.saturating_add(CONTROL_TTL));
-                }
-            }
+            // `owner_flush` 不序列化：装载时取盘上的 `owner_seen`，重启后首轮 sweep 不必重写。
+            room.owner_flush = room.owner_seen;
+            // 老版本把 control 包的期限写成「1 天后」：装载末尾那轮 sweep 按 `created +
+            // CATCHUP_TTL` 只放宽不收窄，升级既不提前删包，也不继续按天留着。
             rooms.insert(
                 name,
                 Stored {
@@ -328,14 +355,22 @@ impl Hub {
                 },
             );
         }
-        let used = rooms.values().map(|s: &Stored| queue_bytes(&s.room)).sum();
-        let (total, retention) = quota(&root);
+        let used = rooms.values().map(|s: &Stored| room_bytes(&s.room)).sum();
+        let control = rooms
+            .values()
+            .map(|s: &Stored| catchup::figures(&s.room).1)
+            .sum();
+        let (total, retention, grace) = quota(&root);
         let hub = Arc::new(Self {
             root,
             total,
             retention,
+            grace,
+            tombs: Mutex::new(tombs),
+            swept: AtomicU64::new(0),
             rooms: Mutex::new(rooms),
             used: AtomicU64::new(used),
+            used_control: AtomicU64::new(control),
             _lock: lock,
             waiters: Mutex::new(BTreeMap::new()),
             next_waiter: AtomicU64::new(0),
@@ -343,12 +378,17 @@ impl Hub {
         hub.sweep()?;
         Ok(hub)
     }
-    /// 全房间字节记账：只在持有 rooms 锁时调用。
-    fn account(&self, before: u64, after: u64) {
-        if after >= before {
-            self.used.fetch_add(after - before, Ordering::Relaxed);
-        } else {
-            self.used.fetch_sub(before - after, Ordering::Relaxed);
+    /// 全房间字节记账：总量与 control 子账一起更新，只在持有 rooms 锁时调用。
+    fn account(&self, before: (u64, u64), after: (u64, u64)) {
+        for (counter, (old, new)) in [
+            (&self.used, (before.0, after.0)),
+            (&self.used_control, (before.1, after.1)),
+        ] {
+            if new >= old {
+                counter.fetch_add(new - old, Ordering::Relaxed);
+            } else {
+                counter.fetch_sub(old - new, Ordering::Relaxed);
+            }
         }
     }
     /// H13：登记一个长轮询等待者，返回其登记序号与唤醒器。
@@ -386,24 +426,20 @@ impl Hub {
     pub fn sweep(&self) -> Result<()> {
         // 锁内只做过期剪除、回收判定与记账，写盘与文件清理在锁外按房间串行进行（M25）。
         let mut jobs: Vec<(Id, watch::Sender<u64>, Arc<Mutex<()>>, bool)> = Vec::new();
-        let mut dead: Vec<(Id, Arc<Mutex<()>>)> = Vec::new();
+        let mut doomed: Vec<(Id, Arc<Mutex<()>>, &'static str)> = Vec::new();
         {
             let mut all = self.rooms.lock();
             let t = now();
             // H6b：启动时（Hub::open 末尾的第一次 sweep）与周期性 sweep 走同一条判定。
-            for (id, stored) in all.iter() {
-                if recyclable(&stored.room, t, self.retention) {
-                    dead.push((id.clone(), stored.io.clone()));
-                }
-            }
-            for (id, _) in &dead {
-                if let Some(old) = all.remove(id) {
-                    self.account(queue_bytes(&old.room), 0);
-                }
-            }
+            let swept = dissolve::sweep(self, &mut all, t);
+            // 全局控制面超 `total / 4`：跳房间按最老优先整组摘（设计 §4.3），控制面先让步。
+            let over = catchup::over_cap(all.iter().map(|(id, s)| (id, &s.room)), self.total / 4);
             for (id, stored) in all.iter_mut() {
                 let mut next = stored.room.clone();
                 next.prune(t, self.retention);
+                if let Some(gone) = over.get(id) {
+                    next.evict_groups(gone);
+                }
                 // 保留期改过（`until` 被现算成新值）也算脏：否则内存里留着旧到期时间，落盘的
                 // state 与重启后读回来的不是同一份。
                 let dirty = next.queue.len() != stored.room.queue.len()
@@ -413,29 +449,27 @@ impl Hub {
                         .queue
                         .iter()
                         .zip(&stored.room.queue)
-                        .any(|(a, b)| a.key != b.key || a.until != b.until);
+                        .any(|(a, b)| a.key != b.key || a.until != b.until)
+                    // 房主的 `owner_seen` 刷新过且离上次落盘满 1 小时，也算脏。
+                    || next.owner_seen.saturating_sub(next.owner_flush) >= OWNER_SEEN_FLUSH;
                 if dirty {
-                    self.account(queue_bytes(&stored.room), queue_bytes(&next));
+                    self.account(catchup::figures(&stored.room), catchup::figures(&next));
                     stored.room = next;
                 }
                 jobs.push((id.clone(), stored.signal.clone(), stored.io.clone(), dirty));
             }
+            doomed.extend(swept);
         }
-        // 回收的空置房间在它自己的串行锁内删除，与 change 的加锁顺序一致（本房锁 → 全局锁）。
-        for (id, io) in dead {
+        // 回收/解散的房间在它自己的串行锁内销毁，与 change 的加锁顺序一致（本房锁 → 全局锁）。
+        for (id, io, reason) in doomed {
             let _io = io.lock();
-            let dir = self.root.join(&id);
-            let _ = fs::remove_file(dir.join("state"));
-            if dir.is_dir() {
-                clean_files(&dir, &BTreeSet::new())?;
-            }
-            let _ = fs::remove_dir(&dir);
-            eprintln!("已回收一个空置房间：{id}");
+            self.retire(&id)?;
+            eprintln!("已销毁房间（reason={reason}）：{id}");
         }
         for (id, signal, io, dirty) in jobs {
             let dir = self.root.join(&id);
             let _io = io.lock();
-            let (state, keep) = {
+            let (state, keep, seen) = {
                 let all = self.rooms.lock();
                 let Some(stored) = all.get(&id) else { continue };
                 let keep: BTreeSet<Id> = stored.room.queue.iter().map(|i| i.key.clone()).collect();
@@ -446,10 +480,12 @@ impl Hub {
                         None
                     },
                     keep,
+                    stored.room.owner_seen,
                 )
             };
             if let Some(state) = state {
                 atomic(&dir.join("state"), &state)?;
+                dissolve::flushed(self, &id, seen);
             }
             if dir.is_dir() {
                 let keep: BTreeSet<&str> = keep.iter().map(|k| k.as_str()).collect();
@@ -459,9 +495,10 @@ impl Hub {
                 signal.send_modify(|x| *x = x.wrapping_add(1));
             }
         }
+        self.prune_tombs();
         Ok(())
     }
-    fn peek(&self, q: &Request) -> Result<(Option<Reply>, watch::Receiver<u64>)> {
+    fn peek(&self, q: &Request) -> Result<(Option<Reply>, Option<watch::Receiver<u64>>)> {
         enum Picked {
             Reply(Reply),
             Entry { key: Id, epoch: u64, control: bool },
@@ -469,8 +506,16 @@ impl Hub {
         }
         // 锁内只做判定与订阅，投递内容在锁外读：慢盘不再拖住其它房间（M25）。
         let (picked, rx) = {
-            let all = self.rooms.lock();
-            let stored = all.get(&q.room).ok_or("房间不存在")?;
+            let mut all = self.rooms.lock();
+            let Some(stored) = all.get_mut(&q.room) else {
+                // 房间不在：有墓碑回 `Dissolved`，没有就是真不存在（地址或房间号打错）。
+                return match self.buried(&q.room) {
+                    Some(reply) => Ok((Some(reply), None)),
+                    None => Err("房间不存在".into()),
+                };
+            };
+            // 房主的每次 peek（含长轮询里 60 秒心跳回来的那次）都证明「它连上了」。
+            dissolve::touch(&mut stored.room, &q.who);
             let r = &stored.room;
             let who = &q.who;
             let start = match &q.cmd {
@@ -481,7 +526,21 @@ impl Hub {
                     .map_or(0, |i| i + 1),
                 _ => 0,
             };
-            let picked = if !r.active(who) {
+            let picked = if let Command::Pending { have } = &q.cmd {
+                // 房主的待批队列：`have` 与自己看到的一致就挂起，不一致（或首次）立刻给全量。
+                if who != &r.owner {
+                    Picked::Reply(Reply::Error("操作未获授权".into()))
+                } else if matches!(have, Some(h) if *h == r.seq) {
+                    Picked::Empty
+                } else {
+                    let (items, invites) = pending::view(r, now());
+                    Picked::Reply(Reply::Pending {
+                        seq: r.seq,
+                        items,
+                        invites,
+                    })
+                }
+            } else if !r.active(who) {
                 if r.tickets
                     .values()
                     .any(|t| t.until > now() && t.claim.as_ref().is_some_and(|x| &x.0 == who))
@@ -502,22 +561,22 @@ impl Hub {
             } else if who == &r.owner {
                 if let Some(x) = r.departed.iter().find(|x| *x != who) {
                     Picked::Reply(Reply::Departure { who: x.clone() })
-                } else if let Some((tag, t)) = r.tickets.iter().find(|(_, t)| t.until > now()) {
-                    match t.claim.as_ref() {
-                        Some((member, request)) => Picked::Reply(Reply::Join {
-                            tag: tag.clone(),
-                            who: member.clone(),
-                            request: request.clone(),
-                        }),
-                        None => Picked::Empty,
-                    }
+                } else if let Some((tag, member, request)) = pending::legacy(r, now()) {
+                    // 只给旧格式（600 秒）票据走这条通道：旧客户端只认 `Reply::Join`，硬拒等于
+                    // 把「旧房主 + 新中继」锁死（不硬拒、不再互踢）。新票据一律走 `Pending`。
+                    Picked::Reply(Reply::Join {
+                        tag,
+                        who: member,
+                        request,
+                        old: true,
+                    })
                 } else {
                     Picked::Empty
                 }
             } else {
                 Picked::Empty
             };
-            (picked, stored.signal.subscribe())
+            (picked, Some(stored.signal.subscribe()))
         };
         let reply = match picked {
             Picked::Reply(reply) => Some(reply),
@@ -546,6 +605,10 @@ impl Hub {
             if owner.ed != q.who || owner.room()? != q.room {
                 return Err("房间身份无效".into());
             }
+            // 房间号不复用：墓碑还在就拒绝建房，客户端拿到 `Dissolved` 后换新密钥重建。
+            if let Some(reply) = self.buried(&q.room) {
+                return Ok(reply);
+            }
             // 创建也走「先取本房串行锁、再登记」的顺序，避免空快照覆盖并发写入（M25）。
             let io = Arc::new(Mutex::new(()));
             let mut recycled = None;
@@ -573,9 +636,11 @@ impl Hub {
                             return Err("中继房间已满，且没有可回收的空置房间".into());
                         };
                         let old = all.remove(&victim).ok_or("房间不存在")?;
-                        self.account(queue_bytes(&old.room), 0);
+                        self.account(catchup::figures(&old.room), (0, 0));
+                        dissolve::bury(&self.tombs, &victim, RECYCLED, t, old.room.owner_seen);
                         recycled = Some((victim, old.io));
                     }
+                    let t = now();
                     let r = Room {
                         owner: q.who.clone(),
                         epoch: 0,
@@ -583,9 +648,12 @@ impl Hub {
                         members: [q.who.clone()].into(),
                         departed: Default::default(),
                         tickets: Default::default(),
+                        seq: 0,
                         queue: vec![],
                         seen: Default::default(),
-                        touched: now(),
+                        touched: t,
+                        owner_seen: t,
+                        owner_flush: t,
                     };
                     all.insert(
                         q.room.clone(),
@@ -601,25 +669,31 @@ impl Hub {
                 atomic(&dir.join("state"), &json(&r)?)?;
             }
             if let Some((victim, victim_io)) = recycled {
-                // 回收的空置房间在它自己的串行锁内删除，不阻塞其它房间。
+                // 回收的空置房间在它自己的串行锁内销毁，不阻塞其它房间。
                 let _g = victim_io.lock();
-                let victim_dir = self.root.join(&victim);
-                let _ = fs::remove_file(victim_dir.join("state"));
-                clean_files(&victim_dir, &BTreeSet::new())?;
-                let _ = fs::remove_dir(&victim_dir);
-                eprintln!("已回收一个空置房间：{victim}");
+                self.retire(&victim)?;
+                eprintln!("已销毁房间（reason={RECYCLED}）：{victim}");
             }
             return Ok(Reply::Ok);
         }
         // 本房句柄：顺序恒为「本房串行锁 → 全局锁」，后续 IO 不再持有全局锁（M25）。
         let io = {
             let all = self.rooms.lock();
-            all.get(&q.room).ok_or("房间不存在")?.io.clone()
+            let Some(stored) = all.get(&q.room) else {
+                // 有墓碑就是「已解散/已回收」；没有才是真不存在（地址或房间号打错）。
+                return match self.buried(&q.room) {
+                    Some(reply) => Ok(reply),
+                    None => Err("房间不存在".into()),
+                };
+            };
+            stored.io.clone()
         };
         let _io = io.lock();
         let mut all = self.rooms.lock();
         let stored = all.get_mut(&q.room).ok_or("房间不存在")?;
-        let old_bytes = queue_bytes(&stored.room);
+        let old_bytes = room_bytes(&stored.room);
+        // 房主身份在这里被验证过就算「连上了」：被拒的请求也续命，成员活动不刷新。
+        dissolve::touch(&mut stored.room, &q.who);
         let mut r = stored.room.clone();
         let t = now();
         r.prune(t, self.retention);
@@ -627,33 +701,18 @@ impl Hub {
         let is_owner = who == &r.owner && r.active(who);
         let mut added = Vec::new();
         match &q.cmd {
-            Command::Ticket { tag } if is_owner && valid_id(tag) => {
-                if r.tickets.len() >= 16 || r.members.len() >= 8 {
-                    return Err("群或邀请名额已满".into());
-                }
-                r.tickets.entry(tag.clone()).or_insert(Ticket {
-                    until: t + 600,
-                    claim: None,
-                });
+            Command::Ticket { tag, ttl_secs } if is_owner && valid_id(tag) => {
+                pending::issue(&mut r, tag, *ttl_secs, t)?;
             }
             Command::Dismiss { tag } if is_owner => {
-                r.tickets.remove(tag);
+                if r.tickets.remove(tag).is_some() {
+                    r.seq = r.seq.wrapping_add(1);
+                }
             }
             Command::Join { tag, request } => {
-                if r.active(who) {
-                    return Ok(Reply::Ok);
-                }
-                let ticket = r.tickets.get_mut(tag).ok_or("邀请已经使用或过期")?;
-                if request.len() > 20_000 {
-                    return Err("申请过大".into());
-                }
-                if let Some((orig, _)) = &ticket.claim {
-                    if orig != who {
-                        return Err("邀请已被使用".into());
-                    }
-                } else {
-                    ticket.claim = Some((who.clone(), request.clone()));
-                }
+                // 过期票据已经被上一行 `prune` 删掉了；用剪枝前那份记账区分「过期」与「无效」。
+                let before = stored.room.tickets.get(tag);
+                pending::join(&mut r, before, who, tag, request, t)?;
             }
             Command::Rotate {
                 previous,
@@ -662,53 +721,40 @@ impl Hub {
                 remove,
                 packets,
             } if is_owner && valid_id(token) => {
-                if &r.last == token {
-                    return Ok(Reply::Ok);
+                if &r.last != token {
+                    added = pending::rotate(
+                        &mut r,
+                        who,
+                        *previous,
+                        token,
+                        add.clone(),
+                        remove.clone(),
+                        packets,
+                    )?;
                 }
-                if *previous != r.epoch || packets.len() > 8 || add.is_some() && remove.is_some() {
-                    return Err("成员状态已变化".into());
+            }
+            Command::Approve {
+                who: new,
+                previous,
+                token,
+                packets,
+            } if is_owner && valid_id(token) => {
+                // 按 `who` 定位票据：房主看到的就是指纹，不必自己记 tag。重放的 token 直接回 Ok。
+                if &r.last != token {
+                    let tag = pending::claim_of(&r, new, t).ok_or("入群申请不匹配")?;
+                    added = pending::rotate(
+                        &mut r,
+                        who,
+                        *previous,
+                        token,
+                        Some((tag, new.clone())),
+                        None,
+                        packets,
+                    )?;
                 }
-                if let Some((tag, new)) = add {
-                    let ticket = r.tickets.remove(tag).ok_or("邀请码过期")?;
-                    if ticket.claim.as_ref().map(|x| &x.0) != Some(new) {
-                        return Err("入群申请不匹配".into());
-                    }
-                    // 退过群的设备重新入群：它还在 members 里但已不活跃，插入必然失败——只有
-                    // 这种重名放行；已在群里的成员重名照旧报错，不放宽。
-                    let fresh = r.members.insert(new.clone());
-                    // 重新入群成功就清掉退群标记，否则它永远被判成不活跃：投递一条都轮不到
-                    // 它，每次长轮询只收到 Removed。
-                    let back = r.departed.remove(new);
-                    if !fresh && !back {
-                        return Err("入群申请不匹配".into());
-                    }
-                } else if let Some(old) = remove {
-                    if old == who || !r.members.remove(old) {
-                        return Err("移出目标无效".into());
-                    }
-                    r.departed.remove(old);
-                    r.tickets.clear();
-                    for item in &mut r.queue {
-                        if item.control {
-                            item.waiting.remove(old);
-                        }
-                    }
-                } else if r.epoch != 0 {
-                    return Err("缺少成员变更".into());
-                }
-                if packets.iter().map(|x| x.0.clone()).collect::<BTreeSet<_>>() != r.members
-                    || packets.len() != r.members.len()
-                {
-                    return Err("成员更新不完整".into());
-                }
-                r.epoch = r.epoch.checked_add(1).ok_or("房间代数已满")?;
-                r.last = token.clone();
-                for (member, blob) in packets {
-                    if blob.len() > 2 * 1024 * 1024 {
-                        return Err("成员密钥包过大".into());
-                    }
-                    added.push((blob, [member.clone()].into(), true));
-                }
+            }
+            Command::Reject { who: new } if is_owner => {
+                pending::reject(&mut r, new)?;
             }
             Command::Post { epoch, blob } if r.active(who) => {
                 if *epoch != r.epoch || *epoch == 0 {
@@ -728,7 +774,7 @@ impl Hub {
                     .filter(|x| *x != who && r.active(x))
                     .cloned()
                     .collect();
-                added.push((blob, waiting, false));
+                added.push((blob.clone(), waiting, false));
             }
             Command::Ack { key } if r.active(who) => {
                 // 同一份内容可能被两条 cell 引用（保留期比内容去重窗口长时的重投）。确认要清掉
@@ -751,9 +797,27 @@ impl Hub {
             .into_iter()
             .filter(|(_, waiting, _)| !waiting.is_empty())
             .collect();
+        // 控制面两本账（设计 §4.3）：本房额度 = min(单房预算, 全局 25% 里剩下的部分)；撞上就先
+        // 按代淘汰 control，不让普通投递去撞 TOTAL_FULL。
+        let incoming: u64 = pending
+            .iter()
+            .filter(|(_, _, control)| *control)
+            .map(|(blob, _, _)| blob.len() as u64)
+            .sum();
+        let others = self
+            .used_control
+            .load(Ordering::Relaxed)
+            .saturating_sub(catchup::figures(&stored.room).1);
+        let budget = catchup::B_CONTROL.min((self.total / 4).saturating_sub(others));
+        r.evict_control(t, self.retention, budget.saturating_sub(incoming));
+        let normal = r.queue.iter().filter(|i| !i.control).count();
         let new_bytes = r.queue.iter().map(|i| i.bytes).sum::<usize>()
             + pending.iter().map(|(blob, _, _)| blob.len()).sum::<usize>();
-        if r.queue.len() + pending.len() > MAX_QUEUE || new_bytes > MAX_ROOM_BYTES {
+        let new_room = new_bytes as u64 + claim_bytes(&r);
+        // control 不占 MAX_QUEUE 的普通名额，只受控制面预算约束（设计 §4.3）。
+        if normal + pending.iter().filter(|(_, _, control)| !*control).count() > MAX_QUEUE
+            || new_room > MAX_ROOM_BYTES as u64
+        {
             // 这两句话是客户端把分块上传降级成种子直传的判据（board::limits::quota_rejection）
             return Err(crate::network::board::limits::ROOM_FULL.into());
         }
@@ -762,7 +826,7 @@ impl Hub {
             .used
             .load(Ordering::Relaxed)
             .saturating_sub(old_bytes)
-            .saturating_add(new_bytes as u64)
+            .saturating_add(new_room)
             > self.total
         {
             return Err(crate::network::board::limits::TOTAL_FULL.into());
@@ -772,18 +836,25 @@ impl Hub {
             let key = id(blob.as_bytes());
             let bytes = blob.len();
             blobs.push((key.clone(), blob.as_bytes().to_vec()));
+            // control 包按 `created + retention + CONTROL_GRACE`，普通投递按保留期。
+            let ttl = if control {
+                catchup::catchup_ttl(self.retention)
+            } else {
+                self.retention
+            };
             r.queue.push(Item {
                 key,
                 epoch: r.epoch,
                 control,
-                // L28：control 包有期限，普通投递按保留期
-                until: t + if control { CONTROL_TTL } else { self.retention },
+                until: t.saturating_add(ttl),
                 bytes,
                 waiting,
                 created: Some(t),
             });
         }
         r.prune(t, self.retention);
+        // 这次落盘就带着最新的 `owner_seen`：节流水位跟着推进，下一轮 sweep 不必再写一遍。
+        r.owner_flush = r.owner_seen;
         let state = json(&r)?;
         let removed: Vec<Id> = stored
             .room
@@ -792,9 +863,7 @@ impl Hub {
             .filter(|i| !r.queue.iter().any(|n| n.key == i.key))
             .map(|i| i.key.clone())
             .collect();
-        self.account(old_bytes, queue_bytes(&r));
-        let signal = stored.signal.clone();
-        stored.room = r;
+        // 内存先不动：落盘成功才换入（写盘失败时内存保持旧状态：人没进群、票也没核销）。
         drop(all);
         // 落盘在全局锁外：先写内容寻址的 blob，再写引用它们的 state。
         for (key, blob) in &blobs {
@@ -804,6 +873,18 @@ impl Hub {
         for key in &removed {
             let _ = fs::remove_file(dir.join(key));
         }
+        let mut all = self.rooms.lock();
+        // `io` 是房间在本进程里的身份：写盘期间房间被回收或重建的，这份状态不属于它。
+        let same = all.get_mut(&q.room).filter(|s| Arc::ptr_eq(&s.io, &io));
+        let Some(stored) = same else {
+            drop(all);
+            let _ = fs::remove_file(dir.join("state"));
+            return Err("房间不存在".into());
+        };
+        self.account(catchup::figures(&stored.room), catchup::figures(&r));
+        let signal = stored.signal.clone();
+        stored.room = r;
+        drop(all);
         // 状态已落盘后再唤醒长轮询，被唤醒者读到的文件一定就绪。
         signal.send_modify(|v| *v = v.wrapping_add(1));
         Ok(Reply::Ok)
@@ -826,7 +907,10 @@ pub(in crate::network::board) async fn serve(
         return Err("身份无效".into());
     }
     cipher::verify_ed(&q.who, &proof(&challenge, &q.room, &q.cmd)?, &q.sig)?;
-    let long_poll = matches!(q.cmd, Command::Next | Command::NextAfter { .. });
+    let long_poll = matches!(
+        q.cmd,
+        Command::Next | Command::NextAfter { .. } | Command::Pending { .. }
+    );
     let q = Arc::new(q);
     let work = async {
         if !long_poll {
@@ -839,11 +923,11 @@ pub(in crate::network::board) async fn serve(
         let (wid, evict) = hub.register_waiter();
         let _guard = WaiterGuard(hub.clone(), wid);
         let mut evicted = false;
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(HEARTBEAT));
         loop {
             let h = hub.clone();
             let request = q.clone();
-            let (reply, mut changed) =
-                tokio::task::spawn_blocking(move || h.peek(&request)).await??;
+            let (reply, changed) = tokio::task::spawn_blocking(move || h.peek(&request)).await??;
             if let Some(reply) = reply {
                 return Ok(Some(reply));
             }
@@ -851,8 +935,15 @@ pub(in crate::network::board) async fn serve(
                 // 被驱逐后确认确实无消息：关闭连接，把连接许可让给新连接。
                 return Ok(None);
             }
+            // 没有订阅说明房间已经不在了：干净关闭，客户端重连即拿到墓碑。
+            let Some(mut changed) = changed else {
+                return Ok(None);
+            };
             tokio::select! {
-                r = changed.changed() => { r? }
+                // 房间被摘掉时 sender 已 drop：不报内部错，回到循环顶部再 peek 一次（命中墓碑
+                // 就是 `Dissolved`），仍无房间则下一轮干净关闭。
+                r = changed.changed() => { if r.is_err() { continue; } }
+                _ = heartbeat.tick() => {}
                 _ = evict.notified() => { evicted = true; }
                 _ = stream.read_u8() => return Err("连接已关闭".into()),
             }

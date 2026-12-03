@@ -29,6 +29,8 @@ pub(super) fn root() -> Result<PathBuf> {
     }
     #[cfg(not(target_os = "android"))]
     {
+        // 数据根本身（含平台默认目录）已由 `brand::resolve_data_root` 在启动时定好，
+        // 这里只拼房间子目录。
         Ok(crate::brand::data_root().join("rooms-v6"))
     }
 }

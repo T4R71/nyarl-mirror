@@ -87,8 +87,19 @@ const MIN_TTL: u32 = 60;
 const MAX_TTL: u32 = 604800;
 /// 默认时效 24 小时：邀请码里写的、本地 `until` 记的都取这一个值。
 const DEFAULT_TTL: u32 = 24 * 60 * 60;
-/// 旧格式（kind 6）的提示：它的有效期不由房主申报，只能请房主重新生成一张。
+/// 旧格式（kind 6）的时效（秒）：那一版没有时效字段，中继按当年硬编码的 10 分钟记。
+const LEGACY_TTL: u32 = 600;
+/// 旧格式（kind 6）的提示：房主侧清单仍按这句提示重新生成（粘贴入口的既有文案）。
 pub(super) const OLD_INVITE: &str = "这是旧版邀请码（没有时效），请让房主用新版重新生成";
+/// 票据时效与实际值：`ttl_secs == 0` 是旧客户端发的无时效票据（`Ticket{tag}` 不带这一项），
+/// 按 [`LEGACY_TTL`] 记并标成旧票；其余钳到 `[MIN_TTL, MAX_TTL]`。第二项是「是否旧票」。
+fn ticket_ttl(ttl_secs: u32) -> (u32, bool) {
+    if ttl_secs == 0 {
+        (LEGACY_TTL, true)
+    } else {
+        (ttl_secs.clamp(MIN_TTL, MAX_TTL), false)
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 struct Invitation {
     address: String,
@@ -101,11 +112,22 @@ struct Invitation {
     /// 签发时刻（房主的 unix 秒）。加入者只用它算本地 deadline，不作放行依据。
     #[serde(default)]
     created_at: u64,
+    /// 旧格式码（kind 6）：时效按 [`LEGACY_TTL`] 解释，界面上标「旧版」。不参与编码。
+    #[serde(default)]
+    old: bool,
 }
 /// 邀请码解码失败的两类：`Old` 自带给用户看的提示，其余交给调用方的兜底文案。
 pub(super) enum InviteFault {
     Old,
     Broken(Error),
+}
+impl std::fmt::Display for InviteFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            InviteFault::Old => f.write_str(OLD_INVITE),
+            InviteFault::Broken(e) => e.fmt(f),
+        }
+    }
 }
 impl Invitation {
     /// 签发一张邀请码：默认 24 小时，签发时刻取本机时钟。
@@ -117,6 +139,7 @@ impl Invitation {
             secret,
             ttl_secs: DEFAULT_TTL,
             created_at: now(),
+            old: false,
         }
     }
     /// 码里实际生效的时效：编码与本地 `until` 都取这里，两边不会差一截。
@@ -134,11 +157,15 @@ impl Invitation {
         b.extend_from_slice(self.address.as_bytes());
         admission::wrap_invite(KIND, &b)
     }
+    /// 加入者路径：新旧格式都收。kind 6 不硬拒（旧房主 + 新房客不至于互踢），
+    /// 按 [`LEGACY_TTL`] 解释并标成旧码，由界面提示「旧版邀请码」。
     fn decode(s: &str) -> Result<Self> {
-        Self::from_code(s).map_err(|e| match e {
-            InviteFault::Old => OLD_INVITE.into(),
-            InviteFault::Broken(e) => e,
-        })
+        let (kind, b) = admission::unwrap_invite(s)?;
+        match kind {
+            KIND => Self::from_payload(&b),
+            OLD_KIND => Self::from_old_payload(&b),
+            _ => Err("邀请码版本无效".into()),
+        }
     }
     fn from_code(s: &str) -> std::result::Result<Self, InviteFault> {
         let (kind, b) = admission::unwrap_invite(s).map_err(InviteFault::Broken)?;
@@ -171,6 +198,30 @@ impl Invitation {
             // 别人造的码可能申报任意时效：解出来也钳一次，本地 deadline 不会离谱。
             ttl_secs: ttl_secs.clamp(MIN_TTL, MAX_TTL),
             created_at,
+            old: false,
+        })
+    }
+    /// kind 6 载荷：room(32) | secret(32) | pin_len(1) | pin | address。没有时效字段，
+    /// 按 [`LEGACY_TTL`] 解释；`created_at` 缺省 0（本地不再据此算倒计时）。
+    fn from_old_payload(b: &[u8]) -> Result<Self> {
+        if b.len() < 65 {
+            return Err("邀请码损坏".into());
+        }
+        let (pin, addr) = b[65..]
+            .split_at_checked(b[64] as usize)
+            .ok_or("邀请码损坏")?;
+        let address = std::str::from_utf8(addr)?.to_owned();
+        let pin = std::str::from_utf8(pin)?.to_owned();
+        RelayEndpoint::parse(&address)?;
+        crate::network::tls::FingerprintSet::parse_hex(&pin)?;
+        Ok(Self {
+            room: hex::encode(&b[..32]),
+            secret: b[32..64].try_into()?,
+            pin,
+            address,
+            ttl_secs: LEGACY_TTL,
+            created_at: 0,
+            old: true,
         })
     }
     fn tag(&self) -> Id {
@@ -190,6 +241,9 @@ enum Command {
     },
     Ticket {
         tag: Id,
+        /// 房主申报的时效（秒）。旧客户端不带这一项：缺省 0 按 [`LEGACY_TTL`] 记并标成旧票。
+        #[serde(default)]
+        ttl_secs: u32,
     },
     Dismiss {
         tag: Id,
@@ -217,6 +271,22 @@ enum Command {
     Ack {
         key: Id,
     },
+    /// 待批申请列表（房主）：`have` 是已经看到的 `seq`，`None` 表示要一份全量，
+    /// 与 `Next` 一样是长轮询——`have == seq` 就挂到房间变化上等。
+    Pending {
+        have: Option<u64>,
+    },
+    /// 批准一份申请：按 `who` 定位票据（中继自己找那张码），核销与轮换在同一次落盘里完成。
+    Approve {
+        who: Id,
+        previous: u64,
+        token: Id,
+        packets: Vec<(Id, String)>,
+    },
+    /// 拒绝一份申请：作废它那张码（同一台设备名下的待批申请一并作废）。
+    Reject {
+        who: Id,
+    },
 }
 #[derive(Serialize, Deserialize)]
 struct Request {
@@ -225,6 +295,11 @@ struct Request {
     cmd: Command,
     sig: String,
 }
+/// `Reply::Dissolved` 的原因：房主连续 `dissolve_days` 天没有连上中继。客户端据此删掉本机
+/// 副本（密钥、代次状态与未完成下载）。
+pub(super) const OWNER_ABSENT: &str = "owner_absent";
+/// `Reply::Dissolved` 的原因：空置满 1 小时被回收。客户端只提示，不删本机副本。
+pub(super) const RECYCLED: &str = "recycled";
 #[derive(Serialize, Deserialize)]
 enum Reply {
     Ok,
@@ -239,11 +314,45 @@ enum Reply {
         tag: Id,
         who: Id,
         request: String,
+        /// 这张票是不是旧格式（kind 6、按 600 秒记）。旧客户端忽略未知字段，照旧能读。
+        #[serde(default)]
+        old: bool,
+    },
+    /// 待批申请与未使用的邀请码；`seq` 是这份视图的版本号。
+    Pending {
+        seq: u64,
+        items: Vec<Waiting>,
+        invites: Vec<OpenInvite>,
     },
     Departure {
         who: Id,
     },
+    /// 房间已被解散：房主连续 `dissolve_days` 天没连上中继（[`OWNER_ABSENT`]），或空置满
+    /// 1 小时被回收（[`RECYCLED`]）。`reason` 决定客户端要不要删本机副本。
+    Dissolved {
+        reason: String,
+    },
     Removed,
+}
+/// 待批列表的一行：申请设备、它那张码、申请与到期时刻。
+#[derive(Clone, Serialize, Deserialize)]
+struct Waiting {
+    who: Id,
+    tag: Id,
+    /// 指纹短码（`who` 的前 8 位）：界面直接显示这个，不用自己截。
+    short: String,
+    claimed_at: u64,
+    expires_at: u64,
+    old: bool,
+    /// 申请正文：房主批的时候要用它解出对方的入群公钥。
+    request: String,
+}
+/// 未使用的邀请码（`Reply::Pending` 的 `invites`）。
+#[derive(Clone, Serialize, Deserialize)]
+struct OpenInvite {
+    tag: Id,
+    expires_at: u64,
+    old: bool,
 }
 /// 单帧读取分块大小：只发首部不发明文时，占用内存随实际到达的字节增长，不按声明长度预分配。
 const READ_CHUNK: usize = 64 * 1024;
@@ -347,6 +456,28 @@ mod tests {
         let mut sent = sample();
         sent.address = "a".repeat(400);
         assert_eq!(sent.encode().unwrap_err().to_string(), "邀请信息过长");
+    }
+
+    /// kind 6 旧码：不硬拒，按 600 秒解释并标成旧码（旧房主 + 新房客不至于互踢）；
+    /// 粘贴入口 `invite_address` 仍按旧文案提示重新生成（既有文案与测试不变）。
+    #[test]
+    fn old_invites_decode_as_ten_minutes_instead_of_being_refused() {
+        let mut payload = vec![7u8; 32];
+        payload.extend_from_slice(&[9u8; 32]);
+        payload.push(64);
+        payload.extend_from_slice("41".repeat(32).as_bytes());
+        payload.extend_from_slice(b"localhost:9000");
+        let code = admission::wrap_invite(OLD_KIND, &payload).unwrap();
+        let back = Invitation::decode(&code).unwrap();
+        assert!(back.old, "旧格式码要标成 old");
+        assert_eq!(back.ttl(), LEGACY_TTL);
+        assert_eq!(back.created_at, 0);
+        assert_eq!(back.room, "07".repeat(32));
+        assert_eq!(back.address, "localhost:9000");
+        assert!(matches!(
+            Invitation::from_code(&code),
+            Err(InviteFault::Old)
+        ));
     }
 
     /// kind 6 时代的落盘形状没有 ttl_secs / created_at：缺了也要能读回来，

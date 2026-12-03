@@ -344,6 +344,26 @@ impl<'a> Peer<'a> {
         }
     }
 
+    /// 等一行包含 `needle` 的输出，最多等 `wait`：轮询用，没等到返回 None（不判失败）。
+    fn wait_line(&mut self, needle: &str, wait: Duration) -> Option<String> {
+        let deadline = Instant::now() + wait;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            match self.lines.recv_timeout(left) {
+                Ok(line) => {
+                    self.record(&line);
+                    if line.contains(needle) {
+                        return Some(line);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+    }
+
     /// 等到某一行包含 `needle`，返回那一行；超时或进程退出就打印现场输出后失败。
     fn expect(&mut self, needle: &str) -> String {
         self.expect_within(needle, WAIT)
@@ -519,6 +539,29 @@ fn is_pull_progress(line: &str) -> bool {
         && !line.contains("拉取失败")
 }
 
+/// 批准等待上限：房主反复 `/pending` 直到看见申请，不让测试悬挂。
+const APPROVAL_WAIT: Duration = Duration::from_secs(10);
+/// 单次 `/pending` 等回话的上限：中继在本机，正常情况下是毫秒级。
+const PENDING_TICK: Duration = Duration::from_millis(500);
+
+/// 房主显式批准第一位待批申请：先 `/pending` 轮询到列表里出现一行（上限 [`APPROVAL_WAIT`]），
+/// 再 `/approve 1`；「已批准」由调用方等。
+fn approve_first(owner: &mut Peer) {
+    let deadline = Instant::now() + APPROVAL_WAIT;
+    loop {
+        owner.send("/pending");
+        if let Some(row) = owner.wait_line("1) ", PENDING_TICK) {
+            println!("待批申请：{row}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "房主在 {APPROVAL_WAIT:?} 内没看到待批申请"
+        );
+    }
+    owner.send("/approve 1");
+}
+
 /// 取 `marker` 之后的第一个词（房间 id、邀请码都这样落在输出里）。
 fn token_after(line: &str, marker: &str) -> String {
     let rest = line
@@ -646,6 +689,12 @@ fn pull_large_file_by_cid() {
         &rt,
     );
     member.send(&code);
+    // 新客户端不再自动入群：加入方停在「等待房主批准」，房主显式批准才放行。
+    member.expect("已提交申请，等待房主批准");
+    approve_first(&mut owner);
+    owner.expect("已批准");
+    // 房主装到新一代（控制包回来再报一次「已进入聊天」）之后再报卡片，代次才对得上。
+    owner.expect("已进入聊天");
     let member_room = token_after(&member.expect("房间已打开 "), "房间已打开 ");
     assert_eq!(member_room, room, "成员加入的房间和房主不是同一个");
     member.expect("已进入聊天");

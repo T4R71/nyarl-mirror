@@ -16,10 +16,14 @@
 //! ## 数据根
 //!
 //! 数据目录、容器、状态文件、日志、临时产物、设备锚密钥文件全部拼在**数据根**
-//! 之下。数据根由 [`set_data_root`] 在进程启动时装一次：daemon 取命令行
-//! `--data-root`，前端取环境变量 `NYARL_DATA_ROOT`，都没有就用当前工作目录。
+//! 之下。数据根由 [`set_data_root`] 在进程启动时装一次，取第一个可用的来源：命令行
+//! `--data-root` → 环境变量 `NYARL_DATA_ROOT` → 平台默认目录
+//! （[`platform_default_data_root`]：macOS `~/Library/Application Support/nyarl`，
+//! Linux `$XDG_DATA_HOME/nyarl` 或 `~/.local/share/nyarl`）。Windows 与 Android 没有
+//! 平台默认目录，仍退回当前工作目录（保持既有行为）。
 //! 未设置时 [`data_root`] 返回 `.`（相对当前工作目录），保持既有布局不变。
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -91,7 +95,7 @@ pub const TEMP_PREFIX: &str = "tmp-";
 #[cfg(test)]
 const SOFTWARE_ANCHOR_FILE_NAME: &str = "device-anchor.key";
 
-/// 数据根的来源：命令行参数优先于环境变量，都没有就是当前工作目录。
+/// 数据根的来源：命令行参数优先于环境变量，环境变量优先于平台默认目录。
 pub const DATA_ROOT_ENV: &str = "NYARL_DATA_ROOT";
 
 static DATA_ROOT: OnceLock<PathBuf> = OnceLock::new();
@@ -128,16 +132,96 @@ pub fn data_root_from_args<I: IntoIterator<Item = String>>(args: I) -> Option<Pa
     None
 }
 
-/// 解析本轮数据根：显式参数 → 环境变量 [`DATA_ROOT_ENV`] → 当前工作目录。
+/// 平台数据目录下的应用子目录名：macOS 的 `Application Support` 与 Linux 的
+/// `$XDG_DATA_HOME` 都按宿主约定带应用名。
+#[cfg(any(
+    test,
+    target_os = "macos",
+    all(unix, not(any(target_os = "macos", target_os = "android")))
+))]
+const PLATFORM_DATA_DIR_NAME: &str = "nyarl";
+
+/// macOS 的数据根：`~/Library/Application Support/nyarl`。
+///
+/// 从 Finder 或 `open` 启动的进程 cwd 是 `/`，所以不能拿当前目录当数据根。
+#[cfg(any(test, target_os = "macos"))]
+fn macos_data_root(home: Option<OsString>) -> Option<PathBuf> {
+    let home = home.filter(|value| !value.is_empty())?;
+    Some(
+        PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join(PLATFORM_DATA_DIR_NAME),
+    )
+}
+
+/// Linux 的数据根：`$XDG_DATA_HOME/nyarl`；未设置或不是绝对路径时退回
+/// `~/.local/share/nyarl`（XDG 规范要求忽略相对的 `XDG_DATA_HOME`）。
+#[cfg(any(test, all(unix, not(any(target_os = "macos", target_os = "android")))))]
+fn xdg_data_root(xdg: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    let xdg = xdg
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute());
+    if let Some(dir) = xdg {
+        return Some(dir.join(PLATFORM_DATA_DIR_NAME));
+    }
+    let home = home.filter(|value| !value.is_empty())?;
+    Some(
+        PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join(PLATFORM_DATA_DIR_NAME),
+    )
+}
+
+/// 平台默认数据根。
+///
+/// macOS 取 `~/Library/Application Support/nyarl`，Linux 取 `$XDG_DATA_HOME/nyarl`
+/// 或 `~/.local/share/nyarl`。Windows 与 Android 维持现状：没有平台默认目录，返回
+/// `None`，由 [`resolve_data_root`] 退回当前工作目录。
+#[must_use]
+pub fn platform_default_data_root() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_data_root(std::env::var_os("HOME"))
+    }
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+    {
+        xdg_data_root(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
+    }
+    #[cfg(any(not(unix), target_os = "android"))]
+    {
+        None
+    }
+}
+
+/// 解析本轮数据根：显式参数 → 环境变量 [`DATA_ROOT_ENV`] → 平台默认目录 →
+/// 当前工作目录。
 #[must_use]
 pub fn resolve_data_root(explicit: Option<PathBuf>) -> PathBuf {
+    resolve_data_root_from(
+        explicit,
+        std::env::var_os(DATA_ROOT_ENV),
+        platform_default_data_root(),
+    )
+}
+
+/// 按优先级挑一个数据根：显式参数 → 环境变量 → 平台默认 → 当前工作目录。
+fn resolve_data_root_from(
+    explicit: Option<PathBuf>,
+    env: Option<OsString>,
+    platform: Option<PathBuf>,
+) -> PathBuf {
     if let Some(root) = explicit {
         return root;
     }
-    if let Some(root) = std::env::var_os(DATA_ROOT_ENV) {
-        if !root.is_empty() {
-            return PathBuf::from(root);
-        }
+    // 空的 `NYARL_DATA_ROOT` 当没设，和旧行为一致
+    if let Some(root) = env.filter(|value| !value.is_empty()) {
+        return PathBuf::from(root);
+    }
+    if let Some(root) = platform {
+        return root;
     }
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
@@ -625,7 +709,9 @@ mod tests {
                 assert!(!lower.contains(banned), "{name} 不该带旧名 {banned}");
             }
         }
-        let data_dir = data_dir_for_port(9000);
+        // 用固定探针根，不跟进程级数据根走：这条断言要管的是目录名本身，而全局
+        // 数据根可能被其他测试改成临时目录（临时目录也可能是别处带这个名字的路径）。
+        let data_dir = data_dir_for_port_at(Path::new("/probe-root"), 9000);
         assert!(
             !data_dir
                 .to_string_lossy()
@@ -635,7 +721,7 @@ mod tests {
             data_dir.display()
         );
         assert!(DISPLAY_NAME.is_empty(), "对外名称必须是空串，句子按整句写");
-        assert!(!temp_path("probe")
+        assert!(!temp_path_at(Path::new("/probe-root"), "probe")
             .to_string_lossy()
             .to_ascii_lowercase()
             .contains("nyarl"));
@@ -664,6 +750,97 @@ mod tests {
     fn explicit_data_root_wins_over_everything() {
         let explicit = PathBuf::from("/tmp/explicit-root");
         assert_eq!(resolve_data_root(Some(explicit.clone())), explicit);
+    }
+
+    /// 优先级：显式参数 → 环境变量 → 平台默认 → 当前工作目录。
+    #[test]
+    fn data_root_priority_is_arg_then_env_then_platform() {
+        let arg = PathBuf::from("/tmp/arg-root");
+        let env = OsString::from("/tmp/env-root");
+        let platform = PathBuf::from("/tmp/platform-root");
+        assert_eq!(
+            resolve_data_root_from(Some(arg.clone()), Some(env.clone()), Some(platform.clone())),
+            arg,
+            "--data-root 压过环境变量与平台默认"
+        );
+        assert_eq!(
+            resolve_data_root_from(None, Some(env), Some(platform.clone())),
+            PathBuf::from("/tmp/env-root"),
+            "环境变量压过平台默认"
+        );
+        assert_eq!(
+            resolve_data_root_from(None, Some(OsString::new()), Some(platform.clone())),
+            platform,
+            "空环境变量当没设"
+        );
+        assert_eq!(
+            resolve_data_root_from(None, None, None),
+            std::env::current_dir().unwrap(),
+            "哪一级都没有时才用当前工作目录"
+        );
+    }
+
+    /// Linux：`$XDG_DATA_HOME/nyarl`，未设置或不是绝对路径时退回
+    /// `~/.local/share/nyarl`。
+    #[test]
+    fn linux_data_root_follows_xdg_data_home() {
+        let home = OsString::from("/home/probe");
+        // 绝对路径的判定跟着平台走（Windows 上没盘符的 `/srv/data` 不算绝对），
+        // 所以探针取本平台自己的绝对路径。
+        let xdg = if cfg!(windows) {
+            PathBuf::from("C:/srv/data")
+        } else {
+            PathBuf::from("/srv/data")
+        };
+        assert_eq!(
+            xdg_data_root(Some(xdg.clone().into_os_string()), Some(home.clone())),
+            Some(xdg.join("nyarl"))
+        );
+        let fallback = PathBuf::from("/home/probe")
+            .join(".local")
+            .join("share")
+            .join("nyarl");
+        assert_eq!(
+            xdg_data_root(None, Some(home.clone())),
+            Some(fallback.clone())
+        );
+        assert_eq!(
+            xdg_data_root(Some(OsString::from("relative/dir")), Some(home.clone())),
+            Some(fallback.clone()),
+            "相对路径的 XDG_DATA_HOME 按规范忽略"
+        );
+        assert_eq!(
+            xdg_data_root(Some(OsString::new()), Some(home)),
+            Some(fallback),
+            "空的 XDG_DATA_HOME 当没设"
+        );
+        assert_eq!(xdg_data_root(None, None), None, "没有 HOME 就不猜路径");
+    }
+
+    /// macOS：`~/Library/Application Support/nyarl`。
+    #[test]
+    fn macos_data_root_lives_under_application_support() {
+        let expected = PathBuf::from("/Users/probe")
+            .join("Library")
+            .join("Application Support")
+            .join("nyarl");
+        assert_eq!(
+            macos_data_root(Some(OsString::from("/Users/probe"))),
+            Some(expected)
+        );
+        assert_eq!(macos_data_root(Some(OsString::new())), None);
+        assert_eq!(macos_data_root(None), None, "没有 HOME 就不猜路径");
+    }
+
+    /// Windows 与 Android 保持现状：没有平台默认目录，默认仍是当前工作目录。
+    #[cfg(any(windows, target_os = "android"))]
+    #[test]
+    fn windows_and_android_keep_the_working_directory_default() {
+        assert_eq!(platform_default_data_root(), None);
+        assert_eq!(
+            resolve_data_root_from(None, None, platform_default_data_root()),
+            std::env::current_dir().unwrap()
+        );
     }
 
     #[test]
@@ -699,6 +876,10 @@ mod tests {
         assert_eq!(
             data_dir_for_port(9000),
             root.join(data_dir_name_for_port(9000))
+        );
+        assert!(
+            temp_path("probe").starts_with(&root),
+            "临时产物也该落在数据根下"
         );
         assert!(data_root_from_args(Vec::<String>::new()).is_none());
     }

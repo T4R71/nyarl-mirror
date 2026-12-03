@@ -1,5 +1,9 @@
 use super::*;
 
+mod catchup;
+mod dissolve;
+mod pending;
+
 fn request(room: &str, who: &str, cmd: Command) -> Request {
     Request {
         room: room.to_owned(),
@@ -53,7 +57,10 @@ fn admit(hub: &Hub, owner: &cipher::Keys, public: &cipher::Public, room: &str) -
         .change(&request(
             room,
             &public.ed,
-            Command::Ticket { tag: tag.clone() },
+            Command::Ticket {
+                tag: tag.clone(),
+                ttl_secs: DEFAULT_TTL,
+            },
         ))
         .unwrap();
     assert!(matches!(reply, Reply::Ok));
@@ -185,9 +192,12 @@ fn create_quota_limits_one_creator_to_eight_rooms() {
                 members: [public.ed.clone()].into(),
                 departed: Default::default(),
                 tickets: Default::default(),
+                seq: 0,
                 queue: vec![],
                 seen: Default::default(),
                 touched: now(),
+                owner_seen: now(),
+                owner_flush: now(),
             };
             all.insert(
                 format!("{:064x}", i + 1),
@@ -229,9 +239,12 @@ fn recyclable_only_when_no_confirmed_member_and_idle_an_hour() {
         members: [owner].into(),
         departed: Default::default(),
         tickets: Default::default(),
+        seq: 0,
         queue: vec![],
         seen: Default::default(),
         touched: t,
+        owner_seen: t,
+        owner_flush: t,
     };
     // 刚建的壳：还没静置满 1 小时，不收。
     assert!(!recyclable(&base, t, DEFAULT_RETENTION));
@@ -246,6 +259,8 @@ fn recyclable_only_when_no_confirmed_member_and_idle_an_hour() {
         Ticket {
             until: t + 600,
             claim: None,
+            claimed_at: 0,
+            old: false,
         },
     );
     assert!(!recyclable(&live_ticket, t, DEFAULT_RETENTION));
@@ -256,6 +271,8 @@ fn recyclable_only_when_no_confirmed_member_and_idle_an_hour() {
         Ticket {
             until: t.saturating_sub(1),
             claim: None,
+            claimed_at: 0,
+            old: false,
         },
     );
     assert!(recyclable(&expired, t, DEFAULT_RETENTION));
@@ -319,135 +336,6 @@ async fn eviction_notifies_the_oldest_down_to_the_target() {
     // 已降到目标值：再次调用不再驱逐
     assert_eq!(hub.evict_waiters(), 0);
 }
-/// L28：control 包有期限——到点由 sweep 从内存和磁盘上清掉，普通消息一条不少；
-/// 过期之后连 peek 都不该再把它取出来。
-#[test]
-fn control_items_expire_on_sweep_and_normal_messages_survive() {
-    let (dir, hub) = open();
-    let (owner, public, room) = create(&hub);
-    let joined = admit(&hub, &owner, &public, &room);
-    // 一次轮换给两位成员各留一条成员更新包，期限是 CONTROL_TTL 而不是保留期
-    let control: Vec<Id> = {
-        let all = hub.rooms.lock();
-        let queue = &all.get(&room).unwrap().room.queue;
-        assert_eq!(queue.len(), 2, "此时队列里只有两条成员更新包");
-        let now = now();
-        for item in queue.iter().filter(|i| i.control) {
-            assert!(
-                item.until <= now + CONTROL_TTL,
-                "control 包的期限仍是 {} 秒，没有收成 CONTROL_TTL",
-                item.until - now
-            );
-        }
-        queue
-            .iter()
-            .filter(|i| i.control)
-            .map(|i| i.key.clone())
-            .collect()
-    };
-    // 房主再投一条普通消息：它按保留期保留
-    hub.change(&request(
-        &room,
-        &public.ed,
-        Command::Post {
-            epoch: 1,
-            blob: enc(b"hello"),
-        },
-    ))
-    .unwrap();
-    // 把成员更新包拨到过期（普通消息不动）：peek 不该再取出它们
-    {
-        let mut all = hub.rooms.lock();
-        let stored = all.get_mut(&room).unwrap();
-        for item in &mut stored.room.queue {
-            if item.control {
-                item.until = now() - 1;
-            }
-        }
-    }
-    let (reply, _changed) = hub
-        .peek(&request(&room, &joined.ed, Command::Next))
-        .unwrap();
-    assert!(
-        matches!(reply, Some(Reply::Entry { control: false, .. })),
-        "过期的成员更新包不该再被取出来"
-    );
-    // sweep 之后内存里只剩普通消息，磁盘上的 control 包文件也一并清掉
-    hub.sweep().unwrap();
-    let normal: Vec<Id> = {
-        let all = hub.rooms.lock();
-        let queue = &all.get(&room).unwrap().room.queue;
-        assert!(queue.iter().all(|i| !i.control), "到点必须扫干净");
-        queue.iter().map(|i| i.key.clone()).collect()
-    };
-    assert_eq!(normal.len(), 1, "普通消息应当原样留着");
-    assert!(dir.path().join(&room).join(&normal[0]).exists());
-    for key in &control {
-        assert!(
-            !dir.path().join(&room).join(key).exists(),
-            "过期的成员更新包文件应当被删掉"
-        );
-    }
-}
-
-/// L28：单房的 control 包有数量上限——只留最新的 MAX_CONTROL 条，正常消息一条不动。
-#[test]
-fn control_items_are_capped_and_never_crowd_out_normal_messages() {
-    let t = now();
-    let owner = "a".repeat(64);
-    let member = "b".repeat(64);
-    let normal = |key: String| Item {
-        key,
-        epoch: 1,
-        control: false,
-        until: t + DAY,
-        bytes: 8,
-        waiting: [member.clone()].into(),
-        created: Some(t),
-    };
-    let mut room = Room {
-        owner: owner.clone(),
-        epoch: 1,
-        last: String::new(),
-        members: [owner.clone(), member.clone()].into(),
-        departed: Default::default(),
-        tickets: Default::default(),
-        queue: vec![normal("f".repeat(64))],
-        seen: Default::default(),
-        touched: t,
-    };
-    for i in 0..MAX_CONTROL + 8 {
-        room.queue.push(Item {
-            key: format!("{i:064x}"),
-            epoch: 1,
-            control: true,
-            until: t + CONTROL_TTL,
-            bytes: 8,
-            waiting: [member.clone()].into(),
-            created: Some(t),
-        });
-    }
-    room.queue.push(normal("0".repeat(64)));
-    room.prune(t, DEFAULT_RETENTION);
-    let kept: Vec<Id> = room
-        .queue
-        .iter()
-        .filter(|i| i.control)
-        .map(|i| i.key.clone())
-        .collect();
-    let expected: Vec<Id> = (8..MAX_CONTROL + 8).map(|i| format!("{i:064x}")).collect();
-    assert_eq!(kept, expected, "留最新的一批，最老的 8 条先丢");
-    assert!(
-        room.queue.iter().any(|i| i.key == "f".repeat(64)),
-        "上限只针对 control 包，普通消息不动"
-    );
-    assert!(room.queue.iter().any(|i| i.key == "0".repeat(64)));
-    // 到点之后 control 包全清，普通消息（保留期）一条不少
-    room.prune(t + CONTROL_TTL + 1, DEFAULT_RETENTION);
-    assert!(room.queue.iter().all(|i| !i.control), "到点必须清干净");
-    assert_eq!(room.queue.len(), 2, "两条普通消息都还在");
-}
-
 /// 投一条普通消息，返回它在中继上的 key（内容寻址 = 密文的摘要）。
 fn post(hub: &Hub, room: &str, who: &str, data: &[u8]) -> Id {
     let blob = enc(data);
@@ -544,6 +432,7 @@ fn a_message_cell_expires_exactly_at_the_retention_edge() {
         members: [owner.clone(), "b".repeat(64)].into(),
         departed: Default::default(),
         tickets: Default::default(),
+        seq: 0,
         queue: vec![Item {
             key: "c".repeat(64),
             epoch: 1,
@@ -555,6 +444,8 @@ fn a_message_cell_expires_exactly_at_the_retention_edge() {
         }],
         seen: Default::default(),
         touched: t,
+        owner_seen: t,
+        owner_flush: t,
     };
     let mut not_yet = room(t);
     not_yet.prune(t + DEFAULT_RETENTION - 1, DEFAULT_RETENTION);
@@ -632,34 +523,6 @@ fn a_blob_still_referenced_by_a_live_cell_is_never_deleted() {
     hub.sweep().unwrap();
     assert!(!at.join(&key).exists(), "最后一条引用没了，块才跟着删");
     assert!(queued_keys(&hub, &room).iter().all(|other| *other != key));
-}
-
-/// 保留期不碰 control 帧：出生在 100 小时前、却还没到自己写入时定下的 CONTROL_TTL 的成员
-/// 更新包照旧留着（文件和队列都在）；同样岁数的普通消息按保留期删掉。
-#[test]
-fn the_retention_window_never_expires_control_frames() {
-    let (dir, hub) = open();
-    let (owner, public, room) = create(&hub);
-    let _joined = admit(&hub, &owner, &public, &room);
-    let normal = post(&hub, &room, &public.ed, b"normal");
-    {
-        let mut all = hub.rooms.lock();
-        let old = now() - 100 * 3600;
-        for item in &mut all.get_mut(&room).unwrap().room.queue {
-            item.created = Some(old);
-        }
-    }
-    hub.sweep().unwrap();
-    let left = queued_keys(&hub, &room);
-    assert!(!left.contains(&normal), "同样岁数的普通消息按保留期该删");
-    assert_eq!(left.len(), 2, "两条成员更新包都得留着");
-    let at = dir.path().join(&room);
-    let all = hub.rooms.lock();
-    for item in &all.get(&room).unwrap().room.queue {
-        assert!(item.control, "剩下的必须都是 control 包");
-        assert!(item.until > now(), "期限仍按 CONTROL_TTL 走，不叠加保留期");
-        assert!(at.join(&item.key).exists(), "control 包的文件块也得留着");
-    }
 }
 
 /// 升级路径：老状态文件里没有 `created`，按 `until - DAY` 反推出出生时刻。既有投递一件都不能
@@ -759,7 +622,10 @@ fn a_reinvited_device_stops_being_departed_and_receives_messages() {
     hub.change(&request(
         &room,
         &public.ed,
-        Command::Ticket { tag: first.clone() },
+        Command::Ticket {
+            tag: first.clone(),
+            ttl_secs: DEFAULT_TTL,
+        },
     ))
     .unwrap();
     let reply = hub
@@ -806,7 +672,10 @@ fn a_reinvited_device_stops_being_departed_and_receives_messages() {
     hub.change(&request(
         &room,
         &public.ed,
-        Command::Ticket { tag: again.clone() },
+        Command::Ticket {
+            tag: again.clone(),
+            ttl_secs: DEFAULT_TTL,
+        },
     ))
     .unwrap();
     let reply = hub

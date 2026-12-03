@@ -12,12 +12,15 @@ use crate::network::board::serve_on;
 use crate::network::tls::TlsCertIdentity;
 use std::time::Duration;
 
-/// 2 人房间里收一条 1 KiB 文本的单次整份保存字节数：±5% 以内算通过。
+/// 2 人房间里收一条 1 KiB 文本的单次整份保存量级：一次保存就是这一份状态的密封副本。
 ///
-/// 实测（Windows，状态经 DPAPI 密封）四次是 79782 / 80763 / 80811 / 82086 B；Unix 上换
-/// `sealed_box`，密封头小一些，取整就落在同一个窗口里，所以只锁这个量级。发文那一次的
-/// 字节数不稳（实测 84.8k–97.3k，随发件方本代状态增长），只锁次数。
+/// 状态里那段 MLS 树是随机密钥的加密副本，同机实测单次在 78.7k–92.3k B 之间波动（约
+/// ±15%），所以不锁一个精确窗口，只锁两条：密封副本与明文状态同量级（见用例），以及
+/// 不超过基线的 1.5 倍（一次保存写进了不该写的东西这类数量级回归仍会被抓住）。发文那一次
+/// 的字节数同样不稳（实测 84.8k–97.3k），只锁次数。
 const SAVE_BASELINE: usize = 80806;
+/// 单次整份保存的绝对上限：基线（Windows + DPAPI 实测中位数）的 1.5 倍。
+const SAVE_CEILING: usize = SAVE_BASELINE * 3 / 2;
 /// 中继多静才算「这一边已经清空」：入群、装代次、op 1 这些前期落盘不能混进基线。
 const QUIET: Duration = Duration::from_millis(400);
 
@@ -118,9 +121,10 @@ async fn one_message_costs_three_saves_on_receive_and_one_on_send() {
         .await
         .unwrap();
 
-    // 房主收下申请：轮换到 epoch 1，给两位成员各一份成员密钥包。
-    let reply = rpc(&owner.d, Command::Next).await.unwrap();
-    owner.incoming(reply).await.unwrap();
+    // 房主先装到自己那一代的凭据（`Approve` 的 `previous` 要对上中继的 epoch），再手工批准。
+    settle(&mut owner, &mut owner_inbox, QUIET).await.unwrap();
+    // 房主手工批准：待批列表里取那位设备，产包并通过 `Approve` 一次落定（设计 §S4）。
+    owner.decide(true, "1").await.unwrap();
 
     let (join_pulls, join_pulls_inbox) = Pulls::new([2u8; 32]);
     let (_join_tx, mut join_inbox) = mpsc::channel::<Input>(8);
@@ -217,18 +221,20 @@ async fn one_message_costs_three_saves_on_receive_and_one_on_send() {
     );
     assert_eq!(received.saves, 3, "收一条消息只该落三次盘");
     assert_eq!(received.writes, 3, "每次整份保存只落一个文件");
-    let low = SAVE_BASELINE * 95 / 100;
-    let high = SAVE_BASELINE * 105 / 100;
-    for (name, bytes) in [
-        ("最少", received.save_min),
-        ("最多", received.save_max),
-        ("平均", received.save_avg()),
-    ] {
+    // 每次保存就是这一份状态的密封副本：密封后不会比明文小，也不该多出半页（DPAPI 头
+    // 实测约 390 B）。这条与随机波动无关，比锁一个字节窗口更能说明落的是同一份状态。
+    let state = json(&join.d).unwrap().len();
+    for (name, bytes) in [("最少", received.save_min), ("最多", received.save_max)] {
         assert!(
-            (low..=high).contains(&bytes),
-            "{name}单次 {bytes} B 偏离基线 {SAVE_BASELINE} B 超过 ±5%（{low}..={high}）"
+            (state..=state + 4096).contains(&bytes),
+            "{name}单次 {bytes} B 不是这份状态（明文 {state} B）的密封副本"
         );
     }
+    assert!(
+        received.save_max <= SAVE_CEILING,
+        "单次整份保存 {} B 超过上限 {SAVE_CEILING} B",
+        received.save_max
+    );
 
     relay.abort();
 }
@@ -307,4 +313,67 @@ async fn a_control_frame_that_fails_to_install_is_retried_before_it_is_acked() {
     chat.retry_install().await.unwrap();
     assert_eq!(seen.borrow().len(), 1);
     assert_eq!(chat.d.ack.as_deref(), Some(key.as_str()));
+}
+
+/// 等批准时被中继回 `Removed`（房主拒绝，或那张码过期 / 作废）：会话带着「重新要码」的提示结束，
+/// 本地状态既不装代也不留下已入群的假象。
+#[tokio::test]
+async fn a_rejected_application_ends_the_wait_with_a_reason() {
+    let pin = "41".repeat(32);
+    let invite = Invitation::issue("11".repeat(32), "127.0.0.1:9".into(), pin.clone(), [7; 32]);
+    let disk = Disk::new("127.0.0.1:9", &pin, Some(invite)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path(), &disk.room).unwrap();
+    store.save(&disk).unwrap();
+    let (pulls, pulls_inbox) = Pulls::new([4u8; 32]);
+    let (_tx, _inbox) = mpsc::channel::<Input>(8);
+    let mut sink = |_ev: Ev| {};
+    let mut chat = Chat {
+        d: disk,
+        store,
+        emit: &mut sink,
+        shown: None,
+        skip: None,
+        deferred: VecDeque::new(),
+        last_file: None,
+        waiting: None,
+        incoming: None,
+        pulls,
+        pulls_inbox,
+        lost: Lost::default(),
+    };
+    let err = chat.incoming(Reply::Removed).await.unwrap_err();
+    assert!(
+        err.to_string().contains("重新索取邀请码"),
+        "被拒绝时要提示可以重新要码：{err}"
+    );
+    assert!(chat.d.epoch.is_none(), "被拒绝的申请不该装上任何代次");
+    assert!(
+        chat.d.joining.is_some(),
+        "本地那份申请由下一次 join-code 决定去留"
+    );
+}
+
+/// 房主拒绝之后重新要码：同一房间、另一张码要替换掉本地那份作废的申请；
+/// 同一张码（重发）与已经入群的设备都不替换。
+#[test]
+fn a_new_code_replaces_a_dead_application() {
+    let pin = "41".repeat(32);
+    let room = "11".repeat(32);
+    let first = Invitation::issue(room.clone(), "127.0.0.1:9".into(), pin.clone(), [7; 32]);
+    let waiting = Disk::new("127.0.0.1:9", &pin, Some(first.clone())).unwrap();
+    assert!(
+        !replaced_application(&waiting, &first),
+        "同一张码的重发（回复丢了再贴一次）不能重建申请"
+    );
+    let next = Invitation::issue(room, "127.0.0.1:9".into(), pin.clone(), [8; 32]);
+    assert!(
+        replaced_application(&waiting, &next),
+        "换了一张新码就该用新码重建申请，否则旧废码会被一直重发"
+    );
+    let owner = Disk::new("127.0.0.1:9", &pin, None).unwrap();
+    assert!(
+        !replaced_application(&owner, &next),
+        "房主自己的状态没有待批申请，不能被新码顶掉"
+    );
 }

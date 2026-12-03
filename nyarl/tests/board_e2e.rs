@@ -282,6 +282,29 @@ impl<'a> Peer<'a> {
             .unwrap_or_else(|e| panic!("{}刷新 stdin 失败：{e}", self.label));
     }
 
+    /// 等一行包含 `needle` 的输出，最多等 `wait`：轮询用，没等到返回 None（不判失败）。
+    fn wait_line(&mut self, needle: &str, wait: Duration) -> Option<String> {
+        let deadline = Instant::now() + wait;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            match self.lines.recv_timeout(left) {
+                Ok(line) => {
+                    self.seen.push(line.clone());
+                    if self.seen.len() > 80 {
+                        self.seen.remove(0);
+                    }
+                    if line.contains(needle) {
+                        return Some(line);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+    }
+
     /// 等到某一行包含 `needle`，返回那一行；超时或进程退出就打印现场输出后失败。
     fn expect(&mut self, needle: &str) -> String {
         let deadline = Instant::now() + WAIT;
@@ -390,6 +413,33 @@ fn pipe_lines<R: Read + Send + 'static>(reader: R, tx: Sender<String>, prefix: &
     }
 }
 
+/// 批准等待上限：房主反复 `/pending` 直到看见申请，不让测试悬挂。
+const APPROVAL_WAIT: Duration = Duration::from_secs(10);
+/// 单次 `/pending` 等回话的上限：中继在本机，正常情况下是毫秒级。
+const PENDING_TICK: Duration = Duration::from_millis(500);
+
+/// 房主反复 `/pending`，直到待批列表里出现第一行申请（上限 [`APPROVAL_WAIT`]），返回那一行。
+fn await_pending(owner: &mut Peer) -> String {
+    let deadline = Instant::now() + APPROVAL_WAIT;
+    loop {
+        owner.send("/pending");
+        if let Some(row) = owner.wait_line("1) ", PENDING_TICK) {
+            println!("待批申请：{row}");
+            return row;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "房主在 {APPROVAL_WAIT:?} 内没看到待批申请"
+        );
+    }
+}
+
+/// 房主显式批准第一位待批申请：`/approve 1`；「已批准」由调用方等。
+fn approve_first(owner: &mut Peer) {
+    await_pending(owner);
+    owner.send("/approve 1");
+}
+
 /// 取 `marker` 之后的第一个词（房间 id、邀请码都这样落在输出里）。
 fn token_after(line: &str, marker: &str) -> String {
     let rest = line
@@ -439,7 +489,30 @@ fn durable_room_offline_backlog_and_relay_restart() {
     let code = token_after(&owner.expect("邀请码 "), "邀请码 ");
     assert!(!code.is_empty(), "邀请码不应为空");
 
-    // 3. 第二个客户端用邀请码加入，落在同一个房间。
+    // 3. 第一次申请被房主拒绝：加入方停在「等待批准」，拒绝后退出等待并提示重新要码。
+    let mut applicant = Peer::spawn(
+        "申请者",
+        member_root.path(),
+        &["group", "join-code"],
+        &relay,
+        &rt,
+    );
+    applicant.send(&code);
+    applicant.expect("已提交申请，等待房主批准");
+    await_pending(&mut owner);
+    owner.send("/reject 1");
+    owner.expect("已拒绝");
+    applicant.expect("重新索取邀请码");
+    let rejected = applicant.wait_exit(WAIT).expect("申请被拒后进程应当退出");
+    assert!(
+        !rejected.success(),
+        "申请被拒要以失败状态退出：{rejected:?}"
+    );
+    drop(applicant);
+
+    // 4. 重新要码：同一份数据目录拿新码重新申请（旧申请要被新码顶掉），这次房主批准。
+    owner.send("/invite");
+    let code = token_after(&owner.expect("邀请码 "), "邀请码 ");
     let mut member = Peer::spawn(
         "成员",
         member_root.path(),
@@ -448,17 +521,22 @@ fn durable_room_offline_backlog_and_relay_restart() {
         &rt,
     );
     member.send(&code);
+    member.expect("已提交申请，等待房主批准");
+    approve_first(&mut owner);
+    owner.expect("已批准");
+    // 房主装到新一代（控制包回来再报一次「已进入聊天」）之后再发消息，代次才对得上。
+    owner.expect("已进入聊天");
     let member_room = token_after(&member.expect("房间已打开 "), "房间已打开 ");
     assert_eq!(member_room, room, "成员加入的房间和房主不是同一个");
     member.expect("已进入聊天");
 
-    // 4. 房主发一条，成员收到。
+    // 5. 房主发一条，成员收到。
     owner.send("e2e-sync-1");
     owner.expect("我  e2e-sync-1");
     owner.expect("已提交投递");
     member.expect("  e2e-sync-1");
 
-    // 5. 成员离线：中继暂存这一条，成员重连后补投。
+    // 6. 成员离线：中继暂存这一条，成员重连后补投。
     member.close();
     owner.send("e2e-offline-1");
     owner.expect("我  e2e-offline-1");
@@ -473,7 +551,7 @@ fn durable_room_offline_backlog_and_relay_restart() {
     member.expect("已进入聊天");
     member.expect("  e2e-offline-1");
 
-    // 6. 中继重启恢复：再积一条待投，然后换一次中继（同一数据目录、同一端口）。
+    // 7. 中继重启恢复：再积一条待投，然后换一次中继（同一数据目录、同一端口）。
     member.close();
     owner.send("e2e-restart-1");
     owner.expect("我  e2e-restart-1");

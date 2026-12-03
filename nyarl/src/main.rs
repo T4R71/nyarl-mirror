@@ -88,8 +88,9 @@ fn main() {
         return;
     }
     nyarl::network::secure::secure_init();
-    // 数据根：--data-root → NYARL_DATA_ROOT → 当前目录。日志、状态文件、聊天窗口
-    // 子进程都要看同一个根，所以先装好再开日志，并把结果写回环境给子进程继承。
+    // 数据根：--data-root → NYARL_DATA_ROOT → 平台默认目录（macOS/Linux 的用户数据
+    // 目录；Windows 与 Android 仍是当前目录）。日志、状态文件、聊天窗口子进程都要看
+    // 同一个根，所以先装好再开日志，并把结果写回环境给子进程继承。
     let explicit_root = nyarl::brand::data_root_from_args(args.iter().skip(1).cloned());
     let root = nyarl::brand::resolve_data_root(explicit_root);
     nyarl::brand::set_data_root(&root);

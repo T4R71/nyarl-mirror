@@ -18,6 +18,7 @@ use tokio::time::Instant;
 
 mod disk;
 mod gap;
+mod pending;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -27,6 +28,10 @@ use gap::Lost;
 
 /// 一次启动最多撤回几张上次留下的卡片：每一条都是一次中继往返，账上正常就一两张。
 const STALE_PER_START: usize = 16;
+/// 入群申请已经提交、房主还没批时的界面文案（CLI、GUI、Android 共用这一句）。
+const WAITING_APPROVAL: &str = "已提交申请，等待房主批准";
+/// 申请被房主拒绝、或那张码过期作废时的提示：说清下一步，别让人以为只能重装。
+const REJECTED: &str = "房主未批准入群申请（已拒绝或邀请码已过期），请向房主重新索取邀请码";
 
 #[derive(Debug)]
 struct Denied(String);
@@ -40,7 +45,10 @@ async fn rpc(d: &Disk, cmd: Command) -> Result<Reply> {
     let ep = RelayEndpoint::parse(&d.address)?;
     let pin = FingerprintSet::parse_hex(&d.pin)?;
     let mut stream = ep.connect_protocol(pin, MAGIC).await?;
-    let wait = matches!(cmd, Command::Next | Command::NextAfter { .. });
+    let wait = matches!(
+        cmd,
+        Command::Next | Command::NextAfter { .. } | Command::Pending { .. }
+    );
     tokio::time::timeout(super::super::LIMIT, async {
         let mut challenge = [0; 32];
         stream.read_exact(&mut challenge).await?;
@@ -127,6 +135,16 @@ async fn commit_admin(d: &mut Disk, store: &Store) -> Result<()> {
     a.members = txn.next;
     store.save(d)
 }
+
+/// 本地还停在「等批准」、手上的码却换了一张：上一份申请已被房主拒绝或作废。
+///
+/// 这时要用新码重建申请，否则旧 state 里那张废码会被一直重发，用户永远卡在「邀请码无效」。
+fn replaced_application(d: &Disk, invite: &Invitation) -> bool {
+    d.epoch.is_none()
+        && d.joining
+            .as_ref()
+            .is_some_and(|old| old.invite.tag() != invite.tag())
+}
 enum Event {
     Net(Result<Reply>),
     Ack(Result<()>),
@@ -167,7 +185,9 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
     }
     async fn incoming(&mut self, r: Reply) -> Result<()> {
         match r {
-            Reply::Join { tag, who, request } => {
+            Reply::Join {
+                tag, who, request, ..
+            } => {
                 let d = &mut self.d;
                 let maybe = d
                     .admin
@@ -296,6 +316,11 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
                     self.shown = Some(key.clone());
                     (self.emit)(Ev::DisplayToken(key));
                 }
+            }
+            Reply::Removed if self.d.joining.is_some() => {
+                // 等批准时收到 Removed：房主拒绝了申请，或那张码已过期 / 被作废。
+                // 会话到此结束；用户拿新房主的码重跑 join-code 会用新码重建申请（见 session）。
+                return Err(REJECTED.into());
             }
             Reply::Removed => return Err("这台设备已被移出，或入群邀请已失效".into()),
             _ => return Err("无法识别中继投递".into()),
@@ -627,8 +652,24 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
                 }
                 return Ok(true);
             }
+            Input::Terminal(s) if s == "/pending" => {
+                if let Err(e) = self.list_pending().await {
+                    (self.emit)(Ev::Problem(format!("读取待批申请失败：{e}")));
+                }
+                return Ok(true);
+            }
+            Input::Terminal(s) if s.starts_with("/approve ") || s.starts_with("/reject ") => {
+                let (approve, arg) = match s.strip_prefix("/approve ") {
+                    Some(arg) => (true, arg.trim()),
+                    None => (false, s["/reject ".len()..].trim()),
+                };
+                if let Err(e) = self.decide(approve, arg).await {
+                    (self.emit)(Ev::Problem(e.to_string()));
+                }
+                return Ok(true);
+            }
             Input::Terminal(s) if s.starts_with('/') => {
-                (self.emit)(Ev::Info("/invite /file 路径(≤8MiB) /send 大文件路径(≤128MiB，更大请用 /offer) /save 新路径 /incoming /cards /offer 路径(种子直传，≤64GiB) /pull CID /drop CID /members /kick 设备 /quit 关闭 /leave 退出群组".into()));
+                (self.emit)(Ev::Info("/invite /pending /approve 序号 /reject 序号 /file 路径(≤8MiB) /send 大文件路径(≤128MiB，更大请用 /offer) /save 新路径 /incoming /cards /offer 路径(种子直传，≤64GiB) /pull CID /drop CID /members /kick 设备 /quit 关闭 /leave 退出群组".into()));
                 return Ok(true);
             }
             Input::Terminal(s) => Input::Say(s),
@@ -661,12 +702,14 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
                     return Err("待使用的邀请码过多".into());
                 }
                 let code = invite.encode()?;
+                let ttl_secs = invite.ttl();
                 // 本地 until 与码里声明的时效取同一个值（默认 24 小时），
                 // 界面剩余时间与中继的判定不会差一截；钳制已在码里做过。
-                let until = invite.created_at.saturating_add(u64::from(invite.ttl()));
+                let until = invite.created_at.saturating_add(u64::from(ttl_secs));
                 a.tickets.insert(tag.clone(), (invite, until));
                 self.store.save(d)?;
-                accept(d, Command::Ticket { tag }).await?;
+                // 时效交给中继：它按自己的时钟记 `until = now + ttl_secs`，房主只申报。
+                accept(d, Command::Ticket { tag, ttl_secs }).await?;
                 (self.emit)(Ev::Invite(code));
             }
             Input::Remove(who) => {
@@ -770,9 +813,20 @@ pub(in crate::network::board) async fn session(
         }
         [m, code] if m == "join-code" => {
             let i = Invitation::decode(code)?;
+            if i.old {
+                // 旧格式码按中继默认的 600 秒走：不硬拒（旧房主 + 新房客不至于互踢），只如实提示。
+                emit(Ev::Info("旧版邀请码：10 分钟内有效".into()));
+            }
             let store = Store::open(&i.room)?;
             if store.exists() {
-                (store.load()?, store)
+                let d = store.load()?;
+                if replaced_application(&d, &i) {
+                    let d = Disk::new(&i.address.clone(), &i.pin.clone(), Some(i))?;
+                    store.save(&d)?;
+                    (d, store)
+                } else {
+                    (d, store)
+                }
             } else {
                 let d = Disk::new(&i.address.clone(), &i.pin.clone(), Some(i))?;
                 store.save(&d)?;
@@ -796,6 +850,8 @@ pub(in crate::network::board) async fn session(
         d.admin.as_mut().unwrap().registered = true;
         store.save(&d)?;
     }
+    // 申请提交之后中继只把它记进待批队列：入群要等房主批准，不会自动放行（v7 票）。
+    let mut submitted = false;
     if let Some(j) = &d.joining {
         accept(
             &d,
@@ -805,12 +861,15 @@ pub(in crate::network::board) async fn session(
             },
         )
         .await?;
+        submitted = true;
     }
     if d.admin.as_ref().is_some_and(|a| a.txn.is_some()) {
         commit_admin(&mut d, &store).await?
     }
     if d.epoch.is_some() {
         emit(d.ready())
+    } else if submitted {
+        emit(Ev::Info(WAITING_APPROVAL.into()))
     } else {
         emit(Ev::Info("正在加入房间…".into()))
     }
