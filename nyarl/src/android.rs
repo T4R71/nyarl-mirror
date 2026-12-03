@@ -130,12 +130,15 @@ fn dispatch(env: &mut JNIEnv, sink: &JObject, event: BoardEvent) -> jni::errors:
             author,
             digests.iter().map(hex::encode).collect::<Vec<_>>()
         ]),
-        Card { name, size, .. } => json!(["notice", format!("卡片 {name} · {size} 字节")]),
-        Pull { name, done, total, .. } => {
-            json!(["notice", format!("拉取 {name} · {done}/{total} 字节")])
-        }
-        PullDone { name, size, .. } => json!(["notice", format!("已下载 {name} · {size} 字节")]),
-        PullFailed { reason } => json!(["notice", format!("拉取失败：{reason}")]),
+        Card {
+            name,
+            size,
+            cid,
+            seeds,
+        } => json!(["card", name, size, cid, seeds]),
+        Pull { name, done, total, .. } => json!(["pull", name, done, total]),
+        PullDone { name, path, size, .. } => json!(["pulldone", name, path, size]),
+        PullFailed { reason } => json!(["pullfail", reason]),
         Info(line) | Problem(line) => json!(["notice", line]),
         Removed => json!(["removed"]),
     };
@@ -238,10 +241,28 @@ pub extern "system" fn Java_org_nyarl_room_Bridge_send(
             3 => BoardInput::Remove(text),
             4 => BoardInput::Displayed(text),
             5 => BoardInput::Forget,
+            // 6/7/8 走拉取通道：后端入口只有 CLI 串（BoardInput::Terminal），与桌面 GUI 同一路径。
+            6 => {
+                // path 是 Java 刚复制进 cacheDir 的绝对路径；不存在或不是普通文件就不派发。
+                if !std::path::Path::new(&text).metadata().is_ok_and(|m| m.is_file()) {
+                    return 0;
+                }
+                BoardInput::Terminal(format!("/offer {text}"))
+            }
+            7 if is_cid_arg(&text) => BoardInput::Terminal(format!("/pull {text}")),
+            8 if is_cid_arg(&text) => BoardInput::Terminal(format!("/drop {text}")),
             _ => return 0,
         };
         sender.try_send(action).is_ok() as jboolean
     })
+}
+
+/// 拉取通道的 cid 参数：完整 64 位或至少 12 位前缀，且与后端 resolve 同样只收小写十六进制。
+fn is_cid_arg(cid: &str) -> bool {
+    (12..=64).contains(&cid.len())
+        && cid
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 #[no_mangle]

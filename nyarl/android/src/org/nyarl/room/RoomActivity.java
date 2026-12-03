@@ -20,11 +20,15 @@ import java.util.concurrent.*;
 public final class RoomActivity extends Activity {
     private static final int INK=0xff172e29, GREEN=0xff155e50, MUTED=0xff526b64, PAPER=0xfff6f8f5, WHITE=0xffffffff, LINE=0xffd9e3dd;
     private static final int FILE_LIMIT=8*1024*1024, OPEN_FILE=10, SAVE_FILE=11;
+    private static final long SEED_LIMIT=8L*1024*1024*1024;
     private final ExecutorService files=Executors.newSingleThreadExecutor();
     private final Map<String,String> names=new LinkedHashMap<>();
     private final List<String> members=new ArrayList<>();
     private final Deque<Entry> history=new ArrayDeque<>();
-    private LinearLayout root,page,list,controls;
+    private final Map<String,Card> cards=new LinkedHashMap<>();
+    private final Set<String> offered=new HashSet<>();
+    private final List<String> pendingOffers=new ArrayList<>();
+    private LinearLayout root,page,list,controls,cardPanel,cardRows;
     private ScrollView scroll;
     private TextView status,roomTitle;
     private EditText code,draft;
@@ -44,6 +48,13 @@ public final class RoomActivity extends Activity {
         String digest;
         int confirmed,total;
         byte[] data;
+    }
+    private static final class Card {
+        LinearLayout row;
+        TextView title,detail,state;
+        Button load,drop;
+        String cardName="",cid="";
+        boolean busy;
     }
     @Override public void onCreate(Bundle state) {
         super.onCreate(null);
@@ -147,6 +158,10 @@ public final class RoomActivity extends Activity {
         roomTitle=text("房间",24,INK,true);bar.addView(roomTitle,new LinearLayout.LayoutParams(0,-2,1));
         participants=button("成员",false,v->roster());participants.setVisibility(View.GONE);bar.addView(participants);bar.addView(button("关闭",false,v->confirmLeave()));
         gap(root,7);status=text("正在连接…",14,MUTED,false);root.addView(status);gap(root,8);
+        cardPanel=column();cardPanel.setVisibility(View.GONE);root.addView(cardPanel);
+        cardPanel.addView(text("可下载文件",13,MUTED,true));
+        ScrollView shelf=new ScrollView(this);shelf.setVerticalScrollBarEnabled(false);cardRows=column();shelf.addView(cardRows);
+        cardPanel.addView(shelf,-1,dp(132));gap(root,10);
         scroll=new ScrollView(this);scroll.setVerticalScrollBarEnabled(false);scroll.setOnScrollChangeListener((v,x,y,ox,oy)->checkDisplay());list=column();scroll.addView(list);
         root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));gap(root,8);
         controls=new LinearLayout(this);controls.setGravity(Gravity.CENTER_VERTICAL);root.addView(controls);
@@ -206,6 +221,10 @@ public final class RoomActivity extends Activity {
             case "submitted":if(lastOwn!=null){lastOwn.digest=e.getString(1);lastOwn.total=e.getInt(2);lastOwn.receipt.setText("已发出");}break;
             case "delivered":
                 JSONArray hashes=e.getJSONArray(2);for(int i=0;i<hashes.length();i++){String hash=hashes.getString(i);for(Entry m:history)if(hash.equals(m.digest)){m.confirmed++;m.receipt.setText(m.confirmed+"/"+m.total+" 人确认接收");break;}}break;
+            case "card":card(e.optString(1,""),e.optLong(2),e.optString(3,""),e.optInt(4));break;
+            case "pull":progress(e.optString(1,""),e.optLong(2),e.optLong(3));break;
+            case "pulldone":pulled(e.optString(1,""),e.optString(2,""));break;
+            case "pullfail":failed(e.optString(1,""));break;
             case "notice":hint(e.getString(1));break;
             case "removed":leave("你已被移出房间");break;
         }
@@ -229,6 +248,98 @@ public final class RoomActivity extends Activity {
         }
         ScrollView viewport=scroll; viewport.post(()->viewport.fullScroll(View.FOCUS_DOWN));
     }
+    private Card newCard(String cid){
+        Card c=new Card();c.cid=cid;
+        c.row=column();c.row.setPadding(0,dp(2),0,dp(3));
+        LinearLayout head=new LinearLayout(this);head.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout meta=column();
+        c.title=text("",13,INK,true);c.title.setSingleLine(true);c.title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        c.detail=text("",12,MUTED,false);c.detail.setSingleLine(true);c.detail.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        meta.addView(c.title,-1,-2);meta.addView(c.detail,-1,-2);
+        head.addView(meta,new LinearLayout.LayoutParams(0,-2,1));
+        c.drop=button("撤销",false,v->drop(c));c.drop.setMinHeight(dp(38));c.drop.setVisibility(View.GONE);head.addView(c.drop);
+        c.load=button("下载",true,v->pull(c));c.load.setMinHeight(dp(38));head.addView(c.load);
+        c.state=text("",12,MUTED,false);c.state.setSingleLine(true);c.state.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        c.state.setVisibility(View.GONE);c.state.setTextIsSelectable(true);
+        c.row.addView(head);c.row.addView(c.state);
+        return c;
+    }
+    private void card(String name,long size,String cid,int seeds){
+        if(cardRows==null||cid.isEmpty())return;
+        Card c=cards.get(cid);
+        if(c==null){c=newCard(cid);cards.put(cid,c);cardRows.addView(c.row);}
+        c.cardName=name;c.title.setText(tail(name));c.detail.setText(human(size)+" · "+seeds+" 个种子");
+        if(!offered.contains(cid)&&pendingOffers.remove(name+(char)0+size)){offered.add(cid);c.drop.setVisibility(View.VISIBLE);}
+        cardPanel.setVisibility(View.VISIBLE);
+    }
+    private void pull(Card c){
+        if(!send(7,c.cid,null))return;
+        c.busy=true;c.load.setEnabled(false);c.load.setText("下载中…");
+        c.state.setVisibility(View.VISIBLE);c.state.setText("已请求，等待对方接受");
+    }
+    private void drop(Card c){
+        if(!send(8,c.cid,null))return;
+        offered.remove(c.cid);cards.remove(c.cid);cardRows.removeView(c.row);
+        if(cards.isEmpty())cardPanel.setVisibility(View.GONE);
+    }
+    private Card busy(String name){
+        for(Card c:cards.values())if(c.busy&&(name.isEmpty()||name.equals(c.cardName)))return c;
+        return null;
+    }
+    private void progress(String name,long done,long total){
+        Card c=busy(name);if(c!=null)c.state.setText("已拉取 "+human(done)+"/"+human(total));
+    }
+    private void pulled(String name,String path){
+        Card c=busy(name);if(c==null)return;
+        c.busy=false;c.load.setEnabled(true);c.load.setText("下载");
+        c.state.setVisibility(View.VISIBLE);c.state.setText("已下载："+path);
+    }
+    private void failed(String reason){
+        Card c=busy("");if(c==null)return;
+        c.busy=false;c.load.setEnabled(true);c.load.setText("下载");
+        c.state.setVisibility(View.VISIBLE);c.state.setText("失败："+reason);
+    }
+    private static String tail(String name){return name.length()<=26?name:"…"+name.substring(name.length()-26);}
+    private static String human(long size){
+        double kib=1024.,mib=kib*kib,gib=mib*kib;
+        if(size<1024)return size+" 字节";
+        if(size<mib)return String.format(Locale.US,"%.1f KiB",size/kib);
+        if(size<gib)return String.format(Locale.US,"%.1f MiB",size/mib);
+        return String.format(Locale.US,"%.1f GiB",size/gib);
+    }
+    private static String safeName(String name){
+        StringBuilder b=new StringBuilder();
+        for(int i=0;i<name.length();i++){char ch=name.charAt(i);b.append(ch<32||ch==127||ch==':'||ch=='/'||ch=='\\'?'_':ch);}
+        String s=b.toString().trim();
+        while(s.endsWith(".")||s.endsWith(" "))s=s.substring(0,s.length()-1);
+        if(s.isEmpty())s="文件";
+        if(s.length()>60)s="…"+s.substring(s.length()-60);
+        return s.replace("..","__");
+    }
+    private void offer(long id,Uri uri,String name,long size){
+        if(size>SEED_LIMIT){runOnUiThread(()->{if(session==id)hint("单个文件最大 8 GiB");});return;}
+        final File temp=new File(getCacheDir(),"offer-"+System.currentTimeMillis()+"-"+safeName(name));
+        long copied=0;
+        try(InputStream in=getContentResolver().openInputStream(uri)){
+            if(in==null)throw new IOException();
+            try(OutputStream out=new FileOutputStream(temp)){
+                byte[] block=new byte[1024*1024];int n;
+                while((n=in.read(block))!=-1){if(copied+n>SEED_LIMIT)throw new IOException("单个文件最大 8 GiB");out.write(block,0,n);copied+=n;}
+            }
+        }catch(Exception ex){
+            temp.delete();
+            final String why=ex.getMessage()!=null&&ex.getMessage().contains("8 GiB")?"单个文件最大 8 GiB":"复制文件失败，没法作为种子提供";
+            runOnUiThread(()->{if(session==id)hint(why);});
+            return;
+        }
+        final long total=copied;
+        runOnUiThread(()->{
+            if(session!=id)return;
+            if(!send(6,temp.getAbsolutePath(),null)){temp.delete();return;}
+            pendingOffers.add(temp.getName()+(char)0+total);
+            hint("已作为种子提供："+name);
+        });
+    }
     private void pickFile(){
         fileRequest=session;
         Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
@@ -250,12 +361,16 @@ public final class RoomActivity extends Activity {
                 if(req==SAVE_FILE && chosen!=null){try(OutputStream out=getContentResolver().openOutputStream(uri,"wt")){if(out==null)throw new IOException();out.write(chosen);}
                     runOnUiThread(()->{if(session==id)hint("文件已保存");});
                 }else if(req==OPEN_FILE){
-                    String name="文件";try(Cursor c=getContentResolver().query(uri,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)){
-                        if(c!=null&&c.moveToFirst()&&!c.isNull(0))name=c.getString(0);}
+                    String name="文件";long size=-1;
+                    try(Cursor c=getContentResolver().query(uri,new String[]{OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE},null,null,null)){
+                        if(c!=null&&c.moveToFirst()){if(!c.isNull(0))name=c.getString(0);if(!c.isNull(1))size=c.getLong(1);}}
+                    final String picked=name;final long pickedSize=size;
+                    if(pickedSize<0){runOnUiThread(()->{if(session==id)hint("读不到文件大小，请换一个文件");});return;}
+                    if(pickedSize>FILE_LIMIT){offer(id,uri,picked,pickedSize);return;}
                     byte[] data;try(InputStream in=getContentResolver().openInputStream(uri);ByteArrayOutputStream out=new ByteArrayOutputStream()){
                         if(in==null)throw new IOException();byte[] block=new byte[32768];int n;
                         while((n=in.read(block))!=-1){if(out.size()+n>FILE_LIMIT)throw new IOException("单个文件最多 8 MiB");out.write(block,0,n);}data=out.toByteArray();}
-                    final String filename=name;runOnUiThread(()->{if(session==id)send(2,filename,data);});
+                    runOnUiThread(()->{if(session==id)send(2,picked,data);});
                 }
             }catch(Exception ex){runOnUiThread(()->{if(session==id)hint("单个文件最多 8 MiB".equals(ex.getMessage())?ex.getMessage():"文件读写失败");});}
         });
@@ -295,8 +410,8 @@ public final class RoomActivity extends Activity {
         long id=session;session=0;if(id!=0)Bridge.close(id);
         displayGeneration++;checkingDisplay=false;persistent=false;pendingDisplay=null;lastIncoming=null;participants=null;
         history.clear();members.clear();names.clear();lastOwn=null;saveBytes=null;fileRequest=0;
-        heldBytes=0;nextMember=0;device="";joined=false;
-        if(list!=null)list.removeAllViews();list=null;draft=null;controls=null;scroll=null;roomTitle=null;
+        heldBytes=0;nextMember=0;device="";joined=false;offered.clear();pendingOffers.clear();cards.clear();
+        if(list!=null)list.removeAllViews();list=null;draft=null;controls=null;scroll=null;roomTitle=null;cardPanel=null;cardRows=null;
     }
     private void leave(String why){reset();home(why);}
     @Override public void onBackPressed(){if(session!=0)confirmLeave();else super.onBackPressed();}
