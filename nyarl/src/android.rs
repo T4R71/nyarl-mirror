@@ -143,6 +143,11 @@ fn dispatch(env: &mut JNIEnv, sink: &JObject, event: BoardEvent) -> jni::errors:
             name, path, size, ..
         } => json!(["pulldone", name, path, size]),
         PullFailed { reason } => json!(["pullfail", reason]),
+        // 分块上传改成直传：Android 没有分块入口，理论上不会走到这里，接成一条提示不影响旧版本
+        SeedFallback { name, size } => json!([
+            "notice",
+            format!("{name} · {size} 字节：房间空间不足，已改为直传")
+        ]),
         Info(line) => json!(["notice", line]),
         // 拒绝/失败走单独的标签：`/pull` 被后端当场拒绝只会发一条 Problem，Android 靠这个标签
         // 把卡片的「下载中…」复位成可重试；Info 是提示，不算拒绝。

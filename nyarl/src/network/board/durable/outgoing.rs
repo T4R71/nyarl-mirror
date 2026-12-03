@@ -4,6 +4,7 @@
 //! 峰值内存与文件大小无关。整份读进内存的旧路径（Attachment、FILE_LIMIT）一字不动。
 use super::file::{self, Header, CHUNK_SIZE, DIGEST_LEN, MAX_TOTAL, XFER_LEN};
 use super::*;
+use crate::network::board::limits;
 use crate::network::board::terminal::{Notice, TransferState};
 use crate::network::board::BoardInput as Input;
 use sha2::{Digest, Sha256};
@@ -53,7 +54,9 @@ impl Outgoing {
         }
         let size = meta.len();
         if size > MAX_TOTAL {
-            return Err("文件超过 128 MiB".into());
+            return Err(
+                format!("文件超过 {} MiB，请用 /offer 作为种子直传", MAX_TOTAL >> 20).into(),
+            );
         }
         let name = path
             .file_name()
@@ -155,6 +158,43 @@ fn stash<T: Transport>(t: &mut T, deferred: &mut VecDeque<Input>, action: Input)
     }
 }
 
+/// 投一帧；返回 false 表示这次分块传输到此为止。
+///
+/// 中继以「空间不足」拒收时不再硬传：已经投出去的片留在中继上（等过期或确认释放），这里
+/// 立刻停下、报一句「房间空间不足，改为直传」，并把 `/offer 路径` 排进本地待办 —— 同一份文件
+/// 改走种子直传，不再占一字节中继配额。其余错误照旧报成 Denied。
+async fn post_or_seed<T: Transport>(
+    t: &mut T,
+    frame: &[u8],
+    xfer: [u8; XFER_LEN],
+    name: &str,
+    done: u64,
+    total: u64,
+    path: &Path,
+    deferred: &mut VecDeque<Input>,
+) -> bool {
+    match t.post_frame(frame).await {
+        Ok(()) => true,
+        Err(error) if limits::quota_rejection(&error.to_string()) => {
+            denied(t, xfer, name, done, total, limits::FALLBACK.into());
+            t.notice(Notice::Fallback {
+                name: name.to_owned(),
+                size: total,
+            });
+            stash(
+                t,
+                deferred,
+                Input::Terminal(format!("/offer {}", path.display())),
+            );
+            false
+        }
+        Err(error) => {
+            denied(t, xfer, name, done, total, error.to_string());
+            false
+        }
+    }
+}
+
 /// 一次完整传输。所有失败都变成 Transfer/Problem 播报，不把错误抛给主循环：
 /// 半截文件已经在中继上，会话本身不该因此结束。
 pub(super) async fn send<T: Transport>(
@@ -200,8 +240,7 @@ pub(super) async fn send<T: Transport>(
             return;
         }
     };
-    if let Err(e) = t.post_frame(&built).await {
-        denied(t, xfer, &name, 0, total, e.to_string());
+    if !post_or_seed(t, &built, xfer, &name, 0, total, path, deferred).await {
         return;
     }
     let mut buf = Vec::new();
@@ -238,8 +277,7 @@ pub(super) async fn send<T: Transport>(
             return;
         }
         let frame = file::build_chunk(&xfer, index, &buf);
-        if let Err(e) = t.post_frame(&frame).await {
-            denied(t, xfer, &name, done, total, e.to_string());
+        if !post_or_seed(t, &frame, xfer, &name, done, total, path, deferred).await {
             return;
         }
         done += buf.len() as u64;
@@ -253,9 +291,21 @@ mod tests {
     use super::*;
     use crate::network::board::durable::file::{parse_chunk, parse_header};
 
+    /// 中继的「房间空间不足」：错误串就是 server.rs 发回来的那句话
+    #[derive(Debug)]
+    struct Quota;
+    impl std::fmt::Display for Quota {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(limits::ROOM_FULL)
+        }
+    }
+    impl std::error::Error for Quota {}
+
     struct Fake {
         epoch: u64,
         bump: bool,
+        /// 第几次 post_frame 中继报「空间不足」（从 0 数，None 表示从不）
+        quota_at: Option<usize>,
         frames: Vec<Vec<u8>>,
         notices: Vec<Notice>,
     }
@@ -264,6 +314,7 @@ mod tests {
             Self {
                 epoch: 0,
                 bump: false,
+                quota_at: None,
                 frames: Vec::new(),
                 notices: Vec::new(),
             }
@@ -283,6 +334,9 @@ mod tests {
             self.epoch
         }
         async fn post_frame(&mut self, frame: &[u8]) -> Result<()> {
+            if self.quota_at == Some(self.frames.len()) {
+                return Err(Box::new(Quota));
+            }
             self.frames.push(frame.to_vec());
             if self.bump {
                 self.epoch += 1;
@@ -388,6 +442,36 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    /// 中继说「房间空间不足」：当场停、报一句改成直传、把 /offer 排进待办，不再多投一片。
+    #[tokio::test]
+    async fn quota_rejection_switches_to_a_seed_offer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = sample(dir.path());
+        let total = std::fs::metadata(&path).unwrap().len();
+        let mut fake = Fake::new();
+        // header 投得进去，第一片就撞上满房
+        fake.quota_at = Some(1);
+        let (_tx, mut rx) = empty_rx();
+        let mut deferred = VecDeque::new();
+        let xfer = [8u8; XFER_LEN];
+        send(&mut fake, &path, xfer, &mut rx, &mut deferred).await;
+        assert_eq!(fake.frames.len(), 1, "只投了 header");
+        assert!(
+            matches!(fake.states().last(), Some(TransferState::Denied(text)) if text == limits::FALLBACK)
+        );
+        assert!(
+            fake.notices
+                .iter()
+                .any(|n| matches!(n, Notice::Fallback { name, size } if name == "样本.bin" && *size == total)),
+            "界面要收到一条 SeedFallback"
+        );
+        assert_eq!(deferred.len(), 1, "只排一单 /offer");
+        match deferred.pop_front().unwrap() {
+            Input::Terminal(line) => assert_eq!(line, format!("/offer {}", path.display())),
+            _ => panic!("待办应是 /offer"),
+        }
     }
 
     #[tokio::test]

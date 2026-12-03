@@ -462,13 +462,62 @@ fn offer_then_drop_round_trip() {
     std::fs::remove_file(&path).ok();
 }
 
-/// M6：单张卡片上限 8 GiB（与中继单次传输上限一致）。
+/// M6：单张卡片上限 64 GiB（协议天花板：65536 片 x 1 MiB，也是中继单次传输上限）。
 #[test]
-fn offer_size_gate_is_eight_gib() {
-    assert!(check_offer_size(MAX_OFFER).is_ok(), "正好 8 GiB 通过");
+fn offer_size_gate_is_the_protocol_ceiling() {
+    assert!(check_offer_size(MAX_OFFER).is_ok(), "正好 64 GiB 通过");
     assert!(check_offer_size(0).is_ok());
     let error = check_offer_size(MAX_OFFER + 1).unwrap_err().to_string();
-    assert_eq!(error, "单个文件最大 8 GiB");
+    assert!(
+        error.starts_with("单个文件最大 64 GiB") && error.contains("上限"),
+        "{error}"
+    );
+    assert_eq!(MAX_OFFER, 64 * 1024 * 1024 * 1024);
+}
+
+/// 重启：本机的卡片表没了，但账上还有那张卡 —— 启动时据此撤回，而不是留一张点也拉不动的卡。
+#[test]
+fn a_restart_lists_the_cards_it_left_in_the_relay() {
+    use ed25519_dalek::SigningKey;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("种子.bin");
+    std::fs::write(&file, b"nyarl").unwrap();
+    let root = dir.path().join("rooms");
+    std::fs::create_dir_all(&root).unwrap();
+    let open = || {
+        Pulls::open(
+            [8u8; 32],
+            "127.0.0.1:1".into(),
+            String::new(),
+            SigningKey::from_bytes(&[9u8; 32]),
+            root.clone(),
+        )
+        .unwrap()
+    };
+    let (mut first, _inbox) = open();
+    let mut posted = Vec::new();
+    first
+        .offer(&file, &mut |bytes| {
+            posted.push(bytes.to_vec());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(posted.len(), 1, "报卡片就是一条 Post");
+    assert!(matches!(decode(&posted[0]).unwrap(), Msg::Card(_)));
+    let cid = first.mine.keys().next().copied().unwrap();
+
+    // 重启之后：卡片表空，账还在
+    let (mut restarted, _inbox) = open();
+    assert!(restarted.cards.is_empty());
+    let stale = restarted.stale_cards();
+    assert_eq!(stale.len(), 1);
+    assert_eq!(stale[0].0, id_hex(&cid));
+    assert_eq!(stale[0].1, "种子.bin");
+    let wd = restarted.withdrawal(&stale[0].0).unwrap();
+    assert!(matches!(decode(&wd).unwrap(), Msg::Wd(_)), "撤回是一条 Wd");
+    // 撤回成功之后划账：下一次启动不再重复撤
+    restarted.forgot(&stale[0].0);
+    assert!(open().0.stale_cards().is_empty());
 }
 
 #[test]

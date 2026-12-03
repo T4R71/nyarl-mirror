@@ -1,3 +1,5 @@
+#[cfg(test)]
+use super::stats;
 use super::*;
 use parking_lot::Mutex;
 use std::{
@@ -25,6 +27,18 @@ struct Item {
     until: u64,
     bytes: usize,
     waiting: BTreeSet<Id>,
+    /// 投递时刻（秒）。老状态文件里没有这一项：`None` 按老规则从 `until` 反推，见 [`Item::born`]。
+    #[serde(default)]
+    created: Option<u64>,
+}
+impl Item {
+    /// 投递时刻（秒）。老版本的状态文件只记到期时间，而当年的普通投递一律按 [`DAY`] 保留，
+    /// 所以 `until - DAY` 就是它的出生时刻：升级后的第一轮 sweep 按真实年龄算，不会把既有
+    /// 消息整批判成过期。
+    fn born(&self) -> u64 {
+        self.created
+            .unwrap_or_else(|| self.until.saturating_sub(DAY))
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Room {
@@ -43,8 +57,22 @@ struct Room {
     touched: u64,
 }
 impl Room {
-    fn prune(&mut self, t: u64) {
+    /// 按时间剪除：票据、投递、内容去重表。
+    ///
+    /// 普通投递的到期时间每轮都按「出生时刻 + 当前保留期」现算，所以改配置对既有消息同样
+    /// 生效；control 包不吃保留期，仍按写入时的 [`CONTROL_TTL`] 到期（[Self::cap_control]
+    /// 另管条数）。
+    fn prune(&mut self, t: u64, retention: u64) {
         self.tickets.retain(|_, v| v.until > t);
+        for item in &mut self.queue {
+            if !item.control {
+                // 出生时刻算一次就写回（老状态文件只有 `until`，反推过一次之后就该固定下来，
+                // 否则每轮扫都会再往后挪一整天，既删不掉也每轮都改写 state）。
+                let born = item.born();
+                item.created = Some(born);
+                item.until = born.saturating_add(retention);
+            }
+        }
         // L28：control 包同样按期限过期，不再永久占位
         self.queue.retain(|i| !i.waiting.is_empty() && i.until > t);
         self.cap_control();
@@ -77,6 +105,7 @@ impl Room {
         self.members.contains(who) && !self.departed.contains(who)
     }
 }
+/// 老版本普通投递的保留时长（秒）：只在反推老状态文件的出生时刻时用（见 [`Item::born`]）。
 const DAY: u64 = 86400;
 const WRITE_PREFIX: &str = ".room-write-";
 fn atomic(path: &Path, data: &[u8]) -> Result<()> {
@@ -91,6 +120,8 @@ fn atomic(path: &Path, data: &[u8]) -> Result<()> {
     f.persist(path)?;
     #[cfg(unix)]
     fs::File::open(dir)?.sync_all()?;
+    #[cfg(test)]
+    stats::relay_wrote(data.len());
     Ok(())
 }
 fn clean_files(dir: &Path, keep: &BTreeSet<&str>) -> Result<()> {
@@ -118,6 +149,15 @@ struct Stored {
 }
 /// 全局磁盘配额缺省值；实际值从 <root>/quota.json 的 {"total_bytes": N} 读（设计 §5.2）。
 const DEFAULT_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// 消息保留期的产品口径：24 小时。实际值从 <root>/quota.json 的 `retention_hours` 读。
+///
+/// 缺省值与老版本的 [`DAY`] 相等：没有 quota.json 的部署升级后行为一字不变，既有消息既
+/// 不会提前消失，也不会白多留。
+const DEFAULT_RETENTION_HOURS: u64 = 24;
+/// 保留期缺省值的秒数。
+const DEFAULT_RETENTION: u64 = DEFAULT_RETENTION_HOURS * 3600;
+/// 保留期上界（一年）：再大的值没有实际意义，按非法值回落缺省。
+const MAX_RETENTION_HOURS: u64 = 365 * 24;
 const MAX_ROOMS: usize = 128;
 /// H6a：同一创建者最多同时持有 8 个未回收房间。现行协议里房间 id 由创建者身份密钥唯一
 /// 确定（`cipher::Public::room`），一个 who 线上只可能有一个房间，这一层是纵深防御；真正
@@ -139,36 +179,72 @@ const MAX_CONTROL: usize = 32;
 /// 单房配额 512 MiB：两人各发一个 128 MiB 文件，在途约 342 MiB blob（333 MiB 数据 + 哨兵帧开销），
 /// 留 170 MiB 给文字消息与收尾写入（设计 §2.5）。
 const MAX_ROOM_BYTES: usize = 512 * 1024 * 1024;
-/// quota.json 的形状
-#[derive(Deserialize)]
+/// quota.json 的形状：`total_bytes` 与 `retention_hours`，两项各自独立 —— 某一项写坏只让
+/// 那一项回落缺省，另一项照旧生效。
+#[derive(Default, Deserialize)]
 struct Quota {
-    total_bytes: u64,
+    #[serde(default)]
+    total_bytes: Option<u64>,
+    /// 用 `Value` 接：要区分「没写」与「写了但不是正整数」，后者留一行 stderr。
+    #[serde(default)]
+    retention_hours: Option<serde_json::Value>,
 }
-/// 读全局配额：没有文件按缺省；写坏了也按缺省，只留一行 stderr（设计 §5.2）。
-fn quota(root: &Path) -> u64 {
+/// 读全局配额与消息保留期：没有文件、文件读不了、整份解析不了都按缺省，只留一行 stderr
+/// （设计 §5.2）。返回 `(全局字节配额, 保留期秒数)`。
+fn quota(root: &Path) -> (u64, u64) {
     let path = root.join("quota.json");
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DEFAULT_TOTAL_BYTES,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (DEFAULT_TOTAL_BYTES, DEFAULT_RETENTION);
+        }
         Err(e) => {
-            eprintln!("读取 {} 失败（{e}），全局配额按缺省值处理", path.display());
-            return DEFAULT_TOTAL_BYTES;
+            eprintln!(
+                "读取 {} 失败（{e}），全局配额与保留期按缺省值处理",
+                path.display()
+            );
+            return (DEFAULT_TOTAL_BYTES, DEFAULT_RETENTION);
         }
     };
-    match parse::<Quota>(&bytes) {
-        Ok(q) if q.total_bytes > 0 => q.total_bytes,
-        Ok(_) => {
+    let (total, retention) = match parse::<Quota>(&bytes) {
+        Ok(q) => (q.total_bytes, q.retention_hours),
+        Err(e) => {
             eprintln!(
-                "{} 的 total_bytes 为 0，全局配额按缺省值处理",
+                "{} 解析失败（{e}），全局配额与保留期按缺省值处理",
+                path.display()
+            );
+            return (DEFAULT_TOTAL_BYTES, DEFAULT_RETENTION);
+        }
+    };
+    let total = match total {
+        Some(n) if n > 0 => n,
+        _ => {
+            eprintln!(
+                "{} 的 total_bytes 为 0 或缺失，全局配额按缺省值处理",
                 path.display()
             );
             DEFAULT_TOTAL_BYTES
         }
-        Err(e) => {
-            eprintln!("{} 解析失败（{e}），全局配额按缺省值处理", path.display());
-            DEFAULT_TOTAL_BYTES
-        }
-    }
+    };
+    (total, retention_secs(retention.as_ref(), &path))
+}
+/// 保留期秒数。`retention_hours` 缺失、不是整数、为 0、超过一年都回落缺省并留一行 stderr
+/// —— 与 `total_bytes` 同一条规矩：写坏了按缺省，不让中继起不来。
+fn retention_secs(value: Option<&serde_json::Value>, path: &Path) -> u64 {
+    let hours = match value {
+        None => DEFAULT_RETENTION_HOURS,
+        Some(value) => match value.as_u64() {
+            Some(hours) if (1..=MAX_RETENTION_HOURS).contains(&hours) => hours,
+            _ => {
+                eprintln!(
+                    "{} 的 retention_hours 无效（{value}），保留期按缺省值 {DEFAULT_RETENTION_HOURS} 小时处理",
+                    path.display()
+                );
+                DEFAULT_RETENTION_HOURS
+            }
+        },
+    };
+    hours * 3600
 }
 /// H13：长轮询等待者达到该数才启动驱逐，给新连接留 4 个许可余量（全局许可 64，见 board.rs）。
 const WAITERS_SOFT_MAX: usize = 60;
@@ -183,9 +259,9 @@ const RECYCLE_IDLE: u64 = 3600;
 /// H6a/H6b：只有「确定无用」的房间可回收——队列空、没有未过期票据、名册里没有已确认成员、
 /// 且最后活动已超过 [`RECYCLE_IDLE`]。已确认成员 = 除 owner 以外还在名册里的人：一个成员
 /// 只能经 Join 认领票据、再由 owner 的 Rotate 推进 epoch 后才能进名册；它们还在，就说明群在用。
-fn recyclable(r: &Room, t: u64) -> bool {
+fn recyclable(r: &Room, t: u64, retention: u64) -> bool {
     let mut probe = r.clone();
-    probe.prune(t);
+    probe.prune(t, retention);
     probe.queue.is_empty()
         && probe.tickets.is_empty()
         && probe.members.iter().all(|m| *m == probe.owner)
@@ -195,6 +271,8 @@ pub(in crate::network::board) struct Hub {
     root: PathBuf,
     /// 全局磁盘配额，启动时读 quota.json
     total: u64,
+    /// 普通消息的保留期（秒），启动时读 quota.json 的 `retention_hours`
+    retention: u64,
     rooms: Mutex<BTreeMap<Id, Stored>>,
     /// 所有房间队列字节数之和，只在持有 rooms 锁时更新（M26）。
     used: AtomicU64,
@@ -251,10 +329,11 @@ impl Hub {
             );
         }
         let used = rooms.values().map(|s: &Stored| queue_bytes(&s.room)).sum();
-        let total = quota(&root);
+        let (total, retention) = quota(&root);
         let hub = Arc::new(Self {
             root,
             total,
+            retention,
             rooms: Mutex::new(rooms),
             used: AtomicU64::new(used),
             _lock: lock,
@@ -313,7 +392,7 @@ impl Hub {
             let t = now();
             // H6b：启动时（Hub::open 末尾的第一次 sweep）与周期性 sweep 走同一条判定。
             for (id, stored) in all.iter() {
-                if recyclable(&stored.room, t) {
+                if recyclable(&stored.room, t, self.retention) {
                     dead.push((id.clone(), stored.io.clone()));
                 }
             }
@@ -324,10 +403,17 @@ impl Hub {
             }
             for (id, stored) in all.iter_mut() {
                 let mut next = stored.room.clone();
-                next.prune(t);
+                next.prune(t, self.retention);
+                // 保留期改过（`until` 被现算成新值）也算脏：否则内存里留着旧到期时间，落盘的
+                // state 与重启后读回来的不是同一份。
                 let dirty = next.queue.len() != stored.room.queue.len()
                     || next.tickets.len() != stored.room.tickets.len()
-                    || next.seen.len() != stored.room.seen.len();
+                    || next.seen.len() != stored.room.seen.len()
+                    || next
+                        .queue
+                        .iter()
+                        .zip(&stored.room.queue)
+                        .any(|(a, b)| a.key != b.key || a.until != b.until);
                 if dirty {
                     self.account(queue_bytes(&stored.room), queue_bytes(&next));
                     stored.room = next;
@@ -481,7 +567,7 @@ impl Hub {
                         let t = now();
                         let victim = all
                             .iter()
-                            .find(|(_, s)| recyclable(&s.room, t))
+                            .find(|(_, s)| recyclable(&s.room, t, self.retention))
                             .map(|(id, _)| id.clone());
                         let Some(victim) = victim else {
                             return Err("中继房间已满，且没有可回收的空置房间".into());
@@ -536,7 +622,7 @@ impl Hub {
         let old_bytes = queue_bytes(&stored.room);
         let mut r = stored.room.clone();
         let t = now();
-        r.prune(t);
+        r.prune(t, self.retention);
         let who = &q.who;
         let is_owner = who == &r.owner && r.active(who);
         let mut added = Vec::new();
@@ -584,9 +670,16 @@ impl Hub {
                 }
                 if let Some((tag, new)) = add {
                     let ticket = r.tickets.remove(tag).ok_or("邀请码过期")?;
-                    if ticket.claim.as_ref().map(|x| &x.0) != Some(new)
-                        || !r.members.insert(new.clone())
-                    {
+                    if ticket.claim.as_ref().map(|x| &x.0) != Some(new) {
+                        return Err("入群申请不匹配".into());
+                    }
+                    // 退过群的设备重新入群：它还在 members 里但已不活跃，插入必然失败——只有
+                    // 这种重名放行；已在群里的成员重名照旧报错，不放宽。
+                    let fresh = r.members.insert(new.clone());
+                    // 重新入群成功就清掉退群标记，否则它永远被判成不活跃：投递一条都轮不到
+                    // 它，每次长轮询只收到 Removed。
+                    let back = r.departed.remove(new);
+                    if !fresh && !back {
                         return Err("入群申请不匹配".into());
                     }
                 } else if let Some(old) = remove {
@@ -638,7 +731,10 @@ impl Hub {
                 added.push((blob, waiting, false));
             }
             Command::Ack { key } if r.active(who) => {
-                if let Some(i) = r.queue.iter_mut().find(|i| &i.key == key) {
+                // 同一份内容可能被两条 cell 引用（保留期比内容去重窗口长时的重投）。确认要清掉
+                // 所有同 key 的等待位：只清第一条的话，第二条会被反复投给同一个人，客户端只能
+                // 一轮轮空确认到它过期。
+                for i in r.queue.iter_mut().filter(|i| &i.key == key) {
                     i.waiting.remove(who);
                 }
             }
@@ -648,7 +744,7 @@ impl Hub {
             Command::Depart => return Ok(Reply::Removed),
             _ => return Err("操作未获授权".into()),
         }
-        r.prune(t);
+        r.prune(t, self.retention);
         // H6b：任何被接受的变更都刷新最后活动时间，静置满 1 小时的房间才会被回收。
         r.touched = t;
         let pending: Vec<_> = added
@@ -658,7 +754,8 @@ impl Hub {
         let new_bytes = r.queue.iter().map(|i| i.bytes).sum::<usize>()
             + pending.iter().map(|(blob, _, _)| blob.len()).sum::<usize>();
         if r.queue.len() + pending.len() > MAX_QUEUE || new_bytes > MAX_ROOM_BYTES {
-            return Err("离线队列已满".into());
+            // 这两句话是客户端把分块上传降级成种子直传的判据（board::limits::quota_rejection）
+            return Err(crate::network::board::limits::ROOM_FULL.into());
         }
         // M26：全房间总字节超配额就拒绝写入，避免 128 个满房把磁盘吃光。
         if self
@@ -668,7 +765,7 @@ impl Hub {
             .saturating_add(new_bytes as u64)
             > self.total
         {
-            return Err("中继总容量已满，请稍后重试".into());
+            return Err(crate::network::board::limits::TOTAL_FULL.into());
         }
         let mut blobs = Vec::new();
         for (blob, waiting, control) in pending {
@@ -679,13 +776,14 @@ impl Hub {
                 key,
                 epoch: r.epoch,
                 control,
-                // L28：control 包有期限，普通投递仍是 DAY
-                until: t + if control { CONTROL_TTL } else { DAY },
+                // L28：control 包有期限，普通投递按保留期
+                until: t + if control { CONTROL_TTL } else { self.retention },
                 bytes,
                 waiting,
+                created: Some(t),
             });
         }
-        r.prune(t);
+        r.prune(t, self.retention);
         let state = json(&r)?;
         let removed: Vec<Id> = stored
             .room

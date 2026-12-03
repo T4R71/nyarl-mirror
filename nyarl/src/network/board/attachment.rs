@@ -10,7 +10,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-pub(crate) const FILE_LIMIT: usize = 8 * 1024 * 1024;
+pub(crate) const FILE_LIMIT: usize = super::limits::DIRECT as usize;
 pub(super) const TAG: &[u8] = b"\xffNYB1/file\0";
 const BLOCK: usize = 24 * 1024;
 

@@ -5,10 +5,13 @@
 //! CONTROL_TTL），离线太久的成员回来正是这种状态。以前客户端在 `incoming` 里直接
 //! `Err`：这条包既不敢确认、也装不进去，重连一次卡一次，永远出不去。
 //!
-//! 现在的做法：已越过的代次直接确认掉；相邻的代次照旧安装（装不上也只降级）；
-//! 中间缺代的那一段记成一条可见状态、只报一次，然后把这一条确认掉继续往后取。
+//! 现在的做法：已越过的代次直接确认掉；相邻的代次照旧安装（装不上不马上确认，退避重试
+//! 三次，见 [`Retry`]）；中间缺代的那一段记成一条可见状态、只报一次，然后把这一条确认掉
+//! 继续往后取。
 
 use super::*;
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// 一条成员更新包与本机当前代次的关系。
 #[derive(Debug, PartialEq, Eq)]
@@ -35,10 +38,49 @@ fn span(cur: u64, epoch: u64) -> Span {
 }
 
 /// 读不出来的那一段的可见状态：只报一次，之后同段的消息静默确认掉。
-#[derive(Default)]
 pub(super) struct Lost {
     /// 已经报过：后续消息只确认、不再上报
     told: bool,
+    /// 正等着退避重试的那一条（见 [`Retry`]）
+    retry: Option<Retry>,
+    /// 退避间隔：产品值是 [`RETRY_DELAYS`]，测试里换成 0 免得真等 21 秒
+    pub(super) delays: [Duration; 3],
+}
+
+impl Default for Lost {
+    fn default() -> Self {
+        Self {
+            told: false,
+            retry: None,
+            delays: RETRY_DELAYS,
+        }
+    }
+}
+
+/// 装代失败的退避间隔：装不上之后依次等 1 s / 4 s / 16 s 再试。
+const RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(4),
+    Duration::from_secs(16),
+];
+
+/// 相邻代却装不上、还欠着一次重试的那一条成员更新包。
+///
+/// 这一代的成员更新包在中继上只有一份：装不上就立刻确认掉，从那代起的消息永远解不开。
+/// 所以先不确认，按 [`RETRY_DELAYS`] 退避重试（包留在内存里，不必再问中继要）；三次都
+/// 装不上才当空洞处理（确认掉、只报一次「读不到」），免得一直堵着后面的消息。
+///
+/// 只是内存态：进程重启后中继会把这一条重投，自然从头再试一次。
+pub(super) struct Retry {
+    pub(super) key: Id,
+    pub(super) epoch: u64,
+    pub(super) blob: String,
+    /// 已经失败过几次（第一次装也算一次）
+    failures: usize,
+    /// 下一次重试到点的时刻
+    due: Instant,
+    /// 退避间隔：产品值是 [`RETRY_DELAYS`]，测试里换成 0
+    delays: [Duration; 3],
 }
 
 fn lost_text(cur: u64) -> String {
@@ -60,6 +102,44 @@ impl Lost {
         let first = !self.told;
         self.told = true;
         first.then(|| lost_text(cur))
+    }
+
+    /// 相邻代装不上：先不确认，排一次退避重试。
+    pub(super) fn defer(&mut self, key: Id, epoch: u64, blob: String) {
+        self.retry = Some(Retry {
+            key,
+            epoch,
+            blob,
+            failures: 1,
+            due: Instant::now() + self.delays[0],
+            delays: self.delays,
+        });
+    }
+
+    /// 下一次重试到点的时刻；没有待重试的就是 `None`。主循环据此决定到点之前不再向中继要
+    /// 下一条：没确认的那条还在队头，再要只会被立刻重投，退避就白等了。
+    pub(super) fn due(&self) -> Option<Instant> {
+        self.retry.as_ref().map(|r| r.due)
+    }
+
+    /// 取走到点的那一条；还没到点就留在原地等。
+    pub(super) fn take(&mut self) -> Option<Retry> {
+        if self.retry.as_ref()?.due > Instant::now() {
+            return None;
+        }
+        self.retry.take()
+    }
+
+    /// 重试又装不上：还欠着退避就排下一次（返回 `None`，仍然不确认）；三次退避都试过了就
+    /// 返回这一条，由调用方按空洞处理（确认 + 只报一次「读不到」）。
+    pub(super) fn failed(&mut self, mut retry: Retry) -> Option<Id> {
+        if retry.failures < retry.delays.len() {
+            retry.due = Instant::now() + retry.delays[retry.failures];
+            retry.failures += 1;
+            self.retry = Some(retry);
+            return None;
+        }
+        Some(retry.key)
     }
 }
 

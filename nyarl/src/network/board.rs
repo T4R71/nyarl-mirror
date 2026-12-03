@@ -12,17 +12,23 @@ pub(crate) fn saved_address(id: &str) -> Result<String> {
 #[cfg(target_os = "android")]
 pub(crate) use durable::configure as configure_rooms;
 pub(crate) fn address_for_invite(s: &str) -> Result<String> {
-    durable::invite_address(s).map_err(|_| {
-        if admission::Invite::decode(s).is_ok() {
-            "这是旧版临时群的邀请码，请群主创建新版房间并重新邀请。".into()
-        } else {
-            "邀请码无效，请粘贴完整内容。".into()
+    durable::invite_address(s).map_err(|e| match e {
+        // 旧格式自带的提示要原样透出：说成「粘贴不完整」会把用户引向错误的操作。
+        durable::InviteFault::Old => durable::OLD_INVITE.into(),
+        durable::InviteFault::Broken(_) => {
+            if admission::Invite::decode(s).is_ok() {
+                "这是旧版临时群的邀请码，请群主创建新版房间并重新邀请。".into()
+            } else {
+                "邀请码无效，请粘贴完整内容。".into()
+            }
         }
     })
 }
 mod attachment;
 pub(crate) use attachment::{Attachment, FILE_LIMIT};
 mod group;
+/// 分档阈值与「房间空间不足」的判据：GUI、CLI、拉取通道共用一处数字。
+pub(crate) mod limits;
 mod terminal;
 pub(crate) use group::MAX_TEXT;
 #[cfg(not(target_os = "android"))]
@@ -695,5 +701,35 @@ mod tests {
             .await
             .is_ok());
         assert_eq!(head[0], DATA);
+    }
+
+    /// kind 6（无时效的旧耐久群邀请码）要给出「重新生成」的具体提示，
+    /// 不能被兜底成「邀请码无效，请粘贴完整内容」。
+    #[test]
+    fn old_durable_invite_tells_the_owner_to_regenerate_it() {
+        let mut payload = vec![0u8; 64];
+        payload.push(64);
+        payload.extend_from_slice("41".repeat(32).as_bytes());
+        payload.extend_from_slice(b"localhost:9000");
+        let code = admission::wrap_invite(6, &payload).unwrap();
+        assert_eq!(
+            address_for_invite(&code).unwrap_err().to_string(),
+            "这是旧版邀请码（没有时效），请让房主用新版重新生成"
+        );
+    }
+
+    /// kind 5（room5 临时群的邀请码）维持原文案：它不是损坏，只是走错了入口。
+    #[test]
+    fn legacy_live_invite_keeps_its_own_message() {
+        let mut payload = vec![64u8];
+        payload.extend_from_slice("41".repeat(32).as_bytes());
+        payload.extend_from_slice(&[2u8; 32]);
+        payload.extend_from_slice(&[3u8; 32]);
+        payload.extend_from_slice(b"localhost:9000");
+        let code = admission::wrap_invite(5, &payload).unwrap();
+        assert_eq!(
+            address_for_invite(&code).unwrap_err().to_string(),
+            "这是旧版临时群的邀请码，请群主创建新版房间并重新邀请。"
+        );
     }
 }

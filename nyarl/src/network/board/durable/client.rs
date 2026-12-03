@@ -14,11 +14,19 @@ use std::{
     sync::Arc,
 };
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 mod disk;
 mod gap;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+use super::stats::{self, Phase};
 pub(in crate::network::board::durable) use disk::Disk;
 use gap::Lost;
+
+/// 一次启动最多撤回几张上次留下的卡片：每一条都是一次中继往返，账上正常就一两张。
+const STALE_PER_START: usize = 16;
 
 #[derive(Debug)]
 struct Denied(String);
@@ -124,6 +132,8 @@ enum Event {
     Ack(Result<()>),
     Input(Option<Input>),
     Pull(Option<PullEvent>),
+    /// 装代退避到点：把那一代再装一次（不发网络请求，包就在内存里）
+    Retry,
 }
 struct Chat<'a, F: FnMut(Ev)> {
     d: Disk,
@@ -150,6 +160,8 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
             accept(&self.d, Command::Ack { key }).await?;
             self.d.ack = None;
             self.store.save(&self.d)?;
+            #[cfg(test)]
+            stats::bump(Phase::Ack);
         }
         Ok(())
     }
@@ -199,21 +211,16 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
                         self.d.chain,
                         self.d.joining.as_ref().map(|j| &j.keys),
                     );
-                    let (state, owner, chain) = match installed {
+                    let installed = match installed {
                         Ok(installed) => installed,
-                        // 相邻代却装不上（链密钥对不上、包已损坏）：同样只降级、不断连
-                        Err(e) => return self.hole(key, Some(e.to_string())),
+                        // 相邻代却装不上（链密钥对不上、包已损坏）：这一代只有这一条副本，
+                        // 先不确认、退避重试几次（见 gap.rs 的 Retry），仍装不上才降级。
+                        Err(_) => {
+                            self.lost.defer(key, epoch, blob);
+                            return Ok(());
+                        }
                     };
-                    let d = &mut self.d;
-                    d.owner = Some(owner);
-                    d.chain = chain;
-                    d.epoch = Some(state);
-                    d.joining = None;
-                    d.ack = Some(key);
-                    self.store.save(d)?;
-                    (self.emit)(d.ready());
-                    // 成员变更之后房主补发一次本代的 op 1（幂等，设计 §4.4）
-                    self.announce_room_key().await;
+                    self.adopt(key, installed).await?;
                 } else {
                     let payload = match self.d.deliver(&self.store, epoch, &blob) {
                         Ok(Some(payload)) => payload,
@@ -294,6 +301,47 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
             _ => return Err("无法识别中继投递".into()),
         }
         Ok(())
+    }
+    /// 装上了一代成员更新包：换上新代次并确认掉这一条（正常路径与退避重试共用）。
+    async fn adopt(&mut self, key: Id, installed: (Epoch, Public, [u8; 32])) -> Result<()> {
+        let (state, owner, chain) = installed;
+        let d = &mut self.d;
+        d.owner = Some(owner);
+        d.chain = chain;
+        d.epoch = Some(state);
+        d.joining = None;
+        d.ack = Some(key);
+        self.store.save(d)?;
+        (self.emit)(d.ready());
+        // 成员变更之后房主补发一次本代的 op 1（幂等，设计 §4.4）
+        self.announce_room_key().await;
+        Ok(())
+    }
+    /// 下一次装代重试到点的时刻：到点之前主循环不再向中继要下一条。
+    fn retry_due(&self) -> Option<Instant> {
+        self.lost.due()
+    }
+    /// 到点再装一次那一代：装上了照常往下走；仍装不上就再排一次退避，三次都用尽才按空洞
+    /// 处理（确认掉、只报一次「读不到」），免得一直堵着后面的消息。
+    async fn retry_install(&mut self) -> Result<()> {
+        let Some(retry) = self.lost.take() else {
+            return Ok(());
+        };
+        let installed = cipher::install(
+            &self.d.room,
+            &self.d.who,
+            retry.epoch,
+            &retry.blob,
+            self.d.chain,
+            self.d.joining.as_ref().map(|j| &j.keys),
+        );
+        match installed {
+            Ok(installed) => self.adopt(retry.key, installed).await,
+            Err(e) => match self.lost.failed(retry) {
+                Some(key) => self.hole(key, Some(e.to_string())),
+                None => Ok(()),
+            },
+        }
     }
     /// 把拉取通道的事件翻成界面文本：`BoardEvent` 加新变体会让 `src/ui/gui/board.rs` 的
     /// 穷尽 match 编译不过（该文件不在本次可改范围），所以走既有的 Info/Problem。
@@ -416,6 +464,33 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
             Err(e) => (self.emit)(Ev::Problem(e.to_string())),
         }
     }
+    /// 上次退出留下的卡片：本机的种子表已经不在了，中继上那张卡却还能活 24 h。
+    /// 启动时逐条撤回 —— 宁可让报价消失，也不让用户看到一张点了也拉不动的卡。
+    /// 一次启动最多撤 [`STALE_PER_START`] 张：每条都是一次中继往返，账上正常就一两张。
+    async fn withdraw_stale_cards(&mut self) {
+        for (cid, name) in self.pulls.stale_cards().into_iter().take(STALE_PER_START) {
+            let bytes = match self.pulls.withdrawal(&cid) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    (self.emit)(Ev::Problem(format!("旧卡片记账有误，已舍弃：{error}")));
+                    self.pulls.forgot(&cid);
+                    continue;
+                }
+            };
+            if let Err(error) = self.commit("", &bytes).await {
+                (self.emit)(Ev::Problem(format!(
+                    "撤回上次留下的卡片失败，下次启动再试：{error}"
+                )));
+                return;
+            }
+            self.pulls.forgot(&cid);
+            (self.emit)(Ev::Info(format!(
+                "已撤回上次留下的卡片 {name}（{}…）：本机重启后不再供种",
+                super::pull_client::short_cid(&cid)
+            )));
+        }
+    }
+
     /// 房主补发本代的 op 1：同一把 key、新 nonce（绕开中继按内容去重，设计 §4.4）
     async fn announce_room_key(&mut self) {
         if let Err(e) = self.publish_room_key().await {
@@ -468,6 +543,8 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
     async fn publish(&mut self, epoch: u64, blob: String) -> Result<()> {
         // Reserve the MLS sender generation on disk before its ciphertext can reach the relay.
         self.store.save(&self.d)?;
+        #[cfg(test)]
+        stats::bump(Phase::Send);
         let cmd = Command::Post { epoch, blob };
         if let Err(err) = accept(&self.d, cmd.clone()).await {
             if err.is::<Denied>() {
@@ -487,6 +564,8 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
                     self.shown = None;
                     self.d.ack = Some(key);
                     self.store.save(&self.d)?;
+                    #[cfg(test)]
+                    stats::bump(Phase::Display);
                 }
                 return Ok(true);
             }
@@ -549,7 +628,7 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
                 return Ok(true);
             }
             Input::Terminal(s) if s.starts_with('/') => {
-                (self.emit)(Ev::Info("/invite /file 路径(≤8MiB) /send 大文件路径(≤128MiB) /save 新路径 /incoming /cards /offer 路径 /pull CID /drop CID /members /kick 设备 /quit 关闭 /leave 退出群组".into()));
+                (self.emit)(Ev::Info("/invite /file 路径(≤8MiB) /send 大文件路径(≤128MiB，更大请用 /offer) /save 新路径 /incoming /cards /offer 路径(种子直传，≤64GiB) /pull CID /drop CID /members /kick 设备 /quit 关闭 /leave 退出群组".into()));
                 return Ok(true);
             }
             Input::Terminal(s) => Input::Say(s),
@@ -573,12 +652,8 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
         let d = &mut self.d;
         match action {
             Input::Invite => {
-                let invite = Invitation {
-                    room: d.room.clone(),
-                    address: d.address.clone(),
-                    pin: d.pin.clone(),
-                    secret: nonce(),
-                };
+                let invite =
+                    Invitation::issue(d.room.clone(), d.address.clone(), d.pin.clone(), nonce());
                 let tag = invite.tag();
                 let a = d.admin.as_mut().ok_or("只有群主能邀请")?;
                 a.tickets.retain(|_, (_, end)| *end > now());
@@ -586,7 +661,10 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
                     return Err("待使用的邀请码过多".into());
                 }
                 let code = invite.encode()?;
-                a.tickets.insert(tag.clone(), (invite, now() + 600));
+                // 本地 until 与码里声明的时效取同一个值（默认 24 小时），
+                // 界面剩余时间与中继的判定不会差一截；钳制已在码里做过。
+                let until = invite.created_at.saturating_add(u64::from(invite.ttl()));
+                a.tickets.insert(tag.clone(), (invite, until));
                 self.store.save(d)?;
                 accept(d, Command::Ticket { tag }).await?;
                 (self.emit)(Ev::Invite(code));
@@ -658,6 +736,7 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
                     path.display()
                 ))
             }
+            Notice::Fallback { name, size } => Ev::SeedFallback { name, size },
             Notice::Problem(text) => Ev::Problem(text),
         };
         (self.emit)(event);
@@ -765,6 +844,8 @@ pub(in crate::network::board) async fn session(
     };
     // 房主在会话开始时补发一次本代的 op 1（幂等，设计 §4.4）
     c.announce_room_key().await;
+    // 上一进程报出去的卡片：本机已经不在供种，启动时撤回
+    c.withdraw_stale_cards().await;
     let mut backoff = 1;
     // 拉取通道的事件通道是否还值得轮询（只在对端那次发送端被释放时翻转）
     let mut pulls_open = true;
@@ -784,6 +865,9 @@ pub(in crate::network::board) async fn session(
             Event::Input(input.recv().await)
         } else if let Some(a) = c.deferred.pop_front() {
             Event::Input(Some(a))
+        } else if let Some(at) = c.retry_due() {
+            // 装代退避期间不再向中继要下一条：没确认的那一条还在队头，再要只会立刻重投
+            tokio::select! {_=tokio::time::sleep_until(at)=>Event::Retry,a=input.recv()=>Event::Input(a),p=c.pulls_inbox.recv(),if pulls_open=>Event::Pull(p)}
         } else {
             let next = c
                 .skip
@@ -795,6 +879,7 @@ pub(in crate::network::board) async fn session(
             Event::Pull(Some(event)) => c.pull_event(event),
             // 发送端与 Chat 同生共死；真收到 None 就不再把这一支投进 select，免得空转
             Event::Pull(None) => pulls_open = false,
+            Event::Retry => c.retry_install().await?,
             Event::Input(None) => return Ok(()),
             Event::Input(Some(a)) => match c.input(a, &mut input).await {
                 Ok(true) => {}

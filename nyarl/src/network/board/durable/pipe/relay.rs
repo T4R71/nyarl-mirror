@@ -47,10 +47,16 @@ const MEMBER_PIPES: u8 = 4;
 /// 单成员同时挂起的等待连接上限。
 const MEMBER_WAITING: u8 = 8;
 /// 单次传输 64 GiB、单房累计 64 GiB。64 GiB 就是卡片能表达的最大体积（pipe.rs 的
-/// `MAX_CHUNKS` x `CHUNK_1M`），两处必须一致，否则合法卡片会在中继这里必然 ABORT_FRAME。
+/// `MAX_CHUNKS` x `CHUNK_1M`）。
+///
+/// 前者比卡片上限多留 `FRAME_SLACK`：它数的是**转发字节**（每片带着明文头、AEAD 标签与
+/// 帧头，还有清单段），64 GiB 的有效载荷按 1 MiB 一片算光封装就多出几 MiB。不留余量，
+/// 恰好 64 GiB 的合法卡片会在快收尾时被这里 ABORT。后者仍是口径上的单房 24 h 预算。
 /// 计数只增不落盘：中继重启即清零（设计 §4.4）。
-const MAX_TRANSFER_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+const MAX_TRANSFER_BYTES: u64 = 64 * 1024 * 1024 * 1024 + FRAME_SLACK;
 const MAX_ROOM_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+/// 64 GiB 有效载荷的封装开销上限：65536 片 x ~80 字节 + 2 MiB 清单，实测不到 8 MiB。
+const FRAME_SLACK: u64 = 256 * 1024 * 1024;
 /// 挂起项与在跑项的超时（秒）：挂起复用 board.rs 的 LIMIT 语义，在跑项按 §4.2 的 120 s。
 const PAIR_TTL_SECS: u64 = 30;
 const IDLE_SECS: u64 = 120;

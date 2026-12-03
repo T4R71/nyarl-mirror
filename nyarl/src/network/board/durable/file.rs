@@ -11,7 +11,7 @@ pub(super) const KIND_CHUNK: u8 = 2;
 pub(super) const VERSION: u8 = 1;
 /// 片大小固定 4 MiB：128 MiB = 32 片 + 1 header = 33 帧
 pub(super) const CHUNK_SIZE: u32 = 4 * 1024 * 1024;
-pub(super) const MAX_TOTAL: u64 = 128 * 1024 * 1024;
+pub(super) const MAX_TOTAL: u64 = super::super::limits::CHUNKED;
 pub(super) const MAX_CHUNKS: u32 = 1024;
 pub(super) const MIN_CHUNK: u32 = 128 * 1024;
 pub(super) const XFER_LEN: usize = 16;

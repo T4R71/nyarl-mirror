@@ -234,11 +234,11 @@ fn recyclable_only_when_no_confirmed_member_and_idle_an_hour() {
         touched: t,
     };
     // 刚建的壳：还没静置满 1 小时，不收。
-    assert!(!recyclable(&base, t));
+    assert!(!recyclable(&base, t, DEFAULT_RETENTION));
     // 静置满 1 小时的壳：收。
     let mut idle = base.clone();
     idle.touched = t - RECYCLE_IDLE - 1;
-    assert!(recyclable(&idle, t));
+    assert!(recyclable(&idle, t, DEFAULT_RETENTION));
     // 有未过期票据：不收。
     let mut live_ticket = idle.clone();
     live_ticket.tickets.insert(
@@ -248,7 +248,7 @@ fn recyclable_only_when_no_confirmed_member_and_idle_an_hour() {
             claim: None,
         },
     );
-    assert!(!recyclable(&live_ticket, t));
+    assert!(!recyclable(&live_ticket, t, DEFAULT_RETENTION));
     // 票据已过期：又算空壳，收。
     let mut expired = idle.clone();
     expired.tickets.insert(
@@ -258,12 +258,12 @@ fn recyclable_only_when_no_confirmed_member_and_idle_an_hour() {
             claim: None,
         },
     );
-    assert!(recyclable(&expired, t));
+    assert!(recyclable(&expired, t, DEFAULT_RETENTION));
     // 有已确认成员（入群、推进到 epoch 1）：不收。
     let mut joined = idle.clone();
     joined.epoch = 1;
     joined.members.insert("c".repeat(64));
-    assert!(!recyclable(&joined, t));
+    assert!(!recyclable(&joined, t, DEFAULT_RETENTION));
     // 队列里还有未确认的投递：不收。
     let mut queued = idle.clone();
     queued.queue.push(Item {
@@ -273,12 +273,13 @@ fn recyclable_only_when_no_confirmed_member_and_idle_an_hour() {
         until: t + 600,
         bytes: 8,
         waiting: ["c".repeat(64)].into(),
+        created: Some(t),
     });
-    assert!(!recyclable(&queued, t));
+    assert!(!recyclable(&queued, t, DEFAULT_RETENTION));
     // epoch 仍是 0，但名册里多了人：照样不收（只认「没有已确认成员」，不认代数）。
     let mut other_member = idle.clone();
     other_member.members.insert("c".repeat(64));
-    assert!(!recyclable(&other_member, t));
+    assert!(!recyclable(&other_member, t, DEFAULT_RETENTION));
 }
 
 /// H13：正常空闲（等待者少）不得被驱逐，正常用户不会看到任何连接关闭。
@@ -325,7 +326,7 @@ fn control_items_expire_on_sweep_and_normal_messages_survive() {
     let (dir, hub) = open();
     let (owner, public, room) = create(&hub);
     let joined = admit(&hub, &owner, &public, &room);
-    // 一次轮换给两位成员各留一条成员更新包，期限是 CONTROL_TTL 而不是 DAY
+    // 一次轮换给两位成员各留一条成员更新包，期限是 CONTROL_TTL 而不是保留期
     let control: Vec<Id> = {
         let all = hub.rooms.lock();
         let queue = &all.get(&room).unwrap().room.queue;
@@ -344,7 +345,7 @@ fn control_items_expire_on_sweep_and_normal_messages_survive() {
             .map(|i| i.key.clone())
             .collect()
     };
-    // 房主再投一条普通消息：它按 DAY 保留
+    // 房主再投一条普通消息：它按保留期保留
     hub.change(&request(
         &room,
         &public.ed,
@@ -402,6 +403,7 @@ fn control_items_are_capped_and_never_crowd_out_normal_messages() {
         until: t + DAY,
         bytes: 8,
         waiting: [member.clone()].into(),
+        created: Some(t),
     };
     let mut room = Room {
         owner: owner.clone(),
@@ -422,10 +424,11 @@ fn control_items_are_capped_and_never_crowd_out_normal_messages() {
             until: t + CONTROL_TTL,
             bytes: 8,
             waiting: [member.clone()].into(),
+            created: Some(t),
         });
     }
     room.queue.push(normal("0".repeat(64)));
-    room.prune(t);
+    room.prune(t, DEFAULT_RETENTION);
     let kept: Vec<Id> = room
         .queue
         .iter()
@@ -439,8 +442,446 @@ fn control_items_are_capped_and_never_crowd_out_normal_messages() {
         "上限只针对 control 包，普通消息不动"
     );
     assert!(room.queue.iter().any(|i| i.key == "0".repeat(64)));
-    // 到点之后 control 包全清，普通消息（DAY）一条不少
-    room.prune(t + CONTROL_TTL + 1);
+    // 到点之后 control 包全清，普通消息（保留期）一条不少
+    room.prune(t + CONTROL_TTL + 1, DEFAULT_RETENTION);
     assert!(room.queue.iter().all(|i| !i.control), "到点必须清干净");
     assert_eq!(room.queue.len(), 2, "两条普通消息都还在");
+}
+
+/// 投一条普通消息，返回它在中继上的 key（内容寻址 = 密文的摘要）。
+fn post(hub: &Hub, room: &str, who: &str, data: &[u8]) -> Id {
+    let blob = enc(data);
+    let reply = hub
+        .change(&request(
+            room,
+            who,
+            Command::Post {
+                epoch: 1,
+                blob: blob.clone(),
+            },
+        ))
+        .unwrap();
+    assert!(matches!(reply, Reply::Ok));
+    id(blob.as_bytes())
+}
+/// 把一条投递的出生时刻往前拨 `secs` 秒。到期时间每轮按出生时刻现算，所以只动 `created`。
+fn age(hub: &Hub, room: &str, key: &str, secs: u64) {
+    let mut all = hub.rooms.lock();
+    let item = all
+        .get_mut(room)
+        .expect("房间不存在")
+        .room
+        .queue
+        .iter_mut()
+        .find(|i| &i.key == key)
+        .expect("投递不存在");
+    let born = item.born().saturating_sub(secs);
+    item.created = Some(born);
+}
+/// 队列里现有的 key，按队列顺序。
+fn queued_keys(hub: &Hub, room: &str) -> Vec<Id> {
+    let all = hub.rooms.lock();
+    all.get(room)
+        .expect("房间不存在")
+        .room
+        .queue
+        .iter()
+        .map(|i| i.key.clone())
+        .collect()
+}
+/// 房间目录里的文件名（排序，含 `state`）。
+fn listing(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// 保留期来自 quota.json 的 `retention_hours`：缺省 24 小时；写了 0、负数、字符串、超过一年
+/// 都回落缺省。两项互不牵连：retention_hours 写坏不带坏 total_bytes。
+#[test]
+fn retention_hours_comes_from_the_quota_file_and_falls_back_when_invalid() {
+    let open_with = |text: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("quota.json"), text).unwrap();
+        let hub = Hub::open(dir.path().to_path_buf()).unwrap();
+        (dir, hub.total, hub.retention)
+    };
+    let (_d, total, retention) = open_with(r#"{"total_bytes": 4096, "retention_hours": 5}"#);
+    assert_eq!((total, retention), (4096, 5 * 3600));
+    // 只写了 total_bytes 的老文件：保留期取缺省，升级不要求改配置。
+    for text in [
+        r#"{"total_bytes": 4096}"#,
+        r#"{"total_bytes": 4096, "retention_hours": 0}"#,
+        r#"{"total_bytes": 4096, "retention_hours": -1}"#,
+        r#"{"total_bytes": 4096, "retention_hours": "24"}"#,
+        r#"{"total_bytes": 4096, "retention_hours": 8761}"#,
+    ] {
+        let (_d, total, retention) = open_with(text);
+        assert_eq!(
+            total, 4096,
+            "{text}：total_bytes 不该被 retention_hours 带坏"
+        );
+        assert_eq!(retention, DEFAULT_RETENTION, "{text}：应当回落 24 小时");
+    }
+    // 整份解析不了：两项都按缺省。
+    let (_d, total, retention) = open_with("not json");
+    assert_eq!((total, retention), (DEFAULT_TOTAL_BYTES, DEFAULT_RETENTION));
+}
+
+/// 保留期边界：差一秒到期留着，刚好到期（`until == now`）就删。期限按「出生时刻 + 当前
+/// 保留期」现算，所以保留期改长能把既有消息救回来、改短会提前删掉。
+#[test]
+fn a_message_cell_expires_exactly_at_the_retention_edge() {
+    let t = 1_000_000;
+    let owner = "a".repeat(64);
+    let room = |created: u64| Room {
+        owner: owner.clone(),
+        epoch: 1,
+        last: String::new(),
+        members: [owner.clone(), "b".repeat(64)].into(),
+        departed: Default::default(),
+        tickets: Default::default(),
+        queue: vec![Item {
+            key: "c".repeat(64),
+            epoch: 1,
+            control: false,
+            until: created + DAY,
+            bytes: 8,
+            waiting: ["b".repeat(64)].into(),
+            created: Some(created),
+        }],
+        seen: Default::default(),
+        touched: t,
+    };
+    let mut not_yet = room(t);
+    not_yet.prune(t + DEFAULT_RETENTION - 1, DEFAULT_RETENTION);
+    assert_eq!(not_yet.queue.len(), 1, "差一秒到期不该删");
+    let mut edge = room(t);
+    edge.prune(t + DEFAULT_RETENTION, DEFAULT_RETENTION);
+    assert!(edge.queue.is_empty(), "刚好到期必须删掉");
+    let mut longer = room(t);
+    longer.prune(t + DEFAULT_RETENTION + 1, DEFAULT_RETENTION * 2);
+    assert_eq!(longer.queue.len(), 1, "保留期改长之后既有消息还能读到");
+    let mut shorter = room(t);
+    shorter.prune(t + DEFAULT_RETENTION / 2, DEFAULT_RETENTION / 2);
+    assert!(shorter.queue.is_empty(), "保留期改短之后按新的算");
+}
+
+/// 到期的 cell 连同自己的文件块一起删；没到期的 cell 的块一条不少。
+#[test]
+fn an_expired_cell_takes_only_its_own_file_block_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("quota.json"),
+        br#"{"total_bytes": 1048576, "retention_hours": 2}"#,
+    )
+    .unwrap();
+    let hub = Hub::open(dir.path().to_path_buf()).unwrap();
+    assert_eq!(hub.retention, 2 * 3600);
+    let (owner, public, room) = create(&hub);
+    let _joined = admit(&hub, &owner, &public, &room);
+    let old = post(&hub, &room, &public.ed, b"old");
+    let fresh = post(&hub, &room, &public.ed, b"fresh");
+    let at = dir.path().join(&room);
+    assert!(at.join(&old).exists() && at.join(&fresh).exists());
+    age(&hub, &room, &old, hub.retention - 60);
+    hub.sweep().unwrap();
+    assert!(at.join(&old).exists(), "还差 60 秒到期的 cell 不该被删");
+    age(&hub, &room, &old, 60);
+    hub.sweep().unwrap();
+    assert!(!at.join(&old).exists(), "到期的 cell 的文件块应当一起删掉");
+    assert!(at.join(&fresh).exists(), "另一条 cell 的文件块不该被牵连");
+    let left = queued_keys(&hub, &room);
+    assert!(!left.contains(&old), "到期的 cell 不该再留在队列里");
+    assert!(left.contains(&fresh), "没到期的 cell 必须留着");
+}
+
+/// 同一个文件块被两条 cell 引用（内容寻址下同一条密文被重投）：一条到期时块必须留着，
+/// 否则另一条 cell 永远读不到内容、队列会一直停在它上面；最后一条引用没了块才删。
+#[test]
+fn a_blob_still_referenced_by_a_live_cell_is_never_deleted() {
+    let (dir, hub) = open();
+    let (owner, public, room) = create(&hub);
+    let _joined = admit(&hub, &owner, &public, &room);
+    let key = post(&hub, &room, &public.ed, b"same ciphertext");
+    // 队列里再挂一条同 key 的引用（`Post` 会按内容去重，所以这里直接把第二条塞进去）。
+    {
+        let mut all = hub.rooms.lock();
+        let stored = all.get_mut(&room).unwrap();
+        let mut dup = stored.room.queue.last().unwrap().clone();
+        dup.created = Some(now());
+        stored.room.queue.push(dup);
+    }
+    let at = dir.path().join(&room);
+    assert!(at.join(&key).exists());
+    age(&hub, &room, &key, DEFAULT_RETENTION + 60);
+    hub.sweep().unwrap();
+    assert!(at.join(&key).exists(), "还被另一条 cell 引用的文件块不能删");
+    assert_eq!(
+        queued_keys(&hub, &room)
+            .iter()
+            .filter(|other| **other == key)
+            .count(),
+        1,
+        "只该删掉到期的那一条引用"
+    );
+    age(&hub, &room, &key, DEFAULT_RETENTION + 60);
+    hub.sweep().unwrap();
+    assert!(!at.join(&key).exists(), "最后一条引用没了，块才跟着删");
+    assert!(queued_keys(&hub, &room).iter().all(|other| *other != key));
+}
+
+/// 保留期不碰 control 帧：出生在 100 小时前、却还没到自己写入时定下的 CONTROL_TTL 的成员
+/// 更新包照旧留着（文件和队列都在）；同样岁数的普通消息按保留期删掉。
+#[test]
+fn the_retention_window_never_expires_control_frames() {
+    let (dir, hub) = open();
+    let (owner, public, room) = create(&hub);
+    let _joined = admit(&hub, &owner, &public, &room);
+    let normal = post(&hub, &room, &public.ed, b"normal");
+    {
+        let mut all = hub.rooms.lock();
+        let old = now() - 100 * 3600;
+        for item in &mut all.get_mut(&room).unwrap().room.queue {
+            item.created = Some(old);
+        }
+    }
+    hub.sweep().unwrap();
+    let left = queued_keys(&hub, &room);
+    assert!(!left.contains(&normal), "同样岁数的普通消息按保留期该删");
+    assert_eq!(left.len(), 2, "两条成员更新包都得留着");
+    let at = dir.path().join(&room);
+    let all = hub.rooms.lock();
+    for item in &all.get(&room).unwrap().room.queue {
+        assert!(item.control, "剩下的必须都是 control 包");
+        assert!(item.until > now(), "期限仍按 CONTROL_TTL 走，不叠加保留期");
+        assert!(at.join(&item.key).exists(), "control 包的文件块也得留着");
+    }
+}
+
+/// 升级路径：老状态文件里没有 `created`，按 `until - DAY` 反推出出生时刻。既有投递一件都不能
+/// 在升级后的第一轮 sweep 里被清掉（老规则下它们都还不到 24 小时，反推出来的年龄必然小于
+/// 24 小时，也就是还没到缺省保留期），保留期从它们的真实出生时刻开始算。
+#[test]
+fn a_state_file_without_created_is_read_as_until_minus_a_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let room = "a".repeat(64);
+    let member = "b".repeat(64);
+    let key = "c".repeat(64);
+    let until = now() + 3600;
+    // 老版本写下的 state：`Item` 里没有 `created` 这一项。
+    let legacy = format!(
+        r#"{{"owner":"{room}","epoch":1,"last":"","members":["{room}","{member}"],"departed":[],"tickets":{{}},"queue":[{{"key":"{key}","epoch":1,"control":false,"until":{until},"bytes":4,"waiting":["{member}"]}}],"seen":{{}},"touched":{}}}"#,
+        now()
+    );
+    let at = root.join(&room);
+    fs::create_dir_all(&at).unwrap();
+    fs::write(at.join("state"), legacy).unwrap();
+    fs::write(at.join(&key), b"blob").unwrap();
+    let hub = Hub::open(root).unwrap();
+    assert_eq!(
+        queued_keys(&hub, &room),
+        vec![key.clone()],
+        "升级不该清掉既有投递"
+    );
+    assert!(at.join(&key).exists(), "对应的文件块也得留着");
+    let all = hub.rooms.lock();
+    let item = &all.get(&room).unwrap().room.queue[0];
+    assert_eq!(item.born(), until - DAY, "出生时刻按 until - DAY 反推");
+    assert_eq!(
+        item.until,
+        until - DAY + DEFAULT_RETENTION,
+        "期限按当前保留期重算"
+    );
+}
+
+/// 重启后 sweep 幂等：装载时那一轮 sweep 与之后的每一轮都不再改变磁盘；`state` 一个字都不变。
+#[test]
+fn the_retention_sweep_is_idempotent_across_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let hub = Hub::open(root.clone()).unwrap();
+    let (owner, public, room) = create(&hub);
+    let _joined = admit(&hub, &owner, &public, &room);
+    let old = post(&hub, &room, &public.ed, b"old");
+    let fresh = post(&hub, &room, &public.ed, b"fresh");
+    age(&hub, &room, &old, DEFAULT_RETENTION + 60);
+    hub.sweep().unwrap();
+    let at = root.join(&room);
+    let first = listing(&at);
+    let state = fs::read(at.join("state")).unwrap();
+    assert!(!at.join(&old).exists() && at.join(&fresh).exists());
+    drop(hub);
+    // 重启：装载末尾自带一轮 sweep，到期的那条不能复活，也不能多删。
+    let hub = Hub::open(root.clone()).unwrap();
+    assert_eq!(listing(&at), first, "重启后的 sweep 不该再删任何东西");
+    assert_eq!(
+        fs::read(at.join("state")).unwrap(),
+        state,
+        "状态文件也不该被改写"
+    );
+    hub.sweep().unwrap();
+    assert_eq!(listing(&at), first, "再扫一轮仍然幂等");
+    assert_eq!(queued_keys(&hub, &room).contains(&fresh), true);
+}
+
+/// 退群（departed）之后被重新邀请的设备：`add` 分支必须把退群标记清掉。不写的话它永远被判成
+/// 不活跃——投递一条都轮不到它，每次长轮询只收到 `Reply::Removed`，重新入群等于没入。
+#[test]
+fn a_reinvited_device_stops_being_departed_and_receives_messages() {
+    let (_dir, hub) = open();
+    let (owner, public, room) = create(&hub);
+    // 第一位成员：邀请 → 申请 → 轮换到 epoch 1。成员链留在手里，重新邀请时还要再轮换一次。
+    let joiner = cipher::Keys::new();
+    let joined = joiner.public();
+    let mut members: BTreeMap<Id, cipher::Member> = [
+        (
+            public.ed.clone(),
+            cipher::Member {
+                author: public.clone(),
+                chain: nonce(),
+            },
+        ),
+        (
+            joined.ed.clone(),
+            cipher::Member {
+                author: joined.clone(),
+                chain: nonce(),
+            },
+        ),
+    ]
+    .into();
+    let first = hex::encode(nonce());
+    hub.change(&request(
+        &room,
+        &public.ed,
+        Command::Ticket { tag: first.clone() },
+    ))
+    .unwrap();
+    let reply = hub
+        .change(&request(
+            &room,
+            &joined.ed,
+            Command::Join {
+                tag: first.clone(),
+                request: "申请".into(),
+            },
+        ))
+        .unwrap();
+    assert!(matches!(reply, Reply::Ok));
+    let packets = cipher::rotate(&owner, 1, &mut members, None).unwrap();
+    let reply = hub
+        .change(&request(
+            &room,
+            &public.ed,
+            Command::Rotate {
+                previous: 0,
+                token: hex::encode(nonce()),
+                add: Some((first, joined.ed.clone())),
+                remove: None,
+                packets,
+            },
+        ))
+        .unwrap();
+    assert!(matches!(reply, Reply::Ok));
+    // 退群：这台设备被标成不活跃
+    let reply = hub
+        .change(&request(&room, &joined.ed, Command::Depart))
+        .unwrap();
+    assert!(matches!(reply, Reply::Ok));
+    assert!(hub
+        .rooms
+        .lock()
+        .get(&room)
+        .unwrap()
+        .room
+        .departed
+        .contains(&joined.ed));
+    // 重新邀请同一台设备（who 不变）：房主开票、设备申请、房主放行
+    let again = hex::encode(nonce());
+    hub.change(&request(
+        &room,
+        &public.ed,
+        Command::Ticket { tag: again.clone() },
+    ))
+    .unwrap();
+    let reply = hub
+        .change(&request(
+            &room,
+            &joined.ed,
+            Command::Join {
+                tag: again.clone(),
+                request: "申请".into(),
+            },
+        ))
+        .unwrap();
+    assert!(matches!(reply, Reply::Ok), "退群之后重新申请应当被收下");
+    let packets = cipher::rotate(&owner, 2, &mut members, None).unwrap();
+    let reply = hub
+        .change(&request(
+            &room,
+            &public.ed,
+            Command::Rotate {
+                previous: 1,
+                token: hex::encode(nonce()),
+                add: Some((again, joined.ed.clone())),
+                remove: None,
+                packets,
+            },
+        ))
+        .unwrap();
+    assert!(matches!(reply, Reply::Ok), "退过群的设备重名加入应当放行");
+    assert!(
+        !hub.rooms
+            .lock()
+            .get(&room)
+            .unwrap()
+            .room
+            .departed
+            .contains(&joined.ed),
+        "重新邀请之后退群标记必须清掉"
+    );
+    // 房主投一条消息：重新入群的设备照旧能收到，而不是 Removed
+    let blob = enc(b"welcome back");
+    hub.change(&request(
+        &room,
+        &public.ed,
+        Command::Post {
+            epoch: 2,
+            blob: blob.clone(),
+        },
+    ))
+    .unwrap();
+    let want = id(blob.as_bytes());
+    for _ in 0..8 {
+        let (reply, _changed) = hub
+            .peek(&request(&room, &joined.ed, Command::Next))
+            .unwrap();
+        match reply.expect("重新入群的设备应当还能收到投递") {
+            // 两次轮换留下的成员更新包都在队列里：确认掉，接着往下取
+            Reply::Entry {
+                key, control: true, ..
+            } => {
+                let reply = hub
+                    .change(&request(&room, &joined.ed, Command::Ack { key }))
+                    .unwrap();
+                assert!(matches!(reply, Reply::Ok));
+            }
+            Reply::Entry {
+                key,
+                control: false,
+                ..
+            } => {
+                assert_eq!(key, want, "收到的应当是房主刚投的那条消息");
+                return;
+            }
+            Reply::Removed => panic!("重新邀请之后不该再收到 Removed"),
+            _ => panic!("重新入群之后不该收到这类回复"),
+        }
+    }
+    panic!("成员更新包确认完之后应当能取到那条普通消息");
 }

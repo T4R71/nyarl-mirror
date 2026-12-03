@@ -158,6 +158,8 @@ fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     f.persist(path)?;
     #[cfg(unix)]
     fs::File::open(dir)?.sync_all()?;
+    #[cfg(test)]
+    super::stats::wrote(bytes.len());
     Ok(())
 }
 #[cfg(windows)]
@@ -287,9 +289,27 @@ impl Store {
     pub fn exists(&self) -> bool {
         self.path.exists()
     }
+    /// 测试用：把房间状态指到给定目录，好让同一进程里的两个客户端各拿一份
+    /// （真实路径由全局数据根决定，两边会落到同一个文件上）。
+    #[cfg(test)]
+    pub(in crate::network::board::durable) fn at(dir: &Path, id: &str) -> Result<Self> {
+        fs::create_dir_all(dir)?;
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dir.join(format!("{id}.lock")))?;
+        Ok(Self {
+            path: dir.join(format!("{id}.room")),
+            _lock: lock,
+        })
+    }
     pub fn save(&self, state: &client::Disk) -> Result<()> {
-        let write = || atomic(&self.path, &protect(&Zeroizing::new(json(state)?), true)?);
-        write().map_err(|e| Box::new(StorageFailure(e.to_string())) as Error)
+        let bytes = protect(&Zeroizing::new(json(state)?), true)?;
+        #[cfg(test)]
+        super::stats::saved(bytes.len());
+        atomic(&self.path, &bytes).map_err(|e| Box::new(StorageFailure(e.to_string())) as Error)
     }
     pub fn load(&self) -> Result<client::Disk> {
         if fs::metadata(&self.path)?.len() > 32 * 1024 * 1024 {

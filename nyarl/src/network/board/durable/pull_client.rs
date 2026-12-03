@@ -2,7 +2,7 @@
 //!
 //! 分工：pipe.rs 只是帧与纯逻辑；本文件把「房间里的一条 Post」接到「一条中继管道」上：
 //! 控制面是 PULL_TAG + JSON 的普通 Post，传输面是 RelayEndpoint 连出来的 NYB4 连接。
-//! 卡片大小上限 MAX_OFFER 与中继单次传输上限一致（relay.rs 的 MAX_TRANSFER_BYTES，8 GiB）。
+//! 卡片大小上限 MAX_OFFER 与中继单次传输上限一致（relay.rs 的 MAX_TRANSFER_BYTES）。
 
 use super::pipe::{
     self, abort_parse, hello_body, hello_ok_parse, id32, id_hex, paired_parse, pong, puller,
@@ -27,7 +27,10 @@ use tokio::{
     time::timeout,
 };
 
+mod ledger;
 mod tasks;
+
+use ledger::Ledger;
 
 use tasks::{
     check_offer_size, expire_req, failed_event, once_pull, once_seed, seed_at, seed_order, JobKey,
@@ -40,8 +43,8 @@ const CARD_TTL: u64 = 7 * 86_400;
 const BACKOFF: [u64; 5] = [1, 2, 4, 8, 15];
 /// 一条管道连接的空闲超时。
 const IDLE: Duration = Duration::from_secs(30);
-/// 单张卡片的大小上限：与中继单次传输上限一致（relay.rs 的 MAX_TRANSFER_BYTES）。
-const MAX_OFFER: u64 = 8 * 1024 * 1024 * 1024;
+/// 单张卡片的大小上限：协议天花板（board::limits 的 SEED，64 GiB = `pipe::MAX_CHUNKS` x 1 MiB）。
+const MAX_OFFER: u64 = crate::network::board::limits::SEED;
 /// 请求发出后等 Acc 的时限：到期没有 Acc 就报「种子未响应」（设计 §5 的 seed_gone）。
 const REQ_WAIT: Duration = Duration::from_secs(30);
 
@@ -210,6 +213,8 @@ pub(super) struct Pulls {
     cards: HashMap<[u8; 32], Card>,
     seeds: HashMap<[u8; 32], Vec<[u8; 32]>>,
     mine: HashMap<[u8; 32], Owned>,
+    /// 本机报过的卡片：重启后靠它把上次留下的卡片救回来（只能撤，不能接着当下）。
+    ledger: Ledger,
     reqs: Pending,
     waits: HashMap<[u8; 32], JoinHandle<()>>,
     jobs: HashMap<JobKey, JoinHandle<()>>,
@@ -231,6 +236,7 @@ impl Pulls {
             cards: HashMap::new(),
             seeds: HashMap::new(),
             mine: HashMap::new(),
+            ledger: Ledger::none(),
             reqs: Pending::default(),
             waits: HashMap::new(),
             jobs: HashMap::new(),
@@ -256,6 +262,8 @@ impl Pulls {
         }
         let me = device.verifying_key().to_bytes();
         let (mut pulls, inbox) = Self::new(me);
+        // 账要赶在 root 被拿进 Net 之前读：它跟房间编号同目录
+        pulls.ledger = Ledger::load(&root, room);
         pulls.net = Some(Net {
             room,
             address,
@@ -334,6 +342,8 @@ impl Pulls {
             },
         );
         self.remember(self.me, card.clone());
+        // 先记账再投：卡在中继上能活 24 h，而本机的种子表活不过进程。
+        self.ledger.add(&card.cid, &card.name)?;
         post(&encode(&Msg::Card(card.clone()))?)?;
         Ok(format!(
             "已报卡片 {} · {} 字节 · cid {}…",
@@ -361,6 +371,25 @@ impl Pulls {
         let _ = self.offers.withdraw(&cid);
         self.withdrawn(self.me, &wd);
         Ok(format!("已撤销卡片 {}…", short_cid(&cid)))
+    }
+
+    /// 上次留下的卡片（cid, 展示名）：启动时要把它们撤回。卡片表已经不在，中继上那张却还活着。
+    pub(super) fn stale_cards(&self) -> Vec<(String, String)> {
+        self.ledger.pending()
+    }
+
+    /// 一条自撤控制帧。不碰卡片表：进程刚起，表里还没有这张卡。
+    pub(super) fn withdrawal(&self, cid: &str) -> Result<Vec<u8>> {
+        id32(cid)?;
+        encode(&Msg::Wd(CardWithdraw {
+            k: K_WD.to_string(),
+            cid: cid.to_owned(),
+        }))
+    }
+
+    /// 撤回成功之后再划账：投失败就留着，下次启动再试。
+    pub(super) fn forgot(&mut self, cid: &str) {
+        let _ = self.ledger.remove(cid);
     }
 
     /// 请一颗种子把 cid 给我：挑一颗不是我自己的种子，Post 一条请求。
@@ -556,6 +585,8 @@ impl Pulls {
         self.cards.remove(&cid);
         self.seeds.remove(&cid);
         self.mine.remove(&cid);
+        // 卡片已经不在了，账上也不该留着它
+        let _ = self.ledger.remove(&wd.cid);
         self.reqs.lock().remove(&cid);
         self.cancel_wait(cid);
         self.warned.remove(&cid);

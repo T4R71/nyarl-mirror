@@ -30,10 +30,10 @@ pub(super) fn failed_event(events: &UnboundedSender<PullEvent>, cid: &str, reaso
     });
 }
 
-/// 卡片的大小门：超过中继单次传输上限的卡片不必再算清单。
+/// 卡片的大小门：超过协议天花板（64 GiB）的卡片不必再算清单。
 pub(super) fn check_offer_size(size: u64) -> Result<()> {
     if size > MAX_OFFER {
-        return Err("单个文件最大 8 GiB".into());
+        return Err(crate::network::board::limits::too_big().into());
     }
     Ok(())
 }

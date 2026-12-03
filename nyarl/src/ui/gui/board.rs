@@ -13,35 +13,7 @@ use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
 use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
 
-/// 分块通道的单文件上限，与网络侧 `file::MAX_TOTAL` 一致：超过这个大小直接拒绝。
-const CHUNKED_LIMIT: u64 = 128 * 1024 * 1024;
-/// 种子卡片的上限，与网络侧 `pull_client::MAX_OFFER`（中继单次传输上限）一致：8 GiB。
-const SEED_LIMIT: u64 = 8 * 1024 * 1024 * 1024;
-
-/// 选中文件按大小走哪条通道。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Route {
-    /// ≤8 MiB：单帧附件。
-    Single,
-    /// 8–128 MiB：分块发送。
-    Chunked,
-    /// 128 MiB–8 GiB：作为种子提供。
-    Seed,
-    /// >8 GiB：超过卡片上限。
-    TooBig,
-}
-
-fn route(size: u64) -> Route {
-    if size <= board::FILE_LIMIT as u64 {
-        Route::Single
-    } else if size <= CHUNKED_LIMIT {
-        Route::Chunked
-    } else if size <= SEED_LIMIT {
-        Route::Seed
-    } else {
-        Route::TooBig
-    }
-}
+use board::limits::{route, Route};
 
 enum Output {
     Event(BoardEvent),
@@ -321,7 +293,7 @@ impl BoardWindow {
             self.room.choose_path = Some(file);
         }
     }
-    /// 选中的路径只在这里读一次元数据：≤8 MiB 单帧、8–128 MiB 分块、128 MiB–8 GiB 做种子，更大拒绝。
+    /// 选中的路径只在这里读一次元数据：≤8 MiB 单帧、8–128 MiB 分块、128 MiB–64 GiB 做种子，更大拒绝。
     fn send_picked(&mut self, path: PathBuf) {
         let meta = match std::fs::metadata(&path) {
             Ok(meta) => meta,
@@ -361,7 +333,7 @@ impl BoardWindow {
                         format!("将作为种子提供：{name} · {size} 字节（对方下载时直连本机）");
                 }
             }
-            Route::TooBig => self.status = "单个文件最大 8 GiB".into(),
+            Route::TooBig => self.status = board::limits::too_big(),
         }
     }
     fn apply(&mut self, event: BoardEvent, ctx: &egui::Context) {
@@ -491,6 +463,13 @@ impl BoardWindow {
             BoardEvent::PullFailed { reason } => {
                 self.room.card_failed(&reason);
                 self.status = format!("拉取失败：{reason}");
+            }
+            BoardEvent::SeedFallback { name, size } => {
+                // 分块没走通，后端已经把同一份文件改成 /offer：先把待认领的名额摆上，
+                // 随后到的 Card 事件靠 (名字, 大小) 认领，卡片才有「撤回」按钮。
+                self.room.pending_offers.push((name.clone(), size));
+                self.status =
+                    format!("房间空间不足，改为直传：{name} · {size} 字节（对方下载时需本机在线）");
             }
             BoardEvent::Info(s) => self.status = s,
         }
@@ -661,10 +640,12 @@ mod tests {
         assert_eq!(route(0), Route::Single);
         assert_eq!(route(board::FILE_LIMIT as u64), Route::Single);
         assert_eq!(route(board::FILE_LIMIT as u64 + 1), Route::Chunked);
-        assert_eq!(route(CHUNKED_LIMIT), Route::Chunked);
-        assert_eq!(route(CHUNKED_LIMIT + 1), Route::Seed);
-        assert_eq!(route(SEED_LIMIT), Route::Seed);
-        assert_eq!(route(SEED_LIMIT + 1), Route::TooBig);
+        // 分块档维持 128 MiB；再大一律走种子直传，种子档到 64 GiB 为止
+        assert_eq!(route(128 * 1024 * 1024), Route::Chunked);
+        assert_eq!(route(128 * 1024 * 1024 + 1), Route::Seed);
+        assert_eq!(route(64 * 1024 * 1024 * 1024), Route::Seed);
+        assert_eq!(route(64 * 1024 * 1024 * 1024 + 1), Route::TooBig);
+        assert!(board::limits::too_big().contains("64 GiB"));
     }
 
     #[test]

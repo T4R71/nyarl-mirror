@@ -4,12 +4,17 @@ mod cipher;
 mod client;
 mod file;
 mod incoming;
+/// 增量落盘日志：文件头 + 记录流的编解码与截断扫描（第 3 步，尚未接进 client/server）。
+#[allow(dead_code)]
+mod journal;
 mod local;
 mod outgoing;
 pub(super) mod pipe;
 mod pull_client;
 #[cfg(not(target_os = "android"))]
 pub(super) mod server;
+#[cfg(test)]
+mod stats;
 
 use super::{admission, group::fingerprint, Error, RelayEndpoint, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine as _};
@@ -70,30 +75,89 @@ fn tagged(tag: &[u8], parts: &[&[u8]]) -> Vec<u8> {
     }
     b
 }
+/// 邀请码版本（首字节 kind）：7 = room(32) | secret(32) | ttl_secs(4) | created_at(8)
+/// | pin_len(1) | pin | address。前 64 字节与 kind 6 一致，`tag` 的推导因此不变。
+const KIND: u8 = 7;
+/// kind 6 是引入时效之前的同一份载荷：没有 ttl_secs / created_at，有效期由中继硬编码 600 秒。
+const OLD_KIND: u8 = 6;
+/// kind 7 载荷头长度：room(32) + secret(32) + ttl_secs(4) + created_at(8) + pin_len(1)。
+const HEAD: usize = 77;
+/// 时效区间（秒）：1 分钟到 7 天。编码前钳制，中继按同一区间复核，两边算出同一个到期时刻。
+const MIN_TTL: u32 = 60;
+const MAX_TTL: u32 = 604800;
+/// 默认时效 24 小时：邀请码里写的、本地 `until` 记的都取这一个值。
+const DEFAULT_TTL: u32 = 24 * 60 * 60;
+/// 旧格式（kind 6）的提示：它的有效期不由房主申报，只能请房主重新生成一张。
+pub(super) const OLD_INVITE: &str = "这是旧版邀请码（没有时效），请让房主用新版重新生成";
 #[derive(Clone, Serialize, Deserialize)]
 struct Invitation {
     address: String,
     pin: String,
     room: Id,
     secret: [u8; 32],
+    // 老 state 里的邀请码没有这两个字段：缺了按 0 读，房间照常打开（这张码的 until 另存在旁边）。
+    #[serde(default)]
+    ttl_secs: u32,
+    /// 签发时刻（房主的 unix 秒）。加入者只用它算本地 deadline，不作放行依据。
+    #[serde(default)]
+    created_at: u64,
+}
+/// 邀请码解码失败的两类：`Old` 自带给用户看的提示，其余交给调用方的兜底文案。
+pub(super) enum InviteFault {
+    Old,
+    Broken(Error),
 }
 impl Invitation {
+    /// 签发一张邀请码：默认 24 小时，签发时刻取本机时钟。
+    fn issue(room: Id, address: String, pin: String, secret: [u8; 32]) -> Self {
+        Self {
+            address,
+            pin,
+            room,
+            secret,
+            ttl_secs: DEFAULT_TTL,
+            created_at: now(),
+        }
+    }
+    /// 码里实际生效的时效：编码与本地 `until` 都取这里，两边不会差一截。
+    fn ttl(&self) -> u32 {
+        self.ttl_secs.clamp(MIN_TTL, MAX_TTL)
+    }
     fn encode(&self) -> Result<String> {
         let mut b = Vec::new();
         b.extend_from_slice(&hex::decode(&self.room)?);
         b.extend_from_slice(&self.secret);
+        b.extend_from_slice(&self.ttl().to_be_bytes());
+        b.extend_from_slice(&self.created_at.to_be_bytes());
         b.push(self.pin.len().try_into()?);
         b.extend_from_slice(self.pin.as_bytes());
         b.extend_from_slice(self.address.as_bytes());
-        admission::wrap_invite(6, &b)
+        admission::wrap_invite(KIND, &b)
     }
     fn decode(s: &str) -> Result<Self> {
-        let (kind, b) = admission::unwrap_invite(s)?;
-        if kind != 6 || b.len() < 65 {
-            return Err("邀请码版本无效".into());
+        Self::from_code(s).map_err(|e| match e {
+            InviteFault::Old => OLD_INVITE.into(),
+            InviteFault::Broken(e) => e,
+        })
+    }
+    fn from_code(s: &str) -> std::result::Result<Self, InviteFault> {
+        let (kind, b) = admission::unwrap_invite(s).map_err(InviteFault::Broken)?;
+        if kind == OLD_KIND {
+            return Err(InviteFault::Old);
         }
-        let (pin, addr) = b[65..]
-            .split_at_checked(b[64] as usize)
+        if kind != KIND {
+            return Err(InviteFault::Broken("邀请码版本无效".into()));
+        }
+        Self::from_payload(&b).map_err(InviteFault::Broken)
+    }
+    fn from_payload(b: &[u8]) -> Result<Self> {
+        if b.len() < HEAD {
+            return Err("邀请码损坏".into());
+        }
+        let ttl_secs = u32::from_be_bytes(b[64..68].try_into()?);
+        let created_at = u64::from_be_bytes(b[68..76].try_into()?);
+        let (pin, addr) = b[HEAD..]
+            .split_at_checked(b[76] as usize)
             .ok_or("邀请码损坏")?;
         let address = std::str::from_utf8(addr)?.to_owned();
         let pin = std::str::from_utf8(pin)?.to_owned();
@@ -104,6 +168,9 @@ impl Invitation {
             secret: b[32..64].try_into()?,
             pin,
             address,
+            // 别人造的码可能申报任意时效：解出来也钳一次，本地 deadline 不会离谱。
+            ttl_secs: ttl_secs.clamp(MIN_TTL, MAX_TTL),
+            created_at,
         })
     }
     fn tag(&self) -> Id {
@@ -113,8 +180,8 @@ impl Invitation {
         ))
     }
 }
-pub(super) fn invite_address(code: &str) -> Result<String> {
-    Ok(Invitation::decode(code)?.address)
+pub(super) fn invite_address(code: &str) -> std::result::Result<String, InviteFault> {
+    Ok(Invitation::from_code(code)?.address)
 }
 #[derive(Clone, Serialize, Deserialize)]
 enum Command {
@@ -218,4 +285,84 @@ fn proof(challenge: &[u8; 32], room: &str, cmd: &Command) -> Result<Vec<u8>> {
         b"room6/relay/request",
         &[challenge, room.as_bytes(), &fingerprint(&json(cmd)?)],
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 一张合法的邀请码：房间 id 与 pin 都是 64 位 hex，地址可解析。
+    fn sample() -> Invitation {
+        Invitation::issue(
+            "11".repeat(32),
+            "localhost:9000".into(),
+            "41".repeat(32),
+            [7; 32],
+        )
+    }
+
+    #[test]
+    fn invitation_round_trips_through_the_wire() {
+        let sent = sample();
+        let back = Invitation::decode(&sent.encode().unwrap()).unwrap();
+        assert_eq!(back.room, sent.room);
+        assert_eq!(back.pin, sent.pin);
+        assert_eq!(back.address, sent.address);
+        assert_eq!(back.secret, sent.secret);
+        assert_eq!(back.created_at, sent.created_at);
+        assert_eq!(back.ttl_secs, sent.ttl_secs);
+        // 前 64 字节不变，票据 tag 必须跟着不变。
+        assert_eq!(back.tag(), sent.tag());
+    }
+
+    #[test]
+    fn new_invitations_default_to_one_day() {
+        let before = now();
+        let sent = sample();
+        let back = Invitation::decode(&sent.encode().unwrap()).unwrap();
+        assert_eq!(DEFAULT_TTL, 86_400);
+        assert_eq!(back.ttl(), 86_400, "默认时效是 24 小时");
+        assert!(
+            (before..=now()).contains(&back.created_at),
+            "签发时刻取本机时钟，实际 {} 不在 [{before}, {}]",
+            back.created_at,
+            now()
+        );
+    }
+
+    #[test]
+    fn out_of_range_ttl_is_clamped_to_seven_days() {
+        let mut long = sample();
+        long.ttl_secs = 30 * 24 * 60 * 60;
+        let back = Invitation::decode(&long.encode().unwrap()).unwrap();
+        assert_eq!(back.ttl(), MAX_TTL);
+        let mut short = sample();
+        short.ttl_secs = 1;
+        let back = Invitation::decode(&short.encode().unwrap()).unwrap();
+        assert_eq!(back.ttl(), MIN_TTL);
+    }
+
+    #[test]
+    fn over_long_address_reports_invite_too_long() {
+        let mut sent = sample();
+        sent.address = "a".repeat(400);
+        assert_eq!(sent.encode().unwrap_err().to_string(), "邀请信息过长");
+    }
+
+    /// kind 6 时代的落盘形状没有 ttl_secs / created_at：缺了也要能读回来，
+    /// 否则升级后房主那张旧邀请码会把整个房间文件拖成解不开。
+    #[test]
+    fn invitation_from_an_older_state_file_still_loads() {
+        let old = serde_json::json!({
+            "address": "localhost:9000",
+            "pin": "41".repeat(32),
+            "room": "11".repeat(32),
+            "secret": vec![7u8; 32],
+        });
+        let back: Invitation = serde_json::from_value(old).unwrap();
+        assert_eq!(back.room, "11".repeat(32));
+        assert_eq!(back.pin, "41".repeat(32));
+        assert_eq!(back.address, "localhost:9000");
+        assert_eq!((back.ttl_secs, back.created_at), (0, 0));
+    }
 }

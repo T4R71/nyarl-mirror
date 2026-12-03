@@ -2,6 +2,8 @@
 //!
 //! 落盘本身在 local.rs 的 `Store`；这里只管状态怎么生长、怎么按代次解出一条投递。
 
+#[cfg(test)]
+use super::super::stats::{self, Phase};
 use super::*;
 
 #[derive(Serialize, Deserialize)]
@@ -171,6 +173,8 @@ impl Disk {
         let owner = self.owner.as_ref().ok_or("缺少群主身份")?;
         let payload = state.read(&self.room, owner, blob)?;
         store.save(self)?;
+        #[cfg(test)]
+        stats::bump(Phase::Deliver);
         Ok(Some(payload))
     }
 }

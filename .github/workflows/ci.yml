@@ -49,3 +49,66 @@ jobs:
         run: |
           cargo audit --file Cargo.lock
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  # 与 quality 并列的跨平台编译验证。缓存策略与 quality 一致：不启用缓存。
+  linux:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: nyarl
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@3cfd829add0beb9cf7406e52147d74ad3db19d01 # 1.96.0
+        with:
+          components: rustfmt, clippy
+
+      # winit 需要 X11 与 wayland 开发包；eframe 依赖链里的 fontique 默认用
+      # pkg-config 查 fontconfig，缺 libfontconfig1-dev 会在 build script 阶段失败。
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libfontconfig1-dev
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Check all targets
+        run: cargo check --all-targets --all-features --locked
+
+      # 端到端用例（tests/*.rs）依赖本机端口与 TLS，这里不跑；只跑库内单测。
+      - name: Test library
+        run: cargo test --lib --all-features --locked
+
+  macos:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: nyarl
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@3cfd829add0beb9cf7406e52147d74ad3db19d01 # 1.96.0
+        with:
+          components: rustfmt, clippy
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Check all targets
+        run: cargo check --all-targets --all-features --locked
+
+      # 端到端用例（tests/*.rs）依赖本机端口与 TLS，这里不跑；只跑库内单测。
+      - name: Test library
+        run: cargo test --lib --all-features --locked

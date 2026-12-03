@@ -23,7 +23,9 @@ public final class RoomActivity extends Activity {
     private BroadcastReceiver debugReceiver;
     private static final int INK=0xff172e29, GREEN=0xff155e50, MUTED=0xff526b64, PAPER=0xfff6f8f5, WHITE=0xffffffff, LINE=0xffd9e3dd;
     private static final int FILE_LIMIT=8*1024*1024, OPEN_FILE=10, SAVE_FILE=11;
-    private static final long SEED_LIMIT=8L*1024*1024*1024;
+    private static final long SEED_LIMIT=64L*1024*1024*1024;
+    /** 与后端 board::limits::too_big 同一句：数字与理由都要在界面上说清。 */
+    private static final String TOO_BIG="单个文件最大 64 GiB：已到中继单次传输与卡片能表达的上限";
     private final ExecutorService files=Executors.newSingleThreadExecutor();
     private final Map<String,String> names=new LinkedHashMap<>();
     private final List<String> members=new ArrayList<>();
@@ -362,18 +364,18 @@ public final class RoomActivity extends Activity {
         return s.replace("..","__");
     }
     private void offer(long id,Uri uri,String name,long size){
-        if(size>SEED_LIMIT){runOnUiThread(()->{if(session==id)hint("单个文件最大 8 GiB");});return;}
+        if(size>SEED_LIMIT){runOnUiThread(()->{if(session==id)hint(TOO_BIG);});return;}
         final File temp=new File(getCacheDir(),"offer-"+System.currentTimeMillis()+"-"+safeName(name));
         long copied=0;
         try(InputStream in=getContentResolver().openInputStream(uri)){
             if(in==null)throw new IOException();
             try(OutputStream out=new FileOutputStream(temp)){
                 byte[] block=new byte[1024*1024];int n;
-                while((n=in.read(block))!=-1){if(copied+n>SEED_LIMIT)throw new IOException("单个文件最大 8 GiB");out.write(block,0,n);copied+=n;}
+                while((n=in.read(block))!=-1){if(copied+n>SEED_LIMIT)throw new IOException(TOO_BIG);out.write(block,0,n);copied+=n;}
             }
         }catch(Exception ex){
             temp.delete();
-            final String why=ex.getMessage()!=null&&ex.getMessage().contains("8 GiB")?"单个文件最大 8 GiB":"复制文件失败，没法作为种子提供";
+            final String why=TOO_BIG.equals(ex.getMessage())?TOO_BIG:"复制文件失败，没法作为种子提供";
             runOnUiThread(()->{if(session==id)hint(why);});
             return;
         }

@@ -97,6 +97,11 @@ pub(crate) enum BoardEvent {
     PullFailed {
         reason: String,
     },
+    /// 分块上传被中继以空间不足拒掉：已改成种子直传，界面上要点出这一跳
+    SeedFallback {
+        name: String,
+        size: u64,
+    },
     Problem(String),
     Removed,
     Info(String),
@@ -162,6 +167,11 @@ pub(crate) enum Notice {
         author: Option<String>,
         name: String,
         path: PathBuf,
+        size: u64,
+    },
+    /// 分块上传没走通（中继空间不足）：这一条叫界面准备好接一张自己名下的种子卡片
+    Fallback {
+        name: String,
         size: u64,
     },
     Problem(String),
@@ -241,6 +251,8 @@ impl BoardEvent {
                 format!("已下载 {name} · {size} 字节\n已存到 {path}")
             }
             Self::PullFailed { reason } => format!("拉取失败：{reason}"),
+            // 终端侧已经在 Denied 那一行报过「改为直传」，这里不再重报一遍
+            Self::SeedFallback { .. } => return None,
             Self::Info(line) => line.clone(),
             Self::Invite(code) => format!("邀请码 {code}"),
             Self::File { author, file } => format!(
