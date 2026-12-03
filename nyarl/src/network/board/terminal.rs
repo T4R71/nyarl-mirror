@@ -58,6 +58,14 @@ pub(crate) enum BoardEvent {
         author: Option<String>,
         file: Attachment,
     },
+    /// 拉取通道：新卡片（展示名、字节数、完整 cid、种子数）
+    Card { name: String, size: u64, cid: String, seeds: usize },
+    /// 拉取或分享的进度
+    Pull { name: String, done: u64, total: u64 },
+    /// 拉取完成：已落盘的位置
+    PullDone { name: String, path: String, size: u64 },
+    /// 拉取失败：原因
+    PullFailed { reason: String },
     Problem(String),
     Removed,
     Info(String),
@@ -76,6 +84,37 @@ pub(crate) enum TransferState {
     Incomplete,
     Cancelled,
     Denied(String),
+}
+
+/// 进度文案：一条一行；发送期间本机暂停接收（设计 §5.5）。末尾的传输号给用户指认是哪一份
+pub(super) fn transfer_text(
+    xfer: &[u8; 16],
+    name: &str,
+    done: u64,
+    total: u64,
+    state: &TransferState,
+) -> String {
+    let percent = if total == 0 {
+        100
+    } else {
+        done.saturating_mul(100) / total
+    };
+    let line = match state {
+        TransferState::Hashing => format!("{name}：正在计算校验清单（{done}/{total} 字节）"),
+        TransferState::Queued => format!("{name}：排队等待发送 · {total} 字节"),
+        TransferState::Sending => {
+            format!("{name}：已发送 {percent}%（{done}/{total} 字节），发送期间暂停接收")
+        }
+        TransferState::Awaiting => format!("{name}：全部片已投递，等待对方收全"),
+        TransferState::Receiving => format!("{name}：已接收 {percent}%（{done}/{total} 字节）"),
+        TransferState::Complete => format!("{name}：传输完成"),
+        TransferState::Incomplete => format!("{name}：未收全（{done}/{total} 字节），等待补发"),
+        TransferState::Cancelled => {
+            format!("{name}：已停止发送；已投的片留在中继，等过期或对方确认释放")
+        }
+        TransferState::Denied(text) => format!("{name}：传输中止——{text}"),
+    };
+    format!("{line} · 传输 {}", hex::encode(&xfer[..4]))
 }
 
 /// 传输层播报给界面的一条通知；client 把它映射成 [BoardEvent]，接收侧单测直接看它。
@@ -136,6 +175,10 @@ impl BoardEvent {
             Self::Delivered { author, digests } => format!("{} 确认接收 {}", &author[..12],
                 digests.iter().map(|id| hex::encode(&id[..6])).collect::<Vec<_>>().join(" ")),
             Self::Removed => "本机已被移出群组".into(),
+            Self::Card{name,size,cid,seeds}=>format!("卡片 {name} · {size} 字节 · cid {}… · {seeds} 个种子",cid.get(..12).unwrap_or(cid)),
+            Self::Pull{name,done,total,..}=>format!("拉取 {name} · {done}/{total} 字节"),
+            Self::PullDone{name,size,path}=>format!("已下载 {name} · {size} 字节\n已存到 {path}"),
+            Self::PullFailed{reason}=>format!("拉取失败：{reason}"),
             Self::Info(line) => line.clone(),
             Self::Invite(code) => format!("邀请码 {code}"),
             Self::File { author, file } => format!(

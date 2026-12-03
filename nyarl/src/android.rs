@@ -130,6 +130,12 @@ fn dispatch(env: &mut JNIEnv, sink: &JObject, event: BoardEvent) -> jni::errors:
             author,
             digests.iter().map(hex::encode).collect::<Vec<_>>()
         ]),
+        Card { name, size, .. } => json!(["notice", format!("卡片 {name} · {size} 字节")]),
+        Pull { name, done, total, .. } => {
+            json!(["notice", format!("拉取 {name} · {done}/{total} 字节")])
+        }
+        PullDone { name, size, .. } => json!(["notice", format!("已下载 {name} · {size} 字节")]),
+        PullFailed { reason } => json!(["notice", format!("拉取失败：{reason}")]),
         Info(line) | Problem(line) => json!(["notice", line]),
         Removed => json!(["removed"]),
     };

@@ -7,6 +7,7 @@ mod incoming;
 mod local;
 mod outgoing;
 pub(super) mod pipe;
+mod pull_client;
 #[cfg(not(target_os = "android"))]
 pub(super) mod server;
 
@@ -28,6 +29,8 @@ pub(super) fn address_for_room(id: &str) -> Result<String> {
     client::saved_address(id)
 }
 pub(super) const MAGIC: &[u8; 4] = b"NYB3";
+/// 拉取通道的控制面帧标记（与 pipe 的 NYB4 同域，不进用户可见文本）。
+pub(super) const PULL_TAG: &[u8] = b"\xffNYB4/ctl\0";
 const MAX_WIRE: usize = 17 * 1024 * 1024;
 type Id = String;
 fn now() -> u64 {

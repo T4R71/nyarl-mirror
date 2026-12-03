@@ -1,24 +1,24 @@
 use super::{BoardWindow, Page};
 use egui::{vec2, Align, Button, Color32 as C, Frame, Layout, Margin, Rect, RichText, Stroke, Ui};
 
-const INK: C = C::from_rgb(37, 39, 55);
-const MUTED: C = C::from_rgb(92, 96, 118);
-const PAPER: C = C::from_rgb(247, 247, 252);
+pub(super) const INK: C = C::from_rgb(37, 39, 55);
+pub(super) const MUTED: C = C::from_rgb(92, 96, 118);
+pub(super) const PAPER: C = C::from_rgb(247, 247, 252);
 const EDGE: C = C::from_rgb(222, 222, 235);
 const ACCENT: C = C::from_rgb(86, 73, 182);
 const SOFT: C = C::from_rgb(234, 230, 253);
 const DARK: C = C::from_rgb(41, 40, 67);
 const WHITE: C = C::WHITE;
 
-fn label(s: impl Into<String>, size: f32, color: C) -> RichText {
+pub(super) fn label(s: impl Into<String>, size: f32, color: C) -> RichText {
     RichText::new(s).size(size).color(color)
 }
-fn surface(fill: C, x: i8, y: i8) -> Frame {
+pub(super) fn surface(fill: C, x: i8, y: i8) -> Frame {
     Frame::new()
         .fill(fill)
         .inner_margin(Margin::symmetric(x, y))
 }
-fn button(ui: &mut Ui, s: &str, primary: bool, enabled: bool, width: f32) -> bool {
+pub(super) fn button(ui: &mut Ui, s: &str, primary: bool, enabled: bool, width: f32) -> bool {
     let (bg, fg) = if primary {
         (ACCENT, WHITE)
     } else {
@@ -169,6 +169,7 @@ impl BoardWindow {
             });
         if chat {
             self.composer(ui);
+            self.cards_panel(ui);
         }
         egui::CentralPanel::default()
             .frame(surface(PAPER, 20, 14))

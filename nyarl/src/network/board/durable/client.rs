@@ -4,9 +4,10 @@ use super::{
     local::Store,
     *,
 };
+use super::pull_client::{self, PullEvent, Pulls};
 use crate::network::board::group::handoff as ctl;
 use crate::network::tls::FingerprintSet;
-use super::super::terminal::{Notice, TransferState};
+use super::super::terminal::{transfer_text, Notice};
 use std::{
     collections::{BTreeMap, VecDeque},
     path::Path,
@@ -266,6 +267,7 @@ enum Event {
     Net(Result<Reply>),
     Ack(Result<()>),
     Input(Option<Input>),
+    Pull(Option<PullEvent>),
 }
 struct Chat<'a, F: FnMut(Ev)> {
     d: Disk,
@@ -279,6 +281,10 @@ struct Chat<'a, F: FnMut(Ev)> {
     waiting: Option<Input>,
     /// 大文件接收目录；打不开时大文件帧一律不确认，会话照常
     incoming: Option<incoming::Incoming>,
+    /// 拉取通道的卡片表（设计 §1）
+    pulls: Pulls,
+    /// 拉取通道的事件：会话主循环的第三条分支
+    pulls_inbox: mpsc::UnboundedReceiver<PullEvent>,
 }
 impl<F: FnMut(Ev)> Chat<'_, F> {
     async fn ack(&mut self) -> Result<()> {
@@ -386,6 +392,30 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
                         }
                         return Ok(());
                     }
+                    if pull_client::is_pull(&payload.data[..]) {
+                        // 拉取控制面：不进界面、不落历史，收下即确认（设计 §1.1）
+                        let mut out: Vec<Vec<u8>> = Vec::new();
+                        let author = super::pipe::id32(&payload.author);
+                        if let (Some(msg), Ok(author)) =
+                            (pull_client::decode(&payload.data[..]), author)
+                        {
+                            self.pulls.on_msg(author, msg, &mut |bytes| {
+                                out.push(bytes.to_vec());
+                                Ok(())
+                            });
+                        }
+                        if let Some(epoch) = self.d.epoch.as_mut() {
+                            epoch.commit_read(payload.snapshot);
+                        }
+                        self.d.ack = Some(key);
+                        for bytes in out {
+                            // 应答发不出去不能拖垮房间：报一句就继续（设计 §5）
+                            if let Err(e) = self.commit("", &bytes).await {
+                                (self.emit)(Ev::Problem(format!("拉取应答发送失败：{e}")));
+                            }
+                        }
+                        return Ok(());
+                    }
                     if payload.name.is_empty() {
                         (self.emit)(Ev::Message {
                             author: Some(payload.author),
@@ -413,6 +443,29 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
             _ => return Err("无法识别中继投递".into()),
         }
         Ok(())
+    }
+    /// 把拉取通道的事件翻成界面文本：`BoardEvent` 加新变体会让 `src/ui/gui/board.rs` 的
+    /// 穷尽 match 编译不过（该文件不在本次可改范围），所以走既有的 Info/Problem。
+    fn pull_event(&mut self, event: PullEvent) {
+        let ev = match event {
+            PullEvent::Card(card) => Ev::Card {
+                name: card.name,
+                size: card.size,
+                cid: card.cid,
+                seeds: card.seeds.len(),
+            },
+            PullEvent::Progress { name, done, total, .. } => Ev::Pull { name, done, total },
+            PullEvent::Done { name, path, size, .. } => Ev::PullDone {
+                name,
+                path: path.display().to_string(),
+                size,
+            },
+            PullEvent::Failed { reason, .. } => Ev::PullFailed { reason },
+            PullEvent::Seed { name, sent, total, .. } => {
+                Ev::Pull { name, done: sent, total }
+            }
+        };
+        (self.emit)(ev);
     }
     /// 读不开的投递：缺房间密钥就请房主补发 op 1，否则按旧做法跳过并不确认（设计 §4.4）
     async fn rejected(&mut self, key: Id) -> Result<()> {
@@ -603,6 +656,27 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
                 (self.emit)(Ev::Info("文件已保存".into()));
                 return Ok(true);
             }
+            Input::Terminal(s)
+                if s.trim() == "/cards"
+                    || s.starts_with("/offer ")
+                    || s.starts_with("/pull ")
+                    || s.starts_with("/drop ") =>
+            {
+                let mut out = Vec::new();
+                let answer = self.pulls.command(s.trim(), &mut |bytes| {
+                    out.push(bytes.to_vec());
+                    Ok(())
+                });
+                for bytes in out {
+                    self.commit("", &bytes).await?;
+                }
+                match answer {
+                    Some(Ok(text)) => (self.emit)(Ev::Info(text)),
+                    Some(Err(error)) => (self.emit)(Ev::Problem(error.to_string())),
+                    None => (self.emit)(Ev::Info("/offer 路径 | /cards | /pull CID | /drop CID".into())),
+                }
+                return Ok(true);
+            }
             Input::Terminal(s) if s.starts_with("/kick ") => Input::Remove(s[6..].trim().into()),
             Input::Terminal(s) if s == "/members" => {
                 if let Some(m) = self.d.roster() {
@@ -615,7 +689,7 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
                 return Ok(true);
             }
             Input::Terminal(s) if s.starts_with('/') => {
-                (self.emit)(Ev::Info("/invite /file 路径(≤8MiB) /send 大文件路径(≤128MiB) /save 新路径 /incoming /members /kick 设备 /quit 关闭 /leave 退出群组".into()));
+                (self.emit)(Ev::Info("/invite /file 路径(≤8MiB) /send 大文件路径(≤128MiB) /save 新路径 /incoming /cards /offer 路径 /pull CID /drop CID /members /kick 设备 /quit 关闭 /leave 退出群组".into()));
                 return Ok(true);
             }
             Input::Terminal(s) => Input::Say(s),
@@ -741,30 +815,6 @@ impl<F: FnMut(Ev)> outgoing::Transport for Chat<'_, F> {
     }
 }
 
-/// 进度文案：一条一行；发送期间本机暂停接收（设计 §5.5）。末尾的传输号给用户指认是哪一份
-fn transfer_text(xfer: &[u8; 16], name: &str, done: u64, total: u64, state: &TransferState) -> String {
-    let percent = if total == 0 {
-        100
-    } else {
-        done.saturating_mul(100) / total
-    };
-    let line = match state {
-        TransferState::Hashing => format!("{name}：正在计算校验清单（{done}/{total} 字节）"),
-        TransferState::Queued => format!("{name}：排队等待发送 · {total} 字节"),
-        TransferState::Sending => {
-            format!("{name}：已发送 {percent}%（{done}/{total} 字节），发送期间暂停接收")
-        }
-        TransferState::Awaiting => format!("{name}：全部片已投递，等待对方收全"),
-        TransferState::Receiving => format!("{name}：已接收 {percent}%（{done}/{total} 字节）"),
-        TransferState::Complete => format!("{name}：传输完成"),
-        TransferState::Incomplete => format!("{name}：未收全（{done}/{total} 字节），等待补发"),
-        TransferState::Cancelled => {
-            format!("{name}：已停止发送；已投的片留在中继，等过期或对方确认释放")
-        }
-        TransferState::Denied(text) => format!("{name}：传输中止——{text}"),
-    };
-    format!("{line} · 传输 {}", hex::encode(&xfer[..4]))
-}
 pub(in crate::network::board) async fn session(
     args: &[String],
     mut input: mpsc::Receiver<Input>,
@@ -831,6 +881,13 @@ pub(in crate::network::board) async fn session(
             None
         }
     };
+    let (pulls, pulls_inbox) = Pulls::open(
+        super::pipe::id32(&d.room)?,
+        d.address.clone(),
+        d.pin.clone(),
+        d.keys.ed_key(),
+        super::local::root()?,
+    )?;
     let mut c = Chat {
         d,
         store,
@@ -841,10 +898,14 @@ pub(in crate::network::board) async fn session(
         last_file: None,
         waiting: None,
         incoming,
+        pulls,
+        pulls_inbox,
     };
     // 房主在会话开始时补发一次本代的 op 1（幂等，设计 §4.4）
     c.announce_room_key().await;
     let mut backoff = 1;
+    // 拉取通道的事件通道是否还值得轮询（只在对端那次发送端被释放时翻转）
+    let mut pulls_open = true;
     loop {
         // 太久没有新片的传输报「未收全」，数据保留等补发（设计 §3.2）
         let stale = c
@@ -866,9 +927,12 @@ pub(in crate::network::board) async fn session(
                 .skip
                 .as_ref()
                 .map_or(Command::Next, |key| Command::NextAfter { key: key.clone() });
-            tokio::select! {x=rpc(&c.d,next)=>Event::Net(x),a=input.recv()=>Event::Input(a)}
+            tokio::select! {x=rpc(&c.d,next)=>Event::Net(x),a=input.recv()=>Event::Input(a),p=c.pulls_inbox.recv(),if pulls_open=>Event::Pull(p)}
         };
         match e {
+            Event::Pull(Some(event)) => c.pull_event(event),
+            // 发送端与 Chat 同生共死；真收到 None 就不再把这一支投进 select，免得空转
+            Event::Pull(None) => pulls_open = false,
             Event::Input(None) => return Ok(()),
             Event::Input(Some(a)) => match c.input(a, &mut input).await {
                 Ok(true) => {}

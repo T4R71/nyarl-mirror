@@ -45,6 +45,10 @@ impl Keys {
     pub fn ed_sign(&self, b: &[u8]) -> String {
         enc(SigningKey::from_bytes(&self.ed).sign(b).to_bytes())
     }
+    /// NYB4 管道签名用：只读地取一份 ed25519 私钥（HELLO / PROOF）。
+    pub(super) fn ed_key(&self) -> SigningKey {
+        SigningKey::from_bytes(&self.ed)
+    }
     fn sign(&self, b: &[u8]) -> Result<Signatures> {
         let sig: ml_dsa::Signature<MlDsa65> = self.pq().try_sign(b).map_err(|_| "签名失败")?;
         Ok(Signatures {
@@ -466,8 +470,10 @@ impl Epoch {
             if data.len() > super::super::MAX_TEXT {
                 return Err("文字过长".into());
             }
-            // 控制帧是二进制，且不带内层信封（设计 §4.3 鸡生蛋）
-            if !ctl::is_control(data) {
+            // 控制帧是二进制，且不带内层信封（设计 §4.3 鸡生蛋）。
+            // 拉取通道的控制面帧（PULL_TAG + JSON）与 MLS 控制帧同属「二进制、非用户文本」，
+            // 这里只按它那 10 字节的固定前缀放行，不是「见到 0xff 就放过」。
+            if !ctl::is_control(data) && !data.starts_with(super::PULL_TAG) {
                 std::str::from_utf8(data)?;
             }
         } else if crate::basename::sanitize_download_basename(name)? != name

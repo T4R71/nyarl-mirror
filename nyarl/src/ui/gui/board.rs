@@ -1,16 +1,45 @@
 //! Live group window. Session data lives only in this window's memory.
 mod files;
+mod pulls;
 mod view;
 
 use crate::network::board::{self, BoardEvent, BoardInput};
 use board::Attachment;
-use std::collections::VecDeque;
+use pulls::CardView;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
 use tokio::sync::{mpsc, oneshot};
 
 /// 分块通道的单文件上限，与网络侧 `file::MAX_TOTAL` 一致：超过这个大小直接拒绝。
 const CHUNKED_LIMIT: u64 = 128 * 1024 * 1024;
+/// 种子卡片的上限，与网络侧 `pull_client::MAX_OFFER`（中继单次传输上限）一致：8 GiB。
+const SEED_LIMIT: u64 = 8 * 1024 * 1024 * 1024;
+
+/// 选中文件按大小走哪条通道。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Route {
+    /// ≤8 MiB：单帧附件。
+    Single,
+    /// 8–128 MiB：分块发送。
+    Chunked,
+    /// 128 MiB–8 GiB：作为种子提供。
+    Seed,
+    /// >8 GiB：超过卡片上限。
+    TooBig,
+}
+
+fn route(size: u64) -> Route {
+    if size <= board::FILE_LIMIT as u64 {
+        Route::Single
+    } else if size <= CHUNKED_LIMIT {
+        Route::Chunked
+    } else if size <= SEED_LIMIT {
+        Route::Seed
+    } else {
+        Route::TooBig
+    }
+}
 
 enum Output {
     Event(BoardEvent),
@@ -77,6 +106,13 @@ struct Room {
     choose_path: Option<Option<Attachment>>,
     draft: String,
     page: Page,
+    cards: Vec<CardView>,
+    /// 本机 /offer 过的 cid：只有这些卡片显示「撤销」。
+    offered: HashSet<String>,
+    /// 发出 /offer 但还没被 Card 事件认领的文件：事件不带作者，只能按 (名字, 大小) 认领一次。
+    pending_offers: Vec<(String, u64)>,
+    /// 正在拉的 cid，按点击顺序；`PullFailed` 不带 name/cid，靠它归属。
+    pulling: Vec<String>,
 }
 
 impl Room {
@@ -281,7 +317,7 @@ impl BoardWindow {
             self.room.choose_path = Some(file);
         }
     }
-    /// 选中的路径只在这里读一次元数据：≤8 MiB 走旧单帧，8 MiB–128 MiB 走分块，更大直接拒绝。
+    /// 选中的路径只在这里读一次元数据：≤8 MiB 单帧、8–128 MiB 分块、128 MiB–8 GiB 做种子，更大拒绝。
     fn send_picked(&mut self, path: PathBuf) {
         let meta = match std::fs::metadata(&path) {
             Ok(meta) => meta,
@@ -295,25 +331,35 @@ impl BoardWindow {
             return;
         }
         let size = meta.len();
-        if size <= board::FILE_LIMIT as u64 {
-            match Attachment::load(&path) {
+        let name = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        match route(size) {
+            Route::Single => match Attachment::load(&path) {
                 Ok(file) => {
                     self.action(BoardInput::File(file));
                 }
                 Err(e) => self.status = e.to_string(),
+            },
+            Route::Chunked => {
+                if self.action(BoardInput::SendFile {
+                    path: path.to_string_lossy().into_owned(),
+                }) {
+                    self.status = format!("将分块发送：{name} · {size} 字节");
+                }
             }
-        } else if size <= CHUNKED_LIMIT {
-            let name = path.file_name().map_or_else(
-                || path.display().to_string(),
-                |n| n.to_string_lossy().into_owned(),
-            );
-            if self.action(BoardInput::SendFile {
-                path: path.to_string_lossy().into_owned(),
-            }) {
-                self.status = format!("将分块发送：{name} · {size} 字节");
+            Route::Seed => {
+                // 后端没有 BoardInput::Offer，拉取通道的入口是 CLI 字符串。
+                if self
+                    .action(BoardInput::Terminal(format!("/offer {}", path.display())))
+                {
+                    self.room.pending_offers.push((name.clone(), size));
+                    self.status =
+                        format!("将作为种子提供：{name} · {size} 字节（对方下载时直连本机）");
+                }
             }
-        } else {
-            self.status = format!("文件 {size} 字节，超过 128 MiB 上限，暂不支持发送。");
+            Route::TooBig => self.status = "单个文件最大 8 GiB".into(),
         }
     }
     fn apply(&mut self, event: BoardEvent, ctx: &egui::Context) {
@@ -425,6 +471,21 @@ impl BoardWindow {
                 self.status = s;
             }
             BoardEvent::Removed => self.reset("你已被移出群聊。"),
+            BoardEvent::Card {
+                name,
+                size,
+                cid,
+                seeds,
+            } => self.room.card_seen(cid, name, size, seeds),
+            BoardEvent::Pull { name, done, total } => self.room.card_progress(&name, done, total),
+            BoardEvent::PullDone { name, path, size } => {
+                self.room.card_finished(&name, format!("已存到 {path}"));
+                self.status = format!("已下载 {name} · {size} 字节\n已存到 {path}");
+            }
+            BoardEvent::PullFailed { reason } => {
+                self.room.card_failed(&reason);
+                self.status = format!("拉取失败：{reason}");
+            }
             BoardEvent::Info(s) => self.status = s,
         }
     }
@@ -548,5 +609,115 @@ mod tests {
         view.room.draft = "/quit".into();
         view.send();
         assert!(matches!(rx.try_recv().unwrap(), BoardInput::Say(s) if s == "/quit"));
+    }
+
+    #[test]
+    fn picked_files_route_by_size_at_the_backend_limits() {
+        assert_eq!(route(0), Route::Single);
+        assert_eq!(route(board::FILE_LIMIT as u64), Route::Single);
+        assert_eq!(route(board::FILE_LIMIT as u64 + 1), Route::Chunked);
+        assert_eq!(route(CHUNKED_LIMIT), Route::Chunked);
+        assert_eq!(route(CHUNKED_LIMIT + 1), Route::Seed);
+        assert_eq!(route(SEED_LIMIT), Route::Seed);
+        assert_eq!(route(SEED_LIMIT + 1), Route::TooBig);
+    }
+
+    #[test]
+    fn card_events_upsert_by_cid_and_progress_follows_the_name() {
+        let mut view = BoardWindow::default();
+        let ctx = egui::Context::default();
+        let card = |cid: &str, seeds: usize| BoardEvent::Card {
+            name: "a.bin".into(),
+            size: 1024,
+            cid: cid.into(),
+            seeds,
+        };
+        view.apply(card("c1", 1), &ctx);
+        view.apply(card("c1", 3), &ctx);
+        assert_eq!(view.room.cards.len(), 1);
+        assert_eq!(view.room.cards[0].seeds, 3);
+        view.apply(
+            BoardEvent::Pull {
+                name: "a.bin".into(),
+                done: 256,
+                total: 1024,
+            },
+            &ctx,
+        );
+        assert_eq!(view.room.cards[0].progress, Some((256, 1024)));
+        view.apply(
+            BoardEvent::PullDone {
+                name: "a.bin".into(),
+                path: "/tmp/a.bin".into(),
+                size: 1024,
+            },
+            &ctx,
+        );
+        assert_eq!(view.room.cards[0].progress, None);
+        assert_eq!(view.room.cards[0].state.as_deref(), Some("已存到 /tmp/a.bin"));
+        assert!(view.status.contains("已存到 /tmp/a.bin"));
+    }
+
+    #[test]
+    fn own_offer_claims_its_card_so_the_undo_button_can_appear() {
+        let mut view = BoardWindow::default();
+        let ctx = egui::Context::default();
+        view.room.pending_offers.push(("big.iso".into(), 4096));
+        view.apply(
+            BoardEvent::Card {
+                name: "big.iso".into(),
+                size: 4096,
+                cid: "mine".into(),
+                seeds: 1,
+            },
+            &ctx,
+        );
+        assert!(view.room.offered.contains("mine"));
+        assert!(view.room.pending_offers.is_empty());
+        view.apply(
+            BoardEvent::Card {
+                name: "other.iso".into(),
+                size: 4096,
+                cid: "peer".into(),
+                seeds: 2,
+            },
+            &ctx,
+        );
+        assert!(!view.room.offered.contains("peer"));
+    }
+
+    #[test]
+    fn failed_pull_is_attributed_to_the_card_being_pulled() {
+        let mut view = BoardWindow::default();
+        let ctx = egui::Context::default();
+        view.apply(
+            BoardEvent::Card {
+                name: "a.bin".into(),
+                size: 1024,
+                cid: "c1".into(),
+                seeds: 2,
+            },
+            &ctx,
+        );
+        view.room.pulling.push("c1".into());
+        view.apply(
+            BoardEvent::PullFailed {
+                reason: "种子未响应".into(),
+            },
+            &ctx,
+        );
+        assert_eq!(
+            view.room.cards[0].state.as_deref(),
+            Some("拉取失败：种子未响应")
+        );
+        assert!(view.room.pulling.is_empty());
+    }
+
+    #[test]
+    fn sizes_render_in_binary_units_with_one_decimal() {
+        assert_eq!(pulls::human_size(512), "512 字节");
+        assert_eq!(pulls::human_size(1536), "1.5 KiB");
+        assert_eq!(pulls::human_size(8 * 1024 * 1024), "8.0 MiB");
+        assert_eq!(pulls::human_size(3 * 1024 * 1024 * 1024), "3.0 GiB");
     }
 }

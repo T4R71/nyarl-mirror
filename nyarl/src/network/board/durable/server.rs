@@ -236,6 +236,11 @@ impl Hub {
         }
         kicked
     }
+    /// 名册查询：房间存在且 `who` 仍在 active 名册里（语义同 [`Room::active`]）；房间不存在、
+    /// 已离场都返回 false。NYB4 数据面管道的准入用它（设计 §2.1），不碰任何 NYB3 处理路径。
+    pub(crate) fn roster_contains(&self, room: &Id, who: &str) -> bool {
+        self.rooms.lock().get(room).is_some_and(|stored| stored.room.active(who))
+    }
     pub fn sweep(&self) -> Result<()> {
         // 锁内只做过期剪除与记账，写盘与文件清理在锁外按房间串行进行（M25）。
         let mut jobs: Vec<(Id, watch::Sender<u64>, Arc<Mutex<()>>, bool)> = Vec::new();

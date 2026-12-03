@@ -1,6 +1,6 @@
 //! `--board` 群聊主路径的端到端覆盖：真端口、真 TLS、真进程。
 //!
-//! 中继跑在测试进程内（[`nyarl::network::board::serve_at`]，自签证书 + 固定指纹），
+//! 中继跑在测试进程内（[`nyarl::network::board::serve_listener`]，自签证书 + 固定指纹），
 //! 客户端跑 `nyarl` 二进制（`CARGO_BIN_EXE_nyarl`）的 `group create` /
 //! `group join-code` / `group open`，两边全部经真实 TCP 与 TLS 握手。
 //!
@@ -15,37 +15,10 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// 每一步等待的上限：超时就带诊断失败，不让 CI 悬挂。
+/// 每一步等待的上限：超时就带现场信息失败，不让 CI 悬挂。
 const WAIT: Duration = Duration::from_secs(30);
 /// `/quit` 之后等进程干净退出的宽限。
 const QUIT_WAIT: Duration = Duration::from_secs(15);
-
-/// 挑一个能 bind 的高位端口。
-///
-/// 本机实测：低位段端口（如 1522）即使已有监听者，跨进程回环连接也会被直接丢弃，
-/// 客户端只能报 os error 10060 并等 20 秒超时；高位段（如 16789）同样的代码就正常。
-/// 所以不从系统动态段里随手拿端口，只在 20000–59999 里挑一个现在能 bind 的。
-fn free_addr() -> SocketAddr {
-    let mut state = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(1, |d| d.subsec_nanos() as u64)
-        | 1;
-    for _ in 0..256 {
-        state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        let port = 20_000 + (state >> 33) % 40_000;
-        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port as u16)) {
-            let addr = listener.local_addr().expect("读本地地址失败");
-            drop(listener);
-            return addr;
-        }
-    }
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("取一个空闲端口失败");
-    let addr = listener.local_addr().expect("读本地地址失败");
-    drop(listener);
-    addr
-}
 
 fn port_open(addr: SocketAddr) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
@@ -125,76 +98,107 @@ struct Relay {
 }
 
 impl Relay {
-    /// 起中继（自己挑端口）并等到真的在监听。
+    /// 起中继：自己 bind 127.0.0.1:0 拿端口，把同一个监听器交给 serve_listener，
+    /// 等证书落盘后再对这个端口探活一次；探活不通就换一个 :0 重来（最多 12 次）。
+    ///
+    /// 不「先挑端口、释放、再让产品重绑」的原因：本机存在被过滤的回环端口，
+    /// 探测挑中的端口重绑之后客户端连不上（os error 10060）；交现成监听器就没有这个窗口。
     fn start(rt: &tokio::runtime::Runtime, relay_root: &Path) -> Self {
-        let deadline = Instant::now() + WAIT;
         let mut last = String::from("还没试过");
-        while Instant::now() < deadline {
-            let addr = free_addr();
-            let budget = Duration::from_secs(10).min(deadline.saturating_duration_since(Instant::now()));
-            if budget.is_zero() {
-                break;
-            }
-            match Self::bind_on(rt, relay_root, addr, budget) {
+        for _ in 0..12 {
+            let result = TcpListener::bind(("127.0.0.1", 0))
+                .map_err(|error| format!("bind 127.0.0.1:0 失败：{error}"))
+                .and_then(|listener| Self::serve_on_listener(rt, relay_root, listener));
+            match result {
                 Ok(relay) => return relay,
                 Err(error) => last = error,
             }
+            std::thread::sleep(Duration::from_millis(100));
         }
-        panic!("中继在 {WAIT:?} 内起不来：{last}");
+        panic!("中继连试 12 次都起不来：{last}");
     }
 
     /// 停掉旧中继，再用同一地址、同一数据目录起一个（客户端存的就是这个地址）。
+    ///
+    /// 沿用同一端口（这个端口刚验过是通的），但 bind 失败也要重试：上一个实例可能还没放掉端口。
     fn restart(self, rt: &tokio::runtime::Runtime, relay_root: &Path) -> Self {
         let addr = self.addr;
         self.stop(rt);
-        match Self::bind_on(rt, relay_root, addr, WAIT) {
-            Ok(relay) => relay,
-            Err(error) => panic!("中继在 {addr} 上重启失败：{error}"),
-        }
-    }
-
-    /// 在指定地址上起 serve_at，等到端口可连且证书已落盘。
-    /// 端口可能刚被上一个实例放掉、数据目录的锁可能还没归还（长轮询连接正在收尾），
-    /// 所以 `wait` 之内重试。
-    fn bind_on(
-        rt: &tokio::runtime::Runtime,
-        relay_root: &Path,
-        addr: SocketAddr,
-        wait: Duration,
-    ) -> Result<Self, String> {
-        let cert = relay_root.join("board-relay").join("cert.der");
-        let deadline = Instant::now() + wait;
-        let mut last;
-        loop {
-            let handle = rt.spawn(nyarl::network::board::serve_at(addr));
-            let ready_at = Instant::now() + Duration::from_secs(10);
-            loop {
-                if port_open(addr) && cert.exists() {
-                    return Ok(Self {
-                        probe: RelayProbe::new(handle),
-                        addr,
-                    });
-                }
-                if handle.is_finished() {
-                    last = match rt.block_on(handle) {
-                        Ok(Ok(())) => "中继没开始监听就退出了".to_owned(),
-                        Ok(Err(e)) => format!("serve_at 返回错误：{e}"),
-                        Err(e) => format!("中继任务失败：{e}"),
-                    };
-                    break;
-                }
-                if Instant::now() >= ready_at {
-                    handle.abort();
-                    last = "10 秒内没有开始监听".to_owned();
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            if Instant::now() >= deadline {
-                return Err(last);
+        let deadline = Instant::now() + WAIT;
+        let mut last = String::from("还没试过");
+        while Instant::now() < deadline {
+            let result = TcpListener::bind(addr)
+                .map_err(|error| format!("重新 bind {addr} 失败：{error}"))
+                .and_then(|listener| Self::serve_on_listener(rt, relay_root, listener));
+            match result {
+                Ok(relay) => return relay,
+                Err(error) => last = error,
             }
             std::thread::sleep(Duration::from_millis(200));
         }
+        panic!("中继在 {addr} 上重启失败：{last}");
+    }
+
+    /// 把已绑好的监听器交给 [nyarl::network::board::serve_listener]，等证书落盘，再探活一次。
+    /// 探活不通就 abort 掉这次任务并等它放掉端口，然后返回错误，由调用方换端口重来。
+    fn serve_on_listener(
+        rt: &tokio::runtime::Runtime,
+        relay_root: &Path,
+        listener: TcpListener,
+    ) -> Result<Self, String> {
+        let cert = relay_root.join("board-relay").join("cert.der");
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| format!("设置监听器非阻塞失败：{error}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|error| format!("读监听器地址失败：{error}"))?;
+        // from_std 要把这个监听器登记进运行时里的 IO 驱动，必须在运行时上下文中调用。
+        let listener = {
+            let _entered = rt.enter();
+            tokio::net::TcpListener::from_std(listener)
+                .map_err(|error| format!("把监听器交给 tokio 失败：{error}"))?
+        };
+        let mut handle = Some(rt.spawn(nyarl::network::board::serve_listener(listener)));
+        // 证书落盘说明 TLS 身份已经生成；这一刻之前不做任何探活。
+        let ready_at = Instant::now() + Duration::from_secs(10);
+        while !cert.exists() {
+            if handle.as_ref().expect("句柄还在").is_finished() {
+                let finished = handle.take().expect("句柄还在");
+                return Err(match rt.block_on(finished) {
+                    Ok(Ok(())) => "中继没开始监听就退出了".to_owned(),
+                    Ok(Err(error)) => format!("serve_listener 返回错误：{error}"),
+                    Err(error) => format!("中继任务失败：{error}"),
+                });
+            }
+            if Instant::now() >= ready_at {
+                let timed_out = handle.take().expect("句柄还在");
+                timed_out.abort();
+                let _ = rt.block_on(timed_out);
+                return Err("10 秒内没有等到证书落盘".to_owned());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // 探活：连上即关闭。机器负载高时回环连上也可能超过 1 秒，所以同一个端口给两次机会；
+        // 两次都连不上才判定这个端口被过滤，换下一个 :0 重来。
+        let mut alive = false;
+        for _ in 0..2 {
+            if TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_ok() {
+                alive = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if !alive {
+            let refused = handle.take().expect("句柄还在");
+            refused.abort();
+            let _ = rt.block_on(refused);
+            return Err(format!("{addr} 探活失败（两次都连不上，判定这个回环端口被过滤）"));
+        }
+        Ok(Self {
+            probe: RelayProbe::new(handle.take().expect("句柄还在")),
+            addr,
+        })
     }
 
     /// 停中继，并确认端口真的关了（后面的重启才说明是「换了一次中继」）。
@@ -277,7 +281,7 @@ impl<'a> Peer<'a> {
             .unwrap_or_else(|e| panic!("{}刷新 stdin 失败：{e}", self.label));
     }
 
-    /// 等到某一行包含 `needle`，返回那一行；超时或进程退出就打印诊断后失败。
+    /// 等到某一行包含 `needle`，返回那一行；超时或进程退出就打印现场输出后失败。
     fn expect(&mut self, needle: &str) -> String {
         let deadline = Instant::now() + WAIT;
         loop {

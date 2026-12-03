@@ -19,8 +19,11 @@ pub(crate) use terminal::{run_session, BoardEvent, BoardInput};
 
 use crate::network::{
     endpoint::{parse_host_port, AsyncStream},
-    tls::{self, connect_tls_pinned_set, FingerprintSet},
+    tls::{connect_tls_pinned_set, FingerprintSet},
 };
+// accept_relay_tls 只在桌面中继里用；android 下这个模块名没有引用点，单独按平台引入才不报 unused。
+#[cfg(not(target_os = "android"))]
+use crate::network::tls;
 #[cfg(not(target_os = "android"))]
 use crate::network::tor;
 use rand::RngCore as _;
@@ -34,6 +37,8 @@ use tokio::{
 
 #[cfg(not(target_os = "android"))]
 use tokio::sync::{broadcast, Semaphore};
+#[cfg(not(target_os = "android"))]
+use durable::pipe::relay::{Limits as PipeLimits, Registry as PipeRegistry};
 
 const CELL: usize = 32768;
 const SLOTS: usize = 8;
@@ -75,6 +80,16 @@ pub async fn serve_at(bind: SocketAddr) -> std::result::Result<(), String> {
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .map_err(|e| format!("监听 {bind} 失败：{e}"))?;
+    serve_listener(listener).await
+}
+
+/// 用调用方已经绑好的监听器起中继。
+///
+/// 调用方可以先 `bind :0` 拿到端口、自己确认这个回环端口连得上，再把同一个监听器交进来：
+/// 于是没有「先探测、再释放、再重绑」的窗口——本机存在被过滤的回环端口，探测挑出来的
+/// 端口一旦重绑，客户端照样连不上。
+#[cfg(not(target_os = "android"))]
+pub async fn serve_listener(listener: tokio::net::TcpListener) -> std::result::Result<(), String> {
     let root = crate::brand::data_root().join("board-relay");
     let identity = crate::network::tls::TlsCertIdentity::load_or_generate(
         root.join("cert.der"),
@@ -93,6 +108,15 @@ pub async fn serve_at(bind: SocketAddr) -> std::result::Result<(), String> {
     serve_on(listener, identity,hub).await
 }
 
+/// 当前 unix 秒；取不到就给 0，配对表的过期判断只需单调前进。
+#[cfg(not(target_os = "android"))]
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 #[cfg(not(target_os = "android"))]
 async fn serve_on(
     listener: tokio::net::TcpListener,
@@ -100,8 +124,12 @@ async fn serve_on(
     hub: Arc<durable::server::Hub>,
 ) -> std::result::Result<(), String> {
     let (bus, _) = broadcast::channel::<Arc<Publication>>(64);
-    let capacity = Arc::new(Semaphore::new(64));
+    // 管道连接单列池，避免大文件把 128 个 accept 许可全吃掉。
+    let capacity = Arc::new(Semaphore::new(128));
+    let pipe_capacity = Arc::new(Semaphore::new(64));
     let live_capacity=Arc::new(Semaphore::new(SLOTS));
+    // NYB4 的配对表与记账全进程一份，随事件循环活到底。
+    let registry = Arc::new(PipeRegistry::new(PipeLimits::default()));
     let mut cleanup=tokio::time::interval(Duration::from_secs(15));
     // H13：长轮询等待者压满连接许可时按登记先后驱逐，正常空闲不踢（阈值判断在 Hub 内）。
     let mut evict=tokio::time::interval(Duration::from_secs(2));
@@ -111,7 +139,7 @@ async fn serve_on(
         let accepted = tokio::select!{
             a=listener.accept()=>a,
             _=cleanup.tick()=>{let h=hub.clone();if !matches!(tokio::task::spawn_blocking(move||h.sweep()).await,Ok(Ok(()))){eprintln!("暂存清理失败，将自动重试");}continue;}
-            _=evict.tick()=>{hub.evict_waiters();continue;}
+            _=evict.tick()=>{hub.evict_waiters();registry.sweep(unix_secs());continue;}
         };
         // 一次 accept 错误（对端在 accept 之前就发了 RST 之类）只丢这一条连接。
         let Some((socket, _)) = accept_outcome(accepted) else {
@@ -128,14 +156,15 @@ async fn serve_on(
         id = id.checked_add(1).ok_or("connection counter exhausted")?;
         let identity = identity.clone();
         let bus = bus.clone();let hub=hub.clone();let live_capacity=live_capacity.clone();
+        let registry=registry.clone();let pipe_capacity=pipe_capacity.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = relay_session(socket, &identity, bus, id,hub,live_capacity).await;
+            let _ = relay_session(socket, &identity, bus, id,hub,live_capacity,registry,pipe_capacity).await;
         });
     }
 }
 
-/// accept 的结果：成功就放行这条连接，失败只记一行诊断并跳过本次。
+/// accept 的结果：成功就放行这条连接，失败只记一行日志并跳过本次。
 ///
 /// 判据只有一条——**失败不能终止监听循环**：Windows 上一个客户端被强行结束、
 /// 在 accept 之前发了 RST，accept 就会返回错误；若此时退出，任何人都能一条连接打死中继。
@@ -158,12 +187,18 @@ async fn relay_session(
     identity: &crate::network::tls::TlsCertIdentity,
     bus: broadcast::Sender<Arc<Publication>>,
     id: u64, hub:Arc<durable::server::Hub>, live_capacity:Arc<Semaphore>,
+    registry:Arc<PipeRegistry>, pipe_capacity:Arc<Semaphore>,
 ) -> Result<()> {
     socket.set_nodelay(true)?;
     let mut stream = timeout(LIMIT, tls::accept_relay_tls(socket, identity)).await??;
     let mut magic = [0; 4];
     timeout(LIMIT, stream.read_exact(&mut magic)).await??;
     if &magic==durable::MAGIC {return durable::server::serve(&mut stream,hub).await;}
+    // NYB4：大文件通道单列池，许可拿到就活到 serve 返回；池满只关这一条连接。
+    if &magic == durable::pipe::MAGIC {
+        let _permit = pipe_capacity.try_acquire_owned().map_err(|_| "中继管道连接已满")?;
+        return durable::pipe::relay::serve(stream, &hub, &registry, PipeLimits::default()).await;
+    }
     if &magic != MAGIC {
         return Err("中继协议版本不匹配".into());
     }
@@ -245,6 +280,20 @@ impl<'a> RelayEndpoint<'a> {
 
     async fn connect(&self, pins: FingerprintSet) -> Result<Box<dyn AsyncStream>> {self.connect_protocol(pins,MAGIC).await}
     async fn connect_protocol(&self, pins: FingerprintSet,magic:&[u8;4]) -> Result<Box<dyn AsyncStream>> {
+        let mut tls = self.dial(pins, magic).await?;
+        let mut ready = [0; 4];
+        let echoed=timeout(LIMIT,tls.read_exact(&mut ready)).await;
+        if !matches!(echoed, Ok(Ok(_))) || &ready != magic {
+            return Err("中继未就绪，请确认客户端和中继都已更新且有空余连接".into());
+        }
+        Ok(tls)
+    }
+    /// 建连到「magic 已写出去」这一步：socket（含 Tor 分支）→ 引脚校验的 TLS → 写 magic。
+    ///
+    /// 只做到这里，是因为各代协议的「就绪」定义不同：NYB2/NYB3 由中继回显 4 字节 magic，
+    /// NYB4 则由中继先发 32 字节 challenge、没有回显。回显校验留在 [Self::connect_protocol]，
+    /// 不读回显的通道走 [Self::connect_pipe]。
+    async fn dial(&self, pins: FingerprintSet, magic: &[u8;4]) -> Result<Box<dyn AsyncStream>> {
         timeout(LIMIT, async {
             let socket: Box<dyn AsyncStream> = if self.via_tor {
                 #[cfg(target_os = "android")]
@@ -263,13 +312,14 @@ impl<'a> RelayEndpoint<'a> {
             let mut tls = connect_tls_pinned_set(socket, self.host, Some(pins)).await?;
             tls.write_all(magic).await?;
             tls.flush().await?;
-            let mut ready = [0; 4];
-            if tls.read_exact(&mut ready).await.is_err() || &ready != magic {
-                return Err("中继未就绪，请确认客户端和中继都已更新且有空余连接".into());
-            }
             Ok::<Box<dyn AsyncStream>, Error>(Box::new(tls))
         })
         .await?
+    }
+    /// NYB4 管道通道：TLS 之后中继先发 32 字节 challenge、没有 4 字节就绪回显，
+    /// 所以只建连不读回显，challenge 留给调用方（pull_client::admit）自己读。
+    pub(crate) async fn connect_pipe(&self, pins: FingerprintSet) -> Result<Box<dyn AsyncStream>> {
+        self.dial(pins, durable::pipe::MAGIC).await
     }
 }
 
@@ -479,5 +529,19 @@ mod tests {
         let client = client.await.unwrap().unwrap();
         assert_eq!(peer, client.local_addr().unwrap());
         assert_eq!(stream.peer_addr().unwrap(), peer);
+    }
+
+    /// NYB4 的分流靠 magic 四字节：三个常量互不相同，否则会把大文件连接当成 NYB2/NYB3。
+    /// Registry 没有起始状态，配额表必须从空开始，否则重启后的第一条传输就会被拒。
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn pipe_magic_is_distinct_and_registry_starts_empty() {
+        assert_ne!(durable::pipe::MAGIC, MAGIC);
+        assert_ne!(durable::pipe::MAGIC, durable::MAGIC);
+        assert_ne!(MAGIC, durable::MAGIC);
+        let registry = PipeRegistry::new(PipeLimits::default());
+        assert_eq!(registry.slots(), 0);
+        let usage = registry.room_usage(&[7u8; 32]);
+        assert_eq!((usage.active, usage.bytes_24h, usage.transfers_24h), (0, 0, 0));
     }
 }

@@ -3,15 +3,15 @@
 //! 对应设计稿 `scratch/next/design-pull-channel.md` 的 §1/§2/§6，是 §7.4 的第 1 步：只有纯逻辑，
 //! 没有 IO、没有网络、不碰 NYB3 的任何字节；中继配对、种子侧、拉取侧、会话接线在后续步骤做。
 //! 符号此刻还没有调用方，整文件放行 dead_code；接完线的那一步应当删掉下面这行。
-#![allow(dead_code)]
-
+//! MAGIC 与 relay 子树的可见性放宽到 board 可见，供 board.rs 按 magic 分流；其余不动。
 use super::{fingerprint, tagged, valid_id, Result};
 use crate::basename::sanitize_download_basename;
 use crate::crypto::{kdf, sealed_box};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::time::Duration;
 
 /// 数据面 magic：TLS 之后与 NYB3 同一个分流点识别。
-pub(super) const MAGIC: &[u8; 4] = b"NYB4";
+pub(in crate::network::board) const MAGIC: &[u8; 4] = b"NYB4";
 /// 所有帧固定的 5 字节头：`[kind:u8][transfer:u32 BE]`。
 pub(super) const HEADER: usize = 5;
 const NO_CHUNK: u32 = 0;
@@ -39,6 +39,15 @@ pub(super) const DONE: u8 = 0x0A;
 pub(super) const ABORT: u8 = 0x0B;
 pub(super) const PING: u8 = 0x0C;
 pub(super) const PONG: u8 = 0x0D;
+
+/// 无进展看门狗的死线：连续这么久只有 PING/PONG 就判死。**PING 只探活，不续命**：三处数据面
+/// （relay 的 link、seed 的请求循环、puller 的收帧）都用它，而且都只由下文 [`advances`] 的帧
+/// 刷新。比单次读超时（30 s）长，比挂起配对的 120 s 短。
+pub(super) const PROGRESS_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// 「有进展」的帧：收到它就说明传输真在往前走。PING/PONG 只探活，PAIRED/DONE/ABORT 是控制
+/// 信号，都不算。
+pub(super) fn advances(kind: u8) -> bool { matches!(kind, DATA | MANIFEST | ACK | PROOF) }
 
 /// 帧白名单：(名字, 整帧上限)。未知码返回 None —— 这是中继拒绝陌生字节的唯一入口。
 fn kind_meta(code: u8, chunk: u32) -> Option<(&'static str, usize)> {
@@ -246,14 +255,18 @@ pub(super) fn abort_parse(frame: &Frame) -> Result<(u8, String)> {
     }
     Ok((code, String::from_utf8(msg.to_vec())?))
 }
-/// PING / PONG：空载荷。
+/// PING / PONG：空载荷。PING 只探活、不续命（三处 PROGRESS 看门狗见 relay/seed/puller 的注释）。
+/// 当前没有生产调用方（探活由对端发起），只留给 pipe/tests.rs 造帧，所以按测试用编译。
+#[cfg(test)]
 pub(super) fn ping(transfer: u32) -> Result<Vec<u8>> { plain(PING, transfer, &[]) }
 pub(super) fn pong(transfer: u32) -> Result<Vec<u8>> { plain(PONG, transfer, &[]) }
 
 pub(super) const CHUNK_64K: u32 = 64 * 1024;
 pub(super) const CHUNK_256K: u32 = 256 * 1024;
 pub(super) const CHUNK_1M: u32 = 1024 * 1024;
-/// 片数上限（清单最长 65536 x 32B = 2 MiB）。
+/// 片数上限（清单最长 65536 x 32B = 2 MiB）。按 1 MiB 一档算，卡片能表达的最大体积是
+/// 65536 x 1 MiB = 64 GiB —— 中继的单次传输上限（relay.rs 的 `MAX_TRANSFER_BYTES`）就是
+/// 这个数，两处必须一起改。
 pub(super) const MAX_CHUNKS: u32 = 65536;
 const SIZE_SMALL: u64 = 64 * 1024 * 1024;
 const SIZE_MEDIUM: u64 = 1024 * 1024 * 1024;
@@ -556,6 +569,10 @@ pub(super) fn id32(s: &str) -> Result<[u8; 32]> {
 pub(super) fn id_hex(id: &[u8; 32]) -> String { hex::encode(id) }
 
 /// 控制消息共用的一套尺：类型字、3072 字节上限、逐消息的字段校验。
+///
+/// 生产代码里还没有收发方（控制面接线在 `durable/pull_client.rs` 那一步），目前只有
+/// pipe/tests.rs 覆盖这四个消息；接线落地时删掉下面这行。
+#[allow(dead_code)]
 trait Control: Sized + Serialize + DeserializeOwned {
     const KIND: &'static str;
     fn kind(&self) -> &str;
@@ -699,5 +716,9 @@ impl Control for CardWithdraw {
     fn body(&self) -> Result<()> { id32(&self.cid).map(|_| ()) }
 }
 
+pub(super) mod puller;
+#[cfg(not(target_os = "android"))] pub(in crate::network::board) mod relay;
+pub(super) mod seed;
+pub(super) mod state;
 #[cfg(test)]
 mod tests;
