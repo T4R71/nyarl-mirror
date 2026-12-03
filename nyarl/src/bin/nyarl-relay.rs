@@ -63,11 +63,38 @@ fn split_data_root(args: Vec<String>) -> Result<(Option<std::path::PathBuf>, Vec
     Ok((root, rest))
 }
 
+const USAGE: &str = concat!(
+    "usage: nyarl-relay [--data-root PATH] --board [PORT|IP:PORT]",
+    "\n  --data-root PATH  data root directory",
+    "\n  --version         print version and exit",
+    "\n  --help            print this help and exit\n",
+);
+
+fn print_version_or_help(args: &[String]) -> bool {
+    for arg in args {
+        match arg.as_str() {
+            "--version" => {
+                println!("nyarl {}", env!("CARGO_PKG_VERSION"));
+                return true;
+            }
+            "--help" => {
+                print!("{USAGE}");
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if print_version_or_help(&args) {
+        return;
+    }
     nyarl::network::secure::secure_init();
 
     // 数据根先装好：中继证书身份与房间数据都跟着它走。
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let (data_root_arg, args) = match split_data_root(args) {
         Ok(split) => split,
         Err(error) => {

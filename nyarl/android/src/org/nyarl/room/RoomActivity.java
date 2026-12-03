@@ -29,6 +29,7 @@ public final class RoomActivity extends Activity {
     private final List<String> members=new ArrayList<>();
     private final Deque<Entry> history=new ArrayDeque<>();
     private final Map<String,Card> cards=new LinkedHashMap<>();
+    private final PullState pulls=new PullState();
     private final Set<String> offered=new HashSet<>();
     private final List<String> pendingOffers=new ArrayList<>();
     private LinearLayout root,page,list,controls,cardPanel,cardRows;
@@ -57,7 +58,6 @@ public final class RoomActivity extends Activity {
         TextView title,detail,state;
         Button load,drop;
         String cardName="",cid="";
-        boolean busy;
     }
     @Override public void onCreate(Bundle state) {
         super.onCreate(null);
@@ -238,6 +238,8 @@ public final class RoomActivity extends Activity {
             case "pull":progress(e.optString(1,""),e.optLong(2),e.optLong(3));break;
             case "pulldone":pulled(e.optString(1,""),e.optString(2,""));break;
             case "pullfail":failed(e.optString(1,""));break;
+            // 后端拒绝/失败：/pull 被当场拒绝只来一条 problem，卡片必须复位成可重试。
+            case "problem":rejected(e.optString(1,""));break;
             case "notice":hint(e.getString(1));break;
             case "removed":leave("你已被移出房间");break;
         }
@@ -287,30 +289,60 @@ public final class RoomActivity extends Activity {
     }
     private void pull(Card c){
         if(!send(7,c.cid,null))return;
-        c.busy=true;c.load.setEnabled(false);c.load.setText("下载中…");
-        c.state.setVisibility(View.VISIBLE);c.state.setText("已请求，等待对方接受");
+        if(!pulls.request(c.cid))return;
+        loading(c,"已请求，等待对方接受");
     }
     private void drop(Card c){
         if(!send(8,c.cid,null))return;
+        pulls.finish(c.cid);
         offered.remove(c.cid);cards.remove(c.cid);cardRows.removeView(c.row);
         if(cards.isEmpty())cardPanel.setVisibility(View.GONE);
     }
-    private Card busy(String name){
-        for(Card c:cards.values())if(c.busy&&(name.isEmpty()||name.equals(c.cardName)))return c;
+    /** 还在等的那张同名卡：进度只认它，免得把「给别人做种」的进度画到下载卡上。 */
+    private Card pending(String name){
+        if(name.isEmpty())return null;
+        for(Card c:cards.values())if(pulls.isPending(c.cid)&&name.equals(c.cardName))return c;
         return null;
     }
+    /** 结果事件只带文件名：先认还在等的那张，没有再退到任意同名卡（落盘的一定是下载）。 */
+    private Card source(String name){
+        Card c=pending(name);
+        if(c!=null)return c;
+        if(name.isEmpty())return null;
+        for(Card c2:cards.values())if(name.equals(c2.cardName))return c2;
+        return null;
+    }
+    private Card target(String cid){return cid==null?null:cards.get(cid);}
+    private void loading(Card c,String line){
+        c.load.setEnabled(false);c.load.setText("下载中…");
+        c.state.setVisibility(View.VISIBLE);c.state.setText(line);
+    }
+    /** 回到可重试：按钮复原，卡片留下这次的结果。 */
+    private void rearm(Card c,String line){
+        pulls.finish(c.cid);
+        c.load.setEnabled(true);c.load.setText("下载");
+        c.state.setVisibility(View.VISIBLE);c.state.setText(line);
+    }
     private void progress(String name,long done,long total){
-        Card c=busy(name);if(c!=null)c.state.setText("已拉取 "+human(done)+"/"+human(total));
+        Card c=pending(name);if(c==null)return;
+        pulls.accepted(c.cid);
+        loading(c,"已拉取 "+human(done)+"/"+human(total));
     }
     private void pulled(String name,String path){
-        Card c=busy(name);if(c==null)return;
-        c.busy=false;c.load.setEnabled(true);c.load.setText("下载");
-        c.state.setVisibility(View.VISIBLE);c.state.setText("已下载："+path);
+        Card c=source(name);
+        if(c==null){hint("已下载："+path);return;}
+        rearm(c,"已下载："+path);
     }
     private void failed(String reason){
-        Card c=busy("");if(c==null)return;
-        c.busy=false;c.load.setEnabled(true);c.load.setText("下载");
-        c.state.setVisibility(View.VISIBLE);c.state.setText("失败："+reason);
+        Card c=target(pulls.fail());
+        if(c==null){hint("拉取失败："+reason);return;}
+        rearm(c,"失败："+reason+"，可重试");
+    }
+    /** /pull 被后端当场拒绝：只来一条 Problem，不带卡片，归给最早一单还在等接受的卡。 */
+    private void rejected(String reason){
+        Card c=target(pulls.reject());
+        if(c==null){hint(reason);return;}
+        rearm(c,"失败："+reason+"，可重试");
     }
     private static String tail(String name){return name.length()<=26?name:"…"+name.substring(name.length()-26);}
     private static String human(long size){
@@ -423,7 +455,7 @@ public final class RoomActivity extends Activity {
         long id=session;session=0;if(id!=0)Bridge.close(id);
         displayGeneration++;checkingDisplay=false;persistent=false;pendingDisplay=null;lastIncoming=null;participants=null;
         history.clear();members.clear();names.clear();lastOwn=null;saveBytes=null;fileRequest=0;
-        heldBytes=0;nextMember=0;device="";joined=false;offered.clear();pendingOffers.clear();cards.clear();
+        heldBytes=0;nextMember=0;device="";joined=false;offered.clear();pendingOffers.clear();cards.clear();pulls.clear();
         if(list!=null)list.removeAllViews();list=null;draft=null;controls=null;scroll=null;roomTitle=null;cardPanel=null;cardRows=null;
     }
     private void leave(String why){reset();home(why);}

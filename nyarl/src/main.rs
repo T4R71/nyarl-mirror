@@ -53,10 +53,36 @@ fn select_client() -> Result<Option<Vec<String>>, String> {
     Ok(Some(args))
 }
 
-fn main() {
-    nyarl::network::secure::secure_init();
+const USAGE: &str = concat!(
+    "用法：nyarl 或 nyarl group create|join ...",
+    "\n  --data-root PATH  指定数据根目录",
+    "\n  --version         打印版本并退出",
+    "\n  --help            打印本说明并退出\n",
+);
 
+fn print_version_or_help(args: &[String]) -> bool {
+    for arg in args.iter().skip(1) {
+        match arg.as_str() {
+            "--version" => {
+                println!("nyarl {}", env!("CARGO_PKG_VERSION"));
+                return true;
+            }
+            "--help" => {
+                print!("{USAGE}");
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if print_version_or_help(&args) {
+        return;
+    }
+    nyarl::network::secure::secure_init();
     // 数据根：--data-root → NYARL_DATA_ROOT → 当前目录。日志、状态文件、聊天窗口
     // 子进程都要看同一个根，所以先装好再开日志，并把结果写回环境给子进程继承。
     let explicit_root = nyarl::brand::data_root_from_args(args.iter().skip(1).cloned());

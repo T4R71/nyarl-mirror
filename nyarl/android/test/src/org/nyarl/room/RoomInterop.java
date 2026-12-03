@@ -62,7 +62,7 @@ public final class RoomInterop extends Instrumentation {
                 break;
             case "delivered":case "members":case "submitted":
                 throw new IllegalStateException("unexpected roster or recipient count");
-            case "notice":
+            case "notice":case "problem":
                 if(finished && sawFile && "已提交投递".equals(e.getString(1)))Bridge.close(id);
                 break;
         }

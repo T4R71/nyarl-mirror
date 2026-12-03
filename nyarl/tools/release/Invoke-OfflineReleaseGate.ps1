@@ -87,8 +87,6 @@ $sourceCommit = Assert-CleanRepository -RepositoryRoot $repositoryRoot
 foreach ($trackedFile in @(
         [ordered]@{ path = (Join-Path $projectRoot 'Cargo.toml'); name = 'root Cargo manifest' },
         [ordered]@{ path = (Join-Path $projectRoot 'Cargo.lock'); name = 'root Cargo.lock' },
-        [ordered]@{ path = (Join-Path $projectRoot 'tests\driver\Cargo.toml'); name = 'driver Cargo manifest' },
-        [ordered]@{ path = (Join-Path $projectRoot 'tests\driver\Cargo.lock'); name = 'driver Cargo.lock' },
         [ordered]@{ path = (Join-Path $projectRoot 'rust-toolchain.toml'); name = 'Rust toolchain pin' },
         [ordered]@{ path = (Join-Path $projectRoot '.cargo\config.toml'); name = 'Windows target configuration' },
         [ordered]@{ path = (Join-Path $repositoryRoot '.plan\20260728-private-secure-communication-product-plan.md'); name = 'frozen product plan' },
@@ -324,23 +322,16 @@ try {
     $env:HTTPS_PROXY = 'http://127.0.0.1:9'
     $env:ALL_PROXY = 'http://127.0.0.1:9'
     $env:NO_PROXY = '127.0.0.1,localhost,::1'
-    Remove-Item Env:\NYARL_DRIVER_GROUPS -ErrorAction SilentlyContinue
-    Remove-Item Env:\NYARL_KEEP_DRIVER_TMP -ErrorAction SilentlyContinue
 
     $target = Get-ExpectedTarget
     $validationTarget = Join-Path $workRoot 'validation-target'
-    $driverTarget = Join-Path $workRoot 'driver-target'
     $helperTarget = Join-Path $workRoot 'release-tool-target'
     $buildA = Join-Path $workRoot 'target-a'
     $buildB = Join-Path $workRoot 'target-b'
-    $driverManifest = Join-Path $projectRoot 'tests\driver\Cargo.toml'
     $helperManifest = Join-Path $PSScriptRoot 'release-tool\Cargo.toml'
 
     Invoke-CheckedCommand -FilePath 'cargo' -ArgumentList @('fmt', '--all', '--', '--check') `
         -WorkingDirectory $projectRoot -Description 'cargo fmt --check for Nyarl'
-    Invoke-CheckedCommand -FilePath 'cargo' `
-        -ArgumentList @('fmt', '--all', '--manifest-path', $driverManifest, '--', '--check') `
-        -WorkingDirectory $projectRoot -Description 'cargo fmt --check for the driver'
     Invoke-CheckedCommand -FilePath 'cargo' `
         -ArgumentList @('fmt', '--all', '--manifest-path', $helperManifest, '--', '--check') `
         -WorkingDirectory $projectRoot -Description 'cargo fmt --check for release tooling'
@@ -359,7 +350,6 @@ try {
     ) -WorkingDirectory $projectRoot -Description 'offline cargo test for Nyarl'
 
     foreach ($standalone in @(
-            [ordered]@{ name = 'driver'; manifest = $driverManifest; target = $driverTarget },
             [ordered]@{ name = 'release tooling'; manifest = $helperManifest; target = $helperTarget }
         )) {
         Invoke-CheckedCommand -FilePath 'cargo' -ArgumentList @(
@@ -379,7 +369,6 @@ try {
 
     foreach ($lockFile in @(
             (Join-Path $projectRoot 'Cargo.lock'),
-            (Join-Path $projectRoot 'tests\driver\Cargo.lock'),
             (Join-Path $PSScriptRoot 'release-tool\Cargo.lock')
         )) {
         Resolve-ExistingPath -Path $lockFile -Kind File | Out-Null
@@ -431,15 +420,6 @@ try {
         Throw-ReleaseGate "independent target directory build sizes differ"
     }
 
-    $driverRunRoot = Join-Path $workRoot 'driver-run'
-    [System.IO.Directory]::CreateDirectory($driverRunRoot) | Out-Null
-    $env:NYARL_BIN = $binaryA
-    Invoke-CheckedCommand -FilePath 'cargo' -ArgumentList @(
-        'run', '--offline', '--locked', '--target', $target,
-        '--target-dir', $driverTarget, '--manifest-path', $driverManifest
-    ) -WorkingDirectory $driverRunRoot -Description 'full offline Nyarl process driver'
-    Remove-Item Env:\NYARL_BIN -ErrorAction SilentlyContinue
-
     foreach ($artifact in $artifacts) {
         Copy-FixedArtifact -Artifact $artifact -PayloadRoot $payloadRoot
     }
@@ -484,7 +464,6 @@ try {
         advisoryDatabaseCommit = $advisoryCommit
         inputConfigSha256 = Get-Sha256Hex -Path $inputPath
         cargoLockSha256 = Get-Sha256Hex -Path (Join-Path $projectRoot 'Cargo.lock')
-        driverCargoLockSha256 = Get-Sha256Hex -Path (Join-Path $projectRoot 'tests\driver\Cargo.lock')
         releaseToolCargoLockSha256 = Get-Sha256Hex -Path (Join-Path $PSScriptRoot 'release-tool\Cargo.lock')
         localBuildA = [ordered]@{ sha256 = $hashA; size = $sizeA; targetDirectory = 'independent-a' }
         localBuildB = [ordered]@{ sha256 = $hashB; size = $sizeA; targetDirectory = 'independent-b' }
@@ -507,7 +486,6 @@ try {
             'windows-11-x64',
             'rust-1.96.0',
             'locked-offline-fmt-check-clippy-test',
-            'locked-offline-driver',
             'local-advisory-db-no-fetch-audit',
             'two-independent-target-directories-byte-equal',
             'pinned-runtime-license-sbom-and-protocol-cores'

@@ -4,7 +4,26 @@
 
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+use std::io::Write as _;
+
+const USAGE: &str = concat!(
+    "usage: nyarl-gui [--version]",
+    "\n  --version  print version and exit",
+    "\n  --help     print this help and exit\n",
+);
+
 fn main() -> std::process::ExitCode {
+    // 版本与帮助只写标准输出，不启动界面；GUI 子系统下没有控制台，写失败就算了。
+    for arg in std::env::args().skip(1) {
+        if arg.as_str() == "--version" {
+            let _ = writeln!(std::io::stdout(), "nyarl {}", env!("CARGO_PKG_VERSION"));
+            return std::process::ExitCode::SUCCESS;
+        }
+        if arg.as_str() == "--help" {
+            let _ = write!(std::io::stdout(), "{USAGE}");
+            return std::process::ExitCode::SUCCESS;
+        }
+    }
     nyarl::network::secure::secure_init();
     match nyarl::ui::gui::run() {
         Ok(()) => std::process::ExitCode::SUCCESS,

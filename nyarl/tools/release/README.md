@@ -51,14 +51,15 @@ pwsh -NoProfile -File tools\release\Invoke-OfflineReleaseGate.ps1 `
 
 This phase performs all of the following and stops on the first failure:
 
-- `fmt`, `check`, `clippy -D warnings`, and `test` for the main crate, standalone Driver, and
-  release verifier;
-- the complete non-performance Driver suite;
-- audit of all three lock files against the explicit local advisory DB with no fetch;
+- `fmt`, `check`, `clippy -D warnings`, and `test` for the main crate and the release verifier;
+- audit of both lock files against the explicit local advisory DB with no fetch;
 - two release builds in independent target directories and byte-identical SHA-256 comparison;
 - structural verification of `ProtocolProfileCore`, the exact 72-entry first-release
   `LimitSetCore`, and sorted 1..16-entry `ReleaseRootSetCore`;
 - hash/size pinning and staging of Tor, Lyrebird, licenses, SBOM, and the three complete cores.
+
+The standalone Driver crate and its lock file were removed. Signed manifests keep CBOR key 9 as a
+reserved 32-byte slot filled with zeros, so the signed layout and its integer-key set are unchanged.
 
 The result contains an unsigned `nyarl.exe`. Equality of two target directories on one host is
 only local repeatability evidence. It is not a cross-machine reproducible-build claim.

@@ -140,7 +140,6 @@ struct ManifestInput {
     rust_toolchain: String,
     target: String,
     cargo_lock_sha256: String,
-    driver_cargo_lock_sha256: String,
     release_tool_cargo_lock_sha256: String,
     advisory_database_commit: String,
     cargo_audit_version: String,
@@ -189,7 +188,8 @@ struct Manifest {
     rust_toolchain: String,
     target: String,
     cargo_lock_sha256: [u8; 32],
-    driver_cargo_lock_sha256: [u8; 32],
+    // Retired slot: the standalone driver crate is gone; key 9 stays a 32-byte hash in the signed layout.
+    retired_cargo_lock_sha256: [u8; 32],
     release_tool_cargo_lock_sha256: [u8; 32],
     advisory_database_commit: [u8; 20],
     cargo_audit_version: String,
@@ -218,7 +218,6 @@ struct ManifestSummary {
     rust_toolchain: String,
     target: String,
     cargo_lock_sha256: String,
-    driver_cargo_lock_sha256: String,
     release_tool_cargo_lock_sha256: String,
     advisory_database_commit: String,
     cargo_audit_version: String,
@@ -395,10 +394,7 @@ impl Manifest {
             rust_toolchain: input.rust_toolchain,
             target: input.target,
             cargo_lock_sha256: parse_hex_array::<32>(&input.cargo_lock_sha256, "cargoLockSha256")?,
-            driver_cargo_lock_sha256: parse_hex_array::<32>(
-                &input.driver_cargo_lock_sha256,
-                "driverCargoLockSha256",
-            )?,
+            retired_cargo_lock_sha256: [0_u8; 32],
             release_tool_cargo_lock_sha256: parse_hex_array::<32>(
                 &input.release_tool_cargo_lock_sha256,
                 "releaseToolCargoLockSha256",
@@ -437,7 +433,7 @@ impl Manifest {
                 6 => cbor_text(&mut output, &self.rust_toolchain),
                 7 => cbor_text(&mut output, &self.target),
                 8 => cbor_bytes(&mut output, &self.cargo_lock_sha256),
-                9 => cbor_bytes(&mut output, &self.driver_cargo_lock_sha256),
+                9 => cbor_bytes(&mut output, &self.retired_cargo_lock_sha256),
                 10 => cbor_bytes(&mut output, &self.release_tool_cargo_lock_sha256),
                 11 => cbor_bytes(&mut output, &self.advisory_database_commit),
                 12 => cbor_text(&mut output, &self.cargo_audit_version),
@@ -477,7 +473,7 @@ impl Manifest {
         let rust_toolchain = read_key_text(&mut reader, 6, 128)?;
         let target = read_key_text(&mut reader, 7, 128)?;
         let cargo_lock_sha256 = read_key_array::<32>(&mut reader, 8)?;
-        let driver_cargo_lock_sha256 = read_key_array::<32>(&mut reader, 9)?;
+        let retired_cargo_lock_sha256 = read_key_array::<32>(&mut reader, 9)?;
         let release_tool_cargo_lock_sha256 = read_key_array::<32>(&mut reader, 10)?;
         let advisory_database_commit = read_key_array::<20>(&mut reader, 11)?;
         let cargo_audit_version = read_key_text(&mut reader, 12, 64)?;
@@ -514,7 +510,7 @@ impl Manifest {
             rust_toolchain,
             target,
             cargo_lock_sha256,
-            driver_cargo_lock_sha256,
+            retired_cargo_lock_sha256,
             release_tool_cargo_lock_sha256,
             advisory_database_commit,
             cargo_audit_version,
@@ -605,7 +601,6 @@ impl Manifest {
             rust_toolchain: self.rust_toolchain.clone(),
             target: self.target.clone(),
             cargo_lock_sha256: hex::encode(self.cargo_lock_sha256),
-            driver_cargo_lock_sha256: hex::encode(self.driver_cargo_lock_sha256),
             release_tool_cargo_lock_sha256: hex::encode(self.release_tool_cargo_lock_sha256),
             advisory_database_commit: hex::encode(self.advisory_database_commit),
             cargo_audit_version: self.cargo_audit_version.clone(),

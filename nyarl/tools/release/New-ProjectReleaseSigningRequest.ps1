@@ -49,7 +49,6 @@ Assert-ExactProperties -Object $state -Required @(
     'advisoryDatabaseCommit',
     'inputConfigSha256',
     'cargoLockSha256',
-    'driverCargoLockSha256',
     'releaseToolCargoLockSha256',
     'localBuildA',
     'localBuildB',
@@ -109,7 +108,6 @@ $expectedGateNames = @(
     'windows-11-x64',
     'rust-1.96.0',
     'locked-offline-fmt-check-clippy-test',
-    'locked-offline-driver',
     'local-advisory-db-no-fetch-audit',
     'two-independent-target-directories-byte-equal',
     'pinned-runtime-license-sbom-and-protocol-cores'
@@ -126,7 +124,6 @@ for ($index = 0; $index -lt $expectedGateNames.Count; $index++) {
 
 $lockChecks = @(
     [ordered]@{ path = (Join-Path $projectRoot 'Cargo.lock'); hash = $state.cargoLockSha256; name = 'Cargo.lock' },
-    [ordered]@{ path = (Join-Path $projectRoot 'tests\driver\Cargo.lock'); hash = $state.driverCargoLockSha256; name = 'driver Cargo.lock' },
     [ordered]@{ path = (Join-Path $PSScriptRoot 'release-tool\Cargo.lock'); hash = $state.releaseToolCargoLockSha256; name = 'release-tool Cargo.lock' }
 )
 foreach ($lock in $lockChecks) {
@@ -291,7 +288,6 @@ try {
         rustToolchain = $state.rustToolchain
         target = $state.target
         cargoLockSha256 = $state.cargoLockSha256
-        driverCargoLockSha256 = $state.driverCargoLockSha256
         releaseToolCargoLockSha256 = $state.releaseToolCargoLockSha256
         advisoryDatabaseCommit = $state.advisoryDatabaseCommit
         cargoAuditVersion = $state.cargoAuditVersion

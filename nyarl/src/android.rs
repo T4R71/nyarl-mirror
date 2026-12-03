@@ -139,7 +139,10 @@ fn dispatch(env: &mut JNIEnv, sink: &JObject, event: BoardEvent) -> jni::errors:
         Pull { name, done, total, .. } => json!(["pull", name, done, total]),
         PullDone { name, path, size, .. } => json!(["pulldone", name, path, size]),
         PullFailed { reason } => json!(["pullfail", reason]),
-        Info(line) | Problem(line) => json!(["notice", line]),
+        Info(line) => json!(["notice", line]),
+        // 拒绝/失败走单独的标签：`/pull` 被后端当场拒绝只会发一条 Problem，Android 靠这个标签
+        // 把卡片的「下载中…」复位成可重试；Info 是提示，不算拒绝。
+        Problem(line) => json!(["problem", line]),
         Removed => json!(["removed"]),
     };
     notify(env, sink, meta, None)

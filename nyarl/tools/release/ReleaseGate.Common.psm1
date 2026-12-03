@@ -450,7 +450,7 @@ function Assert-CleanBuildEnvironment {
             $_.Name -cmatch '^CARGO_PROFILE_' -or
             $_.Name -cmatch '^CARGO_TARGET_.*_(LINKER|RUNNER|RUSTFLAGS)$' -or
             $_.Name -cmatch '^[A-Z0-9_]+_(AR|CC|CXX|LINKER)$' -or
-            $_.Name -cmatch '^NYARL_(BIN|DRIVER_GROUPS|KEEP_DRIVER_TMP)$'
+            $_.Name -cmatch '^NYARL_BIN$'
         } | Select-Object -ExpandProperty Name)
     if ($hits.Count -ne 0) {
         Throw-ReleaseGate "build-affecting environment variables must be unset: $($hits -join ', ')"

@@ -26,7 +26,7 @@ nyarl group open ROOM_ID
 ## 重启和本机多人测试
 
 - **重启中继**时使用同一数据目录。`board-relay/` 下保存 TLS 身份和待投队列，换证书会使已有客户端的校验失败。Windows 启动脚本使用脚本旁的 `data/`，Linux 服务使用 `/var/lib/nyarl-board-relay/`。
-- **中继磁盘配额**由数据目录下的 `quota.json` 决定，内容为 `{"total_bytes": N}`。没有该文件时全局上限 16 GiB，单房上限 256 MiB。改完需重启中继才生效。
+- **中继磁盘配额**由数据目录下的 `quota.json` 决定，内容为 `{"total_bytes": N}`。没有该文件时全局上限 16 GiB，单房离线暂存上限 512 MiB。改完需重启中继才生效。
 - **`quota.json` 只管 NYB3 的离线暂存配额**，与拉取通道无关：大文件不经中继磁盘，改它既不会放行也不会限制 `/offer`、`/pull`。
 - **大文件拉取（NYB4 管道）**在中继侧只做配对准入、白名单转发、限速与记账：中继不读卡片、不写 `.part`，文件内容只在提供方与下载方两端落盘。连接池 64 条（`src/network/board.rs` 的 `pipe_capacity`）；单房 4 条、单成员 4 条并发传输，单成员另有 8 条等待（`durable/pipe/relay.rs` 的 `ROOM_PIPES` / `MEMBER_PIPES` / `MEMBER_WAITING`）。配对等待 30 秒（`PAIR_TTL_SECS`），无进展 45 秒断开（`pipe.rs` 的 `PROGRESS_TIMEOUT`，PING/PONG 不续命）；每方向 6 MiB/s、全局出向 48 MiB/s；单次传输与单房累计各 64 GiB（`MAX_TRANSFER_BYTES` / `MAX_ROOM_BYTES`），用量只记在内存，中继重启清零。
 - **接收中的大文件**分片写在客户端数据根的 `rooms-v6/incoming/<传输号>/`：Unix 上为 0700，Windows 上只允许本人与 SYSTEM 访问。收全的传输带 `done` 标记，不清理；没完成且 header 超过一天（86400 秒加 300 秒余量）的目录在下次启动时删除。
