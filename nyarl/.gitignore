@@ -13,3 +13,5 @@ nyarl-test-output.txt
 nyarl-test-relay.conf
 archive-data-*/
 tmp_r*/
+/board-relay/
+/*-relay/
