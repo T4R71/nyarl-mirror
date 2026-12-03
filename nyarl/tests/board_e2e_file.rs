@@ -188,7 +188,9 @@ impl Relay {
             let refused = handle.take().expect("句柄还在");
             refused.abort();
             let _ = rt.block_on(refused);
-            return Err(format!("{addr} 探活失败（两次都连不上，判定这个回环端口被过滤）"));
+            return Err(format!(
+                "{addr} 探活失败（两次都连不上，判定这个回环端口被过滤）"
+            ));
         }
         Ok(Self {
             probe: RelayProbe::new(handle.take().expect("句柄还在")),
@@ -268,8 +270,7 @@ impl<'a> Peer<'a> {
 
     fn send(&mut self, line: &str) {
         let stdin = self.stdin.as_mut().expect("子进程 stdin 已关闭");
-        writeln!(stdin, "{line}")
-            .unwrap_or_else(|e| panic!("{}写 stdin 失败：{e}", self.label));
+        writeln!(stdin, "{line}").unwrap_or_else(|e| panic!("{}写 stdin 失败：{e}", self.label));
         stdin
             .flush()
             .unwrap_or_else(|e| panic!("{}刷新 stdin 失败：{e}", self.label));
@@ -299,9 +300,7 @@ impl<'a> Peer<'a> {
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => self.fail(needle, &format!("{wait:?} 内超时")),
-                Err(RecvTimeoutError::Disconnected) => {
-                    self.fail(needle, "进程已关闭输出")
-                }
+                Err(RecvTimeoutError::Disconnected) => self.fail(needle, "进程已关闭输出"),
             }
         }
     }
@@ -446,8 +445,7 @@ fn read_full(reader: &mut impl Read, buf: &mut [u8]) -> usize {
 /// 逐块比较两份文件：任何一块不同就报出偏移，内存里同时只有两块 1 MiB。
 fn assert_same_bytes(src: &Path, dst: &Path, total: u64) {
     let mut a = BufReader::new(File::open(src).unwrap_or_else(|e| panic!("打开源文件失败：{e}")));
-    let mut b =
-        BufReader::new(File::open(dst).unwrap_or_else(|e| panic!("打开接收文件失败：{e}")));
+    let mut b = BufReader::new(File::open(dst).unwrap_or_else(|e| panic!("打开接收文件失败：{e}")));
     let mut buf_a = vec![0u8; 1024 * 1024];
     let mut buf_b = vec![0u8; 1024 * 1024];
     let mut offset: u64 = 0;
@@ -461,11 +459,7 @@ fn assert_same_bytes(src: &Path, dst: &Path, total: u64) {
         if n == 0 {
             break;
         }
-        assert_eq!(
-            buf_a[..n],
-            buf_b[..m],
-            "偏移 {offset} 处的块内容不同"
-        );
+        assert_eq!(buf_a[..n], buf_b[..m], "偏移 {offset} 处的块内容不同");
         offset += n as u64;
     }
     assert_eq!(offset, total, "比完的字节数和预期大小不同");
@@ -651,10 +645,7 @@ fn durable_large_file_chunked_transfer_and_size_limit() {
     let dirs_before_deny = incoming_dirs(member_root.path());
     owner.send(&format!("/send {}", too_big.display()));
     let deny = owner.expect_within("传输中止", DENY_WAIT);
-    assert!(
-        deny.contains("128"),
-        "拒绝文案里应有上限 128：{deny:?}"
-    );
+    assert!(deny.contains("128"), "拒绝文案里应有上限 128：{deny:?}");
     println!("超限拒绝文案：{deny}");
 
     // 给可能的迟到帧一点时间，再断言接收端目录没变。

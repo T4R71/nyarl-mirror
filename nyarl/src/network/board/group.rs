@@ -337,7 +337,10 @@ impl Group {
         let mut wraps = Vec::new();
         for (id, pk) in &self.devices {
             if Some(id.as_str()) != removed && id != &self.device {
-                wraps.push(capsule(pk, &rotation_plain(route, generation, key.as_ref()))?);
+                wraps.push(capsule(
+                    pk,
+                    &rotation_plain(route, generation, key.as_ref()),
+                )?);
             }
         }
         let refs: Vec<_> = wraps.iter().map(Vec::as_slice).collect();
@@ -456,7 +459,8 @@ impl Group {
         if !self.state.is_creator() {
             return Ok(());
         }
-        let Some(frame) = Self::room_key_frame(&self.state, &self.devices, &self.device, None, None)?
+        let Some(frame) =
+            Self::room_key_frame(&self.state, &self.devices, &self.device, None, None)?
         else {
             return Ok(());
         };

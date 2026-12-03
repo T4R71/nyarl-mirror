@@ -39,9 +39,18 @@ pub(super) const REJECT_PERMISSION: u8 = 4;
 /// 给界面看的事件。本文件不依赖 terminal.rs，接线留在第 6 步。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(in crate::network::board::durable) enum Event {
-    Progress { cid: String, sent_bytes: u64, total: u64 },
-    Done { cid: String },
-    Failed { cid: String, reason: String },
+    Progress {
+        cid: String,
+        sent_bytes: u64,
+        total: u64,
+    },
+    Done {
+        cid: String,
+    },
+    Failed {
+        cid: String,
+        reason: String,
+    },
 }
 
 /// 一次传输的配对上下文，由中继在 PAIRED 时给出：`(room, cid, seed, puller)` 四元组唯一。
@@ -75,12 +84,23 @@ pub(in crate::network::board::durable) struct Cards {
 
 impl Cards {
     pub(in crate::network::board::durable) fn new(seed: [u8; 32]) -> Self {
-        Self { seed, inner: Arc::new(Mutex::new(BTreeMap::new())) }
+        Self {
+            seed,
+            inner: Arc::new(Mutex::new(BTreeMap::new())),
+        }
     }
 
     /// 建卡片：算出 cid 与清单并登记，返回要 Post 出去的那张卡片。清单流式算，不整份读文件。
-    pub(in crate::network::board::durable) fn offer(&self, path: &Path, file_key: &[u8; 32], expires: u64) -> Result<Card> {
-        let name = path.file_name().and_then(|name| name.to_str()).ok_or("路径没有可用的文件名")?;
+    pub(in crate::network::board::durable) fn offer(
+        &self,
+        path: &Path,
+        file_key: &[u8; 32],
+        expires: u64,
+    ) -> Result<Card> {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("路径没有可用的文件名")?;
         let name = sanitize_download_basename(name)?;
         let meta = std::fs::metadata(path)?;
         if !meta.is_file() {
@@ -112,8 +132,22 @@ impl Cards {
             expires,
         };
         card.json()?;
-        let manifest = Manifest { cid, size, chunk, chunks, hashes };
-        let entry = Entry { path: path.to_path_buf(), size, chunk, seed: self.seed, key: *file_key, manifest, expires };
+        let manifest = Manifest {
+            cid,
+            size,
+            chunk,
+            chunks,
+            hashes,
+        };
+        let entry = Entry {
+            path: path.to_path_buf(),
+            size,
+            chunk,
+            seed: self.seed,
+            key: *file_key,
+            manifest,
+            expires,
+        };
         self.inner.lock().insert(cid, Arc::new(entry));
         Ok(card)
     }
@@ -133,7 +167,8 @@ const SCAN_BUF: usize = 4 * 1024 * 1024;
 
 /// 第 index 片的明文长度：除最后一片外都等于 chunk。
 fn chunk_len(size: u64, chunk: u32, index: u32) -> usize {
-    size.saturating_sub(chunk_offset(index, chunk)).min(u64::from(chunk)) as usize
+    size.saturating_sub(chunk_offset(index, chunk))
+        .min(u64::from(chunk)) as usize
 }
 
 /// 流式算清单：任何时刻只在一个固定缓冲里持有一片明文。
@@ -144,7 +179,8 @@ fn scan_hashes(path: &Path, size: u64, chunk: u32, chunks: u32) -> Result<Vec<[u
     for index in 0..chunks {
         let want = chunk_len(size, chunk, index);
         let body = buf.get_mut(..want).ok_or("片长度超过扫描缓冲")?;
-        file.read_exact(body).map_err(|error| format!("读源文件第 {index} 片失败：{error}"))?;
+        file.read_exact(body)
+            .map_err(|error| format!("读源文件第 {index} 片失败：{error}"))?;
         hashes.push(fingerprint(body));
     }
     Ok(hashes)
@@ -163,14 +199,37 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let Some(entry) = cards.lookup(&pairing.cid) else {
-        return refuse(&mut stream, &pairing, events, true, REJECT_NO_CID, "卡片已撤销或不存在").await;
+        return refuse(
+            &mut stream,
+            &pairing,
+            events,
+            true,
+            REJECT_NO_CID,
+            "卡片已撤销或不存在",
+        )
+        .await;
     };
     if entry.seed != pairing.seed {
-        return refuse(&mut stream, &pairing, events, true, REJECT_PERMISSION, "这张卡片不是本成员报的")
-            .await;
+        return refuse(
+            &mut stream,
+            &pairing,
+            events,
+            true,
+            REJECT_PERMISSION,
+            "这张卡片不是本成员报的",
+        )
+        .await;
     }
     if entry.expires < now() {
-        return refuse(&mut stream, &pairing, events, false, ABORT_EXPIRED, "卡片已过期").await;
+        return refuse(
+            &mut stream,
+            &pairing,
+            events,
+            false,
+            ABORT_EXPIRED,
+            "卡片已过期",
+        )
+        .await;
     }
     let file = match std::fs::File::open(&entry.path) {
         Ok(file) => file,
@@ -178,14 +237,31 @@ where
             // 卡片背后已经没有源文件：撤掉它，别让 /cards 一直留一张永远拉不到的卡。
             let _ = cards.withdraw(&id_hex(&pairing.cid));
             let reason = format!("打不开源文件：{error}");
-            return refuse(&mut stream, &pairing, events, false, ABORT_SOURCE_UNAVAILABLE, &reason)
-                .await;
+            return refuse(
+                &mut stream,
+                &pairing,
+                events,
+                false,
+                ABORT_SOURCE_UNAVAILABLE,
+                &reason,
+            )
+            .await;
         }
     };
     let buf = vec![0u8; entry.chunk as usize];
     let mut pipe = Pipe {
-        stream, pairing, entry, file, buf, idle,
-        life: PROGRESS_TIMEOUT, moved: Instant::now(), cards, events, sent: 0, acked: 0,
+        stream,
+        pairing,
+        entry,
+        file,
+        buf,
+        idle,
+        life: PROGRESS_TIMEOUT,
+        moved: Instant::now(),
+        cards,
+        events,
+        sent: 0,
+        acked: 0,
     };
     pipe.run().await
 }
@@ -210,7 +286,10 @@ where
     // 对端已经断掉时写失败不算种子侧故障：这条管道本来就要关。
     let _ = stream.write_all(&bytes).await;
     if let Some(tx) = events {
-        let _ = tx.send(Event::Failed { cid: id_hex(&pairing.cid), reason: reason.to_string() });
+        let _ = tx.send(Event::Failed {
+            cid: id_hex(&pairing.cid),
+            reason: reason.to_string(),
+        });
     }
     Ok(())
 }
@@ -263,7 +342,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Pipe<'_, S> {
     /// 单次读的时间上限：min(空闲超时, 距上次进展剩下的时间)。后者就是无进展看门狗：不论
     /// 对端发多少 PING/PONG，`moved` 不动，剩余时间一路减到 0 就收场。
     fn wait(&self) -> Duration {
-        self.life.saturating_sub(self.moved.elapsed()).min(self.idle)
+        self.life
+            .saturating_sub(self.moved.elapsed())
+            .min(self.idle)
     }
 
     /// 读超时收场的原因：无进展死线先到就说清「只有 PING/PONG」。
@@ -278,11 +359,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Pipe<'_, S> {
     /// 第二段 challenge：种子发 PROOF_REQ，拉取方必须用 puller 私钥签回（设计 §2.1）。
     async fn prove(&mut self) -> Result<Step> {
         let challenge = rand::random::<[u8; 32]>();
-        self.write(&proof_req(self.pairing.transfer, &challenge)?).await?;
+        self.write(&proof_req(self.pairing.transfer, &challenge)?)
+            .await?;
         let wait = self.wait();
         let frame = match read_frame(&mut self.stream, wait).await {
             Ok(Incoming::Frame(frame)) => frame,
-            Ok(Incoming::Idle) => return self.stop_with(false, ABORT_IDLE, self.idle_reason()).await,
+            Ok(Incoming::Idle) => {
+                return self.stop_with(false, ABORT_IDLE, self.idle_reason()).await
+            }
             Ok(Incoming::Closed) => {
                 self.failed("对端在 PROOF 之前断开");
                 return Ok(Step::Stop);
@@ -290,7 +374,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Pipe<'_, S> {
             Err(error) => return self.stop_with(false, ABORT_FRAME, &error.to_string()).await,
         };
         if frame.kind != PROOF {
-            return self.stop_with(true, REJECT_PERMISSION, "握手没有回 PROOF").await;
+            return self
+                .stop_with(true, REJECT_PERMISSION, "握手没有回 PROOF")
+                .await;
         }
         let sig = proof_parse(&frame)?;
         let body = proof_body(
@@ -301,7 +387,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Pipe<'_, S> {
             &self.pairing.puller,
         );
         if verify_ed(&id_hex(&self.pairing.puller), &body, &enc(sig)).is_err() {
-            return self.stop_with(true, REJECT_PERMISSION, "对端证明不了拉取方私钥").await;
+            return self
+                .stop_with(true, REJECT_PERMISSION, "对端证明不了拉取方私钥")
+                .await;
         }
         Ok(Step::Go)
     }
@@ -312,7 +400,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Pipe<'_, S> {
         let wait = self.wait();
         let frame = match read_frame(&mut self.stream, wait).await {
             Ok(Incoming::Frame(frame)) => frame,
-            Ok(Incoming::Idle) => return self.stop_with(false, ABORT_IDLE, self.idle_reason()).await,
+            Ok(Incoming::Idle) => {
+                return self.stop_with(false, ABORT_IDLE, self.idle_reason()).await
+            }
             Ok(Incoming::Closed) => {
                 self.failed("对端断开");
                 return Ok(Step::Stop);
@@ -327,7 +417,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Pipe<'_, S> {
             DATA | MANIFEST => {
                 let id = match request_id(&frame) {
                     Ok(id) => id,
-                    Err(error) => return self.stop_with(false, ABORT_FRAME, &error.to_string()).await,
+                    Err(error) => {
+                        return self.stop_with(false, ABORT_FRAME, &error.to_string()).await
+                    }
                 };
                 if frame.kind == DATA {
                     self.send_chunk(id).await
@@ -388,7 +480,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Pipe<'_, S> {
             return self.drop_source(ABORT_SOURCE_UNAVAILABLE, &reason).await;
         }
         if fingerprint(&self.buf) != want_hash {
-            return self.drop_source(ABORT_SOURCE_CHANGED, "源文件在 offer 之后被改动").await;
+            return self
+                .drop_source(ABORT_SOURCE_CHANGED, "源文件在 offer 之后被改动")
+                .await;
         }
         let payload = seal_chunk(&self.entry.key, self.entry.chunk, index, offset, &self.buf)?;
         let frame = Frame::new(DATA, self.pairing.transfer, payload).encode(self.entry.chunk)?;
@@ -405,13 +499,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Pipe<'_, S> {
     /// 按段号发一段清单：段内最多 HASHES_PER_PART 个哈希，单独用片密钥封。
     async fn send_manifest(&mut self, part: u32) -> Result<Step> {
         if part >= self.entry.manifest.parts() {
-            return self.stop_with(false, ABORT_OUT_OF_RANGE, "清单段号越界").await;
+            return self
+                .stop_with(false, ABORT_OUT_OF_RANGE, "清单段号越界")
+                .await;
         }
         let payload = match self.entry.manifest.part_payload(&self.entry.key, part) {
             Ok(payload) => payload,
             Err(error) => return self.stop_with(false, ABORT_FRAME, &error.to_string()).await,
         };
-        let frame = Frame::new(MANIFEST, self.pairing.transfer, payload).encode(self.entry.chunk)?;
+        let frame =
+            Frame::new(MANIFEST, self.pairing.transfer, payload).encode(self.entry.chunk)?;
         self.write(&frame).await?;
         Ok(Step::Go)
     }
@@ -424,7 +521,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Pipe<'_, S> {
 
     /// 主动收场：发一帧就结束，并报一次 Failed。
     async fn stop_with(&mut self, use_reject: bool, code: u8, reason: &str) -> Result<Step> {
-        refuse(&mut self.stream, &self.pairing, self.events, use_reject, code, reason).await?;
+        refuse(
+            &mut self.stream,
+            &self.pairing,
+            self.events,
+            use_reject,
+            code,
+            reason,
+        )
+        .await?;
         Ok(Step::Stop)
     }
 
@@ -448,7 +553,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Pipe<'_, S> {
     }
 
     fn failed(&self, reason: &str) {
-        self.emit(Event::Failed { cid: self.cid(), reason: reason.to_string() });
+        self.emit(Event::Failed {
+            cid: self.cid(),
+            reason: reason.to_string(),
+        });
     }
 
     /// 写一整帧并 flush：对端不收就按空闲超时收场，不让种子挂在写里。
@@ -458,7 +566,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Pipe<'_, S> {
             Ok(Err(error)) => return Err(format!("写帧失败：{error}").into()),
             Ok(Ok(_)) => {}
         }
-        self.stream.flush().await.map_err(|error| format!("写帧刷新失败：{error}"))?;
+        self.stream
+            .flush()
+            .await
+            .map_err(|error| format!("写帧刷新失败：{error}"))?;
         Ok(())
     }
 }
@@ -473,7 +584,9 @@ enum Incoming {
 /// MANIFEST / DATA 请求只有 4 字节载荷：段号或片号（设计 §2.2 的段号/片号前缀）。
 fn request_id(frame: &Frame) -> Result<u32> {
     let bytes = frame.payload.get(..4).ok_or("请求帧载荷不足 4 字节")?;
-    Ok(u32::from_be_bytes(bytes.try_into().map_err(|_| "请求帧载荷长度不符")?))
+    Ok(u32::from_be_bytes(
+        bytes.try_into().map_err(|_| "请求帧载荷长度不符")?,
+    ))
 }
 
 /// 种子侧能收到的帧的定长前缀：PROOF 64 字节；ABORT 的文案变长，单独续读。

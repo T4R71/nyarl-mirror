@@ -38,7 +38,12 @@ fn select_client() -> Result<Option<Vec<String>>, String> {
         "2" => "join",
         _ => return Err("请选择 1 或 2".into()),
     };
-    if mode=="join" {return Ok(Some(vec!["join-code".into(),prompt("粘贴群主发来的邀请码")?]));}
+    if mode == "join" {
+        return Ok(Some(vec![
+            "join-code".into(),
+            prompt("粘贴群主发来的邀请码")?,
+        ]));
+    }
     let mut args = vec![
         mode.to_owned(),
         prompt("中继 IP 或域名与端口")?,
@@ -90,10 +95,17 @@ fn main() {
     nyarl::brand::set_data_root(&root);
     std::env::set_var(nyarl::brand::DATA_ROOT_ENV, &root);
 
-    if client_args(&args).is_ok_and(|a|a == ["group","list"]){for id in nyarl::network::board::saved_rooms(){println!("{id}");}return;}
+    if client_args(&args).is_ok_and(|a| a == ["group", "list"]) {
+        for id in nyarl::network::board::saved_rooms() {
+            println!("{id}");
+        }
+        return;
+    }
     let group = client_args(&args).and_then(|args| match args.as_slice() {
         [] => select_client(),
-        [mode, join, options @ ..] if mode == "group" && matches!(join.as_str(),"join-code"|"join-live-code") => {
+        [mode, join, options @ ..]
+            if mode == "group" && matches!(join.as_str(), "join-code" | "join-live-code") =>
+        {
             if !options.is_empty() && !matches!(options, [flag, _] if flag == "--bridge-file") {
                 return Err("请运行 nyarl group join-code，然后在提示处粘贴邀请码。".into());
             }
@@ -121,5 +133,4 @@ fn main() {
         }
         Ok(None) => {}
     }
-
 }

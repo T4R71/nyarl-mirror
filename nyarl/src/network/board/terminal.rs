@@ -26,15 +26,25 @@ pub(crate) enum BoardInput {
     Say(String),
     Remove(String),
     /// 按路径发送大文件（≤128 MiB，分块 Post）；老路径仍走 File(Attachment)
-    SendFile { path: String },
+    SendFile {
+        path: String,
+    },
     /// 停发一次大文件传输；已投的片留在中继，靠过期或确认释放（设计 §4.3）。
     /// 由 GUI/Android 派发；CLI 在发送期间只能敲 /cancel（见 outgoing::send）。
     #[allow(dead_code)]
-    Cancel { xfer_id: [u8; 16] },
+    Cancel {
+        xfer_id: [u8; 16],
+    },
 }
 
 pub(crate) enum BoardEvent {
-    RoomReady{room:String,address:String,pin:String,device:String,members:Option<Vec<String>>},
+    RoomReady {
+        room: String,
+        address: String,
+        pin: String,
+        device: String,
+        members: Option<Vec<String>>,
+    },
     DisplayToken(String),
     Connected {
         address: String,
@@ -51,21 +61,42 @@ pub(crate) enum BoardEvent {
     },
     Members(Vec<String>),
     Sync(Vec<String>),
-    Submitted { digest: [u8; 32], total: usize },
-    Delivered { author: String, digests: Vec<[u8; 32]> },
+    Submitted {
+        digest: [u8; 32],
+        total: usize,
+    },
+    Delivered {
+        author: String,
+        digests: Vec<[u8; 32]>,
+    },
     Invite(String),
     File {
         author: Option<String>,
         file: Attachment,
     },
     /// 拉取通道：新卡片（展示名、字节数、完整 cid、种子数）
-    Card { name: String, size: u64, cid: String, seeds: usize },
+    Card {
+        name: String,
+        size: u64,
+        cid: String,
+        seeds: usize,
+    },
     /// 拉取或分享的进度
-    Pull { name: String, done: u64, total: u64 },
+    Pull {
+        name: String,
+        done: u64,
+        total: u64,
+    },
     /// 拉取完成：已落盘的位置
-    PullDone { name: String, path: String, size: u64 },
+    PullDone {
+        name: String,
+        path: String,
+        size: u64,
+    },
     /// 拉取失败：原因
-    PullFailed { reason: String },
+    PullFailed {
+        reason: String,
+    },
     Problem(String),
     Removed,
     Info(String),
@@ -155,8 +186,10 @@ impl BoardEvent {
     pub(super) fn cli_text(&self) -> Option<String> {
         // 过滤器套住整个 match：Message 之外的文件名、设备 id、邀请码、Info/Problem 同样可能是对端可控文本。
         Some(strip_control(&match self {
-            Self::RoomReady{room,device,..}=>format!("房间已打开 {room}\n本机群内设备 {device}\n已进入聊天"),
-            Self::DisplayToken(_)=>return None,
+            Self::RoomReady { room, device, .. } => {
+                format!("房间已打开 {room}\n本机群内设备 {device}\n已进入聊天")
+            }
+            Self::DisplayToken(_) => return None,
             Self::Connected {
                 owner, device, tor, ..
             } => {
@@ -168,17 +201,46 @@ impl BoardEvent {
             }
             Self::Members(_) => "群成员已更新".into(),
             Self::Sync(ids) if ids.is_empty() => "当前没有待确认的成员".into(),
-            Self::Sync(ids) => format!("{} 位成员近期未确认群名单，仍可发送（{}）",
-                ids.len(), ids.iter().map(|id| &id[..12]).collect::<Vec<_>>().join("、")),
+            Self::Sync(ids) => format!(
+                "{} 位成员近期未确认群名单，仍可发送（{}）",
+                ids.len(),
+                ids.iter()
+                    .map(|id| &id[..12])
+                    .collect::<Vec<_>>()
+                    .join("、")
+            ),
             Self::Submitted { total: 0, .. } => "已发出，房间内只有自己".into(),
-            Self::Submitted { digest, total } => format!("已发出 {} · 等待 {} 位成员确认接收", hex::encode(&digest[..6]), total),
-            Self::Delivered { author, digests } => format!("{} 确认接收 {}", &author[..12],
-                digests.iter().map(|id| hex::encode(&id[..6])).collect::<Vec<_>>().join(" ")),
+            Self::Submitted { digest, total } => format!(
+                "已发出 {} · 等待 {} 位成员确认接收",
+                hex::encode(&digest[..6]),
+                total
+            ),
+            Self::Delivered { author, digests } => format!(
+                "{} 确认接收 {}",
+                &author[..12],
+                digests
+                    .iter()
+                    .map(|id| hex::encode(&id[..6]))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
             Self::Removed => "本机已被移出群组".into(),
-            Self::Card{name,size,cid,seeds}=>format!("卡片 {name} · {size} 字节 · cid {}… · {seeds} 个种子",cid.get(..12).unwrap_or(cid)),
-            Self::Pull{name,done,total,..}=>format!("拉取 {name} · {done}/{total} 字节"),
-            Self::PullDone{name,size,path}=>format!("已下载 {name} · {size} 字节\n已存到 {path}"),
-            Self::PullFailed{reason}=>format!("拉取失败：{reason}"),
+            Self::Card {
+                name,
+                size,
+                cid,
+                seeds,
+            } => format!(
+                "卡片 {name} · {size} 字节 · cid {}… · {seeds} 个种子",
+                cid.get(..12).unwrap_or(cid)
+            ),
+            Self::Pull {
+                name, done, total, ..
+            } => format!("拉取 {name} · {done}/{total} 字节"),
+            Self::PullDone { name, size, path } => {
+                format!("已下载 {name} · {size} 字节\n已存到 {path}")
+            }
+            Self::PullFailed { reason } => format!("拉取失败：{reason}"),
             Self::Info(line) => line.clone(),
             Self::Invite(code) => format!("邀请码 {code}"),
             Self::File { author, file } => format!(
@@ -512,7 +574,9 @@ async fn chat(
         };
         match frame {
             Frame::Ack(digest) => {
-                let confirmed = pending.take().filter(|p| p.digest == digest)
+                let confirmed = pending
+                    .take()
+                    .filter(|p| p.digest == digest)
                     .ok_or("中继确认与提交的密文不符")?;
                 if let Some((event, submitted)) = confirmed.echo {
                     emit(event);
@@ -521,28 +585,38 @@ async fn chat(
             }
             Frame::Data(cell) => {
                 receive_cell(&mut group, &mut admission, &mut files, &cell, &mut emit);
-                if group.evicted() { return Ok(()) }
+                if group.evicted() {
+                    return Ok(());
+                }
             }
         }
     }
 }
 
 #[cfg(not(target_os = "android"))]
-pub async fn run_client(args: impl IntoIterator<Item = impl Into<String>>) -> std::result::Result<(), String> {
+pub async fn run_client(
+    args: impl IntoIterator<Item = impl Into<String>>,
+) -> std::result::Result<(), String> {
     let (tx, input) = tokio::sync::mpsc::channel(8);
-    let display_tx=tx.clone();
+    let display_tx = tx.clone();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
-            let quit=line=="/quit";
+            let quit = line == "/quit";
             if tx.blocking_send(BoardInput::Terminal(line)).is_err() || quit {
                 break;
             }
         }
-        let _=tx.blocking_send(BoardInput::Terminal("/quit".into()));
+        let _ = tx.blocking_send(BoardInput::Terminal("/quit".into()));
     });
     run_session(args.into_iter().map(Into::into).collect(), input, |event| {
-        if let BoardEvent::DisplayToken(key)=&event {let tx=display_tx.clone();let key=key.clone();tokio::spawn(async move {let _=tx.send(BoardInput::Displayed(key)).await;});}
+        if let BoardEvent::DisplayToken(key) = &event {
+            let tx = display_tx.clone();
+            let key = key.clone();
+            tokio::spawn(async move {
+                let _ = tx.send(BoardInput::Displayed(key)).await;
+            });
+        }
         if let Some(line) = event.cli_text() {
             println!("{line}");
         }
@@ -563,23 +637,34 @@ pub(crate) async fn run_session(
         };
         let persistent = matches!(args,[m,..] if m=="create"||m=="open"||m=="join-code");
         if persistent {
-            let address=match args {
-                [m,v] if m=="join-code"=>super::address_for_invite(v)?,
-                [m,room] if m=="open"=>super::durable::address_for_room(room)?,
-                [_,a,_]=>a.clone(),_=>return Err(USAGE.into())
+            let address = match args {
+                [m, v] if m == "join-code" => super::address_for_invite(v)?,
+                [m, room] if m == "open" => super::durable::address_for_room(room)?,
+                [_, a, _] => a.clone(),
+                _ => return Err(USAGE.into()),
             };
-            let route=RelayEndpoint::parse(&address)?;
+            let route = RelayEndpoint::parse(&address)?;
             if !route.via_tor() {
-                if bridge_path.is_some(){return Err("网桥只适用于 .onion 中继地址".into())}
-                return super::durable::session(args,input,emit).await;
+                if bridge_path.is_some() {
+                    return Err("网桥只适用于 .onion 中继地址".into());
+                }
+                return super::durable::session(args, input, emit).await;
             }
-            #[cfg(target_os="android")]
+            #[cfg(target_os = "android")]
             return Err("安卓版目前支持直连中继".into());
-            #[cfg(not(target_os="android"))]
+            #[cfg(not(target_os = "android"))]
             {
-                let bridge=bridge_path.map(|p|read_file(p)).transpose()?.map(String::from_utf8).transpose()?;
-                tor::init_tor_client(bridge.as_deref(),&crate::brand::data_root().join("board-tor")).await?;
-                let result=super::durable::session(args,input,emit).await;
+                let bridge = bridge_path
+                    .map(|p| read_file(p))
+                    .transpose()?
+                    .map(String::from_utf8)
+                    .transpose()?;
+                tor::init_tor_client(
+                    bridge.as_deref(),
+                    &crate::brand::data_root().join("board-tor"),
+                )
+                .await?;
+                let result = super::durable::session(args, input, emit).await;
                 tor::shutdown_tor_client().await;
                 return result;
             }
@@ -616,19 +701,19 @@ pub(crate) async fn run_session(
         return Err("安卓版目前支持直连中继，请使用直连房间的邀请码".into());
         #[cfg(not(target_os = "android"))]
         {
-        let bridge = bridge_path
-            .map(|path| read_file(path))
-            .transpose()?
-            .map(String::from_utf8)
-            .transpose()?;
-        tor::init_tor_client(
-            bridge.as_deref(),
-            &crate::brand::data_root().join("board-tor"),
-        )
-        .await?;
-        let result = chat(group, &endpoint, pins, &address, invite, input, emit).await;
-        tor::shutdown_tor_client().await;
-        result
+            let bridge = bridge_path
+                .map(|path| read_file(path))
+                .transpose()?
+                .map(String::from_utf8)
+                .transpose()?;
+            tor::init_tor_client(
+                bridge.as_deref(),
+                &crate::brand::data_root().join("board-tor"),
+            )
+            .await?;
+            let result = chat(group, &endpoint, pins, &address, invite, input, emit).await;
+            tor::shutdown_tor_client().await;
+            result
         }
     };
     main.await.map_err(|e| e.to_string())

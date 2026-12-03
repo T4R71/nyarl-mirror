@@ -3,9 +3,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 const DEFAULT_RELAY_PORT: u16 = 9000;
 
 enum RelayMode {
-    Board {
-        bind: SocketAddr,
-    },
+    Board { bind: SocketAddr },
 }
 
 fn parse_port(value: &str) -> Result<u16, String> {
@@ -25,7 +23,9 @@ fn parse_args(args: &[String]) -> Result<RelayMode, String> {
         }),
         [flag, value] if flag == "--board" => {
             let bind = if value.contains(':') {
-                let address: SocketAddr = value.parse().map_err(|_| "expected IP:PORT or [IPv6]:PORT")?;
+                let address: SocketAddr = value
+                    .parse()
+                    .map_err(|_| "expected IP:PORT or [IPv6]:PORT")?;
                 if address.port() == 0 {
                     return Err("port must be between 1 and 65535".into());
                 }

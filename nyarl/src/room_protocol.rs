@@ -40,8 +40,7 @@ const LEGACY_CREATE_CODE_SCHEMA: u16 = 0xD103;
 const GENESIS_SIGN_DOMAIN: &[u8] = b"nyarl-development/room-genesis-signature/v1";
 const GENESIS_HASH_DOMAIN: &[u8] = b"nyarl-development/room-genesis-hash/v1";
 const INVITE_SIGN_DOMAIN: &[u8] = b"nyarl-development/room-invite-signature/v1";
-const DEVELOPMENT_PROFILE_DOMAIN: &[u8] =
-    b"nyarl-development/profile/transport-binding-only/v1";
+const DEVELOPMENT_PROFILE_DOMAIN: &[u8] = b"nyarl-development/profile/transport-binding-only/v1";
 const CREATE_CODE_PREFIX: &str = "nyarl-room-create-d1:";
 const INVITE_CODE_PREFIX: &str = "nyarl-room-invite-d1:";
 const MAX_ROOM_CODE_BYTES: usize = 4096;
@@ -51,7 +50,8 @@ const INVITE_SECRET_SEPARATOR: char = '#';
 const JOIN_SECRET_LEN: usize = 32;
 const SIGNED_GENESIS_LEN: usize = 2 + 32 + 32 + 32 + 32 + 1 + 32 + 64;
 /// v3 的签名 genesis：单指纹位换成固定指纹槽（主 + 备用）。
-const SIGNED_GENESIS_LEN_V3: usize = SIGNED_GENESIS_LEN - FINGERPRINT_LEN + FINGERPRINT_SET_SLOT_LEN;
+const SIGNED_GENESIS_LEN_V3: usize =
+    SIGNED_GENESIS_LEN - FINGERPRINT_LEN + FINGERPRINT_SET_SLOT_LEN;
 
 #[cfg(test)]
 #[must_use]
@@ -142,9 +142,8 @@ fn validate_direct_endpoint(addr: &str) -> Result<(), String> {
     }
     let (host, port) = crate::network::endpoint::parse_host_port(addr)
         .map_err(|_| "direct endpoint must be host:port".to_owned())?;
-    validate_relay_endpoint(host, port).map_err(|error| {
-        format!("direct endpoint is invalid: {error}")
-    })
+    validate_relay_endpoint(host, port)
+        .map_err(|error| format!("direct endpoint is invalid: {error}"))
 }
 
 fn validate_tls_fingerprint(fingerprint: &[u8; 32]) -> Result<(), String> {
@@ -270,7 +269,6 @@ impl<'a> Reader<'a> {
     }
 }
 
-
 mod genesis;
 pub use self::genesis::{DevelopmentRoomGenesisCore, SignedDevelopmentRoomGenesis};
 
@@ -295,22 +293,16 @@ impl DevelopmentRoomCreateCapability {
     }
 
     pub fn validate_at(&self, now_ms: u64) -> Result<(), String> {
-        validate_endpoint_for_policy(
-            &self.relay_host,
-            self.relay_port,
-            self.transport_policy,
-        )?;
+        validate_endpoint_for_policy(&self.relay_host, self.relay_port, self.transport_policy)?;
         validate_fingerprint_set(&self.relay_tls_fingerprints)?;
         validate_relay_signing_public_key(&self.relay_signing_public_key)?;
         validate_issue_window(self.issued_at_ms, now_ms, "room creation capability")?;
         if self.expires_at_ms
-            != checked_deadline(
-                self.issued_at_ms,
-                DEVELOPMENT_CREATE_CAPABILITY_TTL_MS,
-            )?
+            != checked_deadline(self.issued_at_ms, DEVELOPMENT_CREATE_CAPABILITY_TTL_MS)?
         {
-            return Err("room creation capability does not have the required 30-minute lifetime"
-                .into());
+            return Err(
+                "room creation capability does not have the required 30-minute lifetime".into(),
+            );
         }
         if self.expires_at_ms <= now_ms {
             return Err("room creation capability has expired".into());
@@ -350,8 +342,10 @@ impl DevelopmentRoomCreateCapability {
             .map_err(|error| error.to_string())?;
         // v1 只带一个指纹，按单元素集合读；v3 带固定指纹槽。
         let relay_tls_fingerprints = if schema == CREATE_CODE_SCHEMA_V3 {
-            FingerprintSet::decode_slot(reader.take(FINGERPRINT_SET_SLOT_LEN, "relay TLS fingerprints")?)
-                .map_err(|error| error.to_string())?
+            FingerprintSet::decode_slot(
+                reader.take(FINGERPRINT_SET_SLOT_LEN, "relay TLS fingerprints")?,
+            )
+            .map_err(|error| error.to_string())?
         } else {
             FingerprintSet::single(reader.array("relay TLS fingerprint")?)
         };
@@ -379,10 +373,9 @@ impl DevelopmentRoomCreateCapability {
     }
 }
 
-
 mod invite;
 pub use self::invite::{
-    DevelopmentRoomInvite, DevelopmentRoomInviteCore, format_room_invite_code, parse_room_invite,
+    format_room_invite_code, parse_room_invite, DevelopmentRoomInvite, DevelopmentRoomInviteCore,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -421,10 +414,7 @@ pub fn format_room_create_code_with_fingerprints(
     issued_at_ms: u64,
     token: &[u8; 16],
 ) -> Result<String, String> {
-    let expires_at_ms = checked_deadline(
-        issued_at_ms,
-        DEVELOPMENT_CREATE_CAPABILITY_TTL_MS,
-    )?;
+    let expires_at_ms = checked_deadline(issued_at_ms, DEVELOPMENT_CREATE_CAPABILITY_TTL_MS)?;
     let capability = DevelopmentRoomCreateCapability {
         relay_host: host.to_owned(),
         relay_port: port,
@@ -442,7 +432,6 @@ pub fn format_room_create_code_with_fingerprints(
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload)
     ))
 }
-
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DevelopmentCreateCapabilityRecord {
@@ -476,7 +465,10 @@ impl DevelopmentCreateCapabilityRecord {
             reader.take(capability_len, "create capability record")?,
         )?;
         reader.finish()?;
-        Ok(Self { capability, consumed })
+        Ok(Self {
+            capability,
+            consumed,
+        })
     }
 }
 

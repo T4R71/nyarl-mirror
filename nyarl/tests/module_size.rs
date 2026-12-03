@@ -32,10 +32,11 @@ fn is_skipped_dir(name: &str) -> bool {
 
 /// 递归收集 `dir` 下的 `.rs` 文件；目录读不了就直接失败，避免跳过文件后放行。
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let entries = fs::read_dir(dir)
-        .unwrap_or_else(|error| panic!("读取目录失败 {}：{error}", dir.display()));
+    let entries =
+        fs::read_dir(dir).unwrap_or_else(|error| panic!("读取目录失败 {}：{error}", dir.display()));
     for entry in entries {
-        let entry = entry.unwrap_or_else(|error| panic!("读取目录项失败 {}：{error}", dir.display()));
+        let entry =
+            entry.unwrap_or_else(|error| panic!("读取目录项失败 {}：{error}", dir.display()));
         let path = entry.path();
         let metadata = entry
             .file_type()

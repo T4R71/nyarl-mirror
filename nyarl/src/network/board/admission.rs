@@ -15,26 +15,38 @@ const LIFE: Duration = Duration::from_secs(600);
 const PREFIX: &str = "room5.";
 // This application-wide format key obscures routing metadata. Admission still requires
 // the separately generated, single-use ticket issued by the room owner.
-const FORMAT_KEY: [u8; 32] = [6, 141, 98, 184, 17, 164, 73, 155, 4, 138, 226, 109, 74, 29, 223, 32, 115, 32, 134, 246, 119, 60, 22, 191, 16, 191, 138, 165, 184, 209, 119, 230];
+const FORMAT_KEY: [u8; 32] = [
+    6, 141, 98, 184, 17, 164, 73, 155, 4, 138, 226, 109, 74, 29, 223, 32, 115, 32, 134, 246, 119,
+    60, 22, 191, 16, 191, 138, 165, 184, 209, 119, 230,
+];
 const ENVELOPE_LEN: usize = 448;
 
 pub(super) fn wrap_invite(kind: u8, data: &[u8]) -> Result<String> {
-    if data.len() > ENVELOPE_LEN - 3 { return Err("邀请信息过长".into()); }
+    if data.len() > ENVELOPE_LEN - 3 {
+        return Err("邀请信息过长".into());
+    }
     let mut plain = Zeroizing::new(vec![0; ENVELOPE_LEN]);
     plain[0] = kind;
     plain[1..3].copy_from_slice(&(data.len() as u16).to_be_bytes());
-    plain[3..3+data.len()].copy_from_slice(data);
+    plain[3..3 + data.len()].copy_from_slice(data);
     Ok(URL_SAFE_NO_PAD.encode(sealed_box::seal(&FORMAT_KEY, &plain)))
 }
 
 pub(super) fn unwrap_invite(code: &str) -> Result<(u8, Zeroizing<Vec<u8>>)> {
     let code = code.trim();
-    if code.len() != ((ENVELOPE_LEN + 40) * 4).div_ceil(3) { return Err("邀请码长度无效".into()); }
+    if code.len() != ((ENVELOPE_LEN + 40) * 4).div_ceil(3) {
+        return Err("邀请码长度无效".into());
+    }
     let raw = URL_SAFE_NO_PAD.decode(code)?;
     let plain = Zeroizing::new(sealed_box::open(&FORMAT_KEY, &raw)?);
-    if plain.len() != ENVELOPE_LEN { return Err("邀请码无效".into()); }
+    if plain.len() != ENVELOPE_LEN {
+        return Err("邀请码无效".into());
+    }
     let n = u16::from_be_bytes(plain[1..3].try_into()?) as usize;
-    Ok((plain[0], Zeroizing::new(plain.get(3..3+n).ok_or("邀请码无效")?.to_vec())))
+    Ok((
+        plain[0],
+        Zeroizing::new(plain.get(3..3 + n).ok_or("邀请码无效")?.to_vec()),
+    ))
 }
 const HEADER: usize = 72; // secretbox carrying a fresh, random 32-byte packet key
 type Secret = Zeroizing<[u8; 32]>;
@@ -63,11 +75,15 @@ impl Invite {
             return Err("这是旧版邀请码，请让群主用新版创建房间并重新邀请。".into());
         }
         let bytes = if let Some(s) = code.strip_prefix(PREFIX) {
-            if s.len() > 1024 { return Err("邀请码过长".into()); }
+            if s.len() > 1024 {
+                return Err("邀请码过长".into());
+            }
             Zeroizing::new(URL_SAFE_NO_PAD.decode(s)?)
         } else {
             let (kind, bytes) = unwrap_invite(code).map_err(|_| "邀请码无效，请粘贴完整内容")?;
-            if kind != 5 { return Err("邀请码版本不匹配".into()); }
+            if kind != 5 {
+                return Err("邀请码版本不匹配".into());
+            }
             bytes
         };
         Self::decode_payload(&bytes)

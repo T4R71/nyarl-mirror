@@ -136,8 +136,12 @@ fn dispatch(env: &mut JNIEnv, sink: &JObject, event: BoardEvent) -> jni::errors:
             cid,
             seeds,
         } => json!(["card", name, size, cid, seeds]),
-        Pull { name, done, total, .. } => json!(["pull", name, done, total]),
-        PullDone { name, path, size, .. } => json!(["pulldone", name, path, size]),
+        Pull {
+            name, done, total, ..
+        } => json!(["pull", name, done, total]),
+        PullDone {
+            name, path, size, ..
+        } => json!(["pulldone", name, path, size]),
         PullFailed { reason } => json!(["pullfail", reason]),
         Info(line) => json!(["notice", line]),
         // 拒绝/失败走单独的标签：`/pull` 被后端当场拒绝只会发一条 Problem，Android 靠这个标签
@@ -247,7 +251,10 @@ pub extern "system" fn Java_org_nyarl_room_Bridge_send(
             // 6/7/8 走拉取通道：后端入口只有 CLI 串（BoardInput::Terminal），与桌面 GUI 同一路径。
             6 => {
                 // path 是 Java 刚复制进 cacheDir 的绝对路径；不存在或不是普通文件就不派发。
-                if !std::path::Path::new(&text).metadata().is_ok_and(|m| m.is_file()) {
+                if !std::path::Path::new(&text)
+                    .metadata()
+                    .is_ok_and(|m| m.is_file())
+                {
                     return 0;
                 }
                 BoardInput::Terminal(format!("/offer {text}"))

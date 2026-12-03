@@ -10,7 +10,8 @@ pub mod debug;
 pub mod error;
 #[cfg(not(target_os = "android"))]
 pub mod network;
-pub mod room_protocol;#[cfg(not(target_os = "android"))]
+pub mod room_protocol;
+#[cfg(not(target_os = "android"))]
 pub mod ui;
 
 mod basename;

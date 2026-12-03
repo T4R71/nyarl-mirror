@@ -337,10 +337,16 @@ mod tests {
         assert!(parse_header(&bytes, None).is_err());
         let mut bytes = build_header(&header()).unwrap();
         bytes[4] = KIND_CHUNK;
-        assert_eq!(parse_header(&bytes, None).unwrap_err().to_string(), "帧类型不符");
+        assert_eq!(
+            parse_header(&bytes, None).unwrap_err().to_string(),
+            "帧类型不符"
+        );
         let mut bytes = build_header(&header()).unwrap();
         bytes[5] = 2;
-        assert_eq!(parse_header(&bytes, None).unwrap_err().to_string(), "帧版本不支持");
+        assert_eq!(
+            parse_header(&bytes, None).unwrap_err().to_string(),
+            "帧版本不支持"
+        );
     }
 
     #[test]
@@ -371,7 +377,9 @@ mod tests {
     fn header_rejects_foreign_xfer_and_empty_name() {
         let bytes = build_header(&header()).unwrap();
         assert_eq!(
-            parse_header(&bytes, Some([8u8; 16])).unwrap_err().to_string(),
+            parse_header(&bytes, Some([8u8; 16]))
+                .unwrap_err()
+                .to_string(),
             "传输标识不符"
         );
         let mut h = header();

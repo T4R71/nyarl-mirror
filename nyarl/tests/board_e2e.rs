@@ -193,7 +193,9 @@ impl Relay {
             let refused = handle.take().expect("句柄还在");
             refused.abort();
             let _ = rt.block_on(refused);
-            return Err(format!("{addr} 探活失败（两次都连不上，判定这个回环端口被过滤）"));
+            return Err(format!(
+                "{addr} 探活失败（两次都连不上，判定这个回环端口被过滤）"
+            ));
         }
         Ok(Self {
             probe: RelayProbe::new(handle.take().expect("句柄还在")),
@@ -274,8 +276,7 @@ impl<'a> Peer<'a> {
 
     fn send(&mut self, line: &str) {
         let stdin = self.stdin.as_mut().expect("子进程 stdin 已关闭");
-        writeln!(stdin, "{line}")
-            .unwrap_or_else(|e| panic!("{}写 stdin 失败：{e}", self.label));
+        writeln!(stdin, "{line}").unwrap_or_else(|e| panic!("{}写 stdin 失败：{e}", self.label));
         stdin
             .flush()
             .unwrap_or_else(|e| panic!("{}刷新 stdin 失败：{e}", self.label));
@@ -300,9 +301,7 @@ impl<'a> Peer<'a> {
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => self.fail(needle, "超时"),
-                Err(RecvTimeoutError::Disconnected) => {
-                    self.fail(needle, "进程已关闭输出")
-                }
+                Err(RecvTimeoutError::Disconnected) => self.fail(needle, "进程已关闭输出"),
             }
         }
     }
@@ -429,7 +428,11 @@ fn durable_room_offline_backlog_and_relay_restart() {
     );
     let room = token_after(&owner.expect("房间已打开 "), "房间已打开 ");
     owner.expect("已进入聊天");
-    assert_eq!(room.len(), 64, "房间 id 应该是 64 位 hex，实际收到 {room:?}");
+    assert_eq!(
+        room.len(),
+        64,
+        "房间 id 应该是 64 位 hex，实际收到 {room:?}"
+    );
 
     // 2. 拿邀请码。
     owner.send("/invite");
@@ -437,7 +440,13 @@ fn durable_room_offline_backlog_and_relay_restart() {
     assert!(!code.is_empty(), "邀请码不应为空");
 
     // 3. 第二个客户端用邀请码加入，落在同一个房间。
-    let mut member = Peer::spawn("成员", member_root.path(), &["group", "join-code"], &relay, &rt);
+    let mut member = Peer::spawn(
+        "成员",
+        member_root.path(),
+        &["group", "join-code"],
+        &relay,
+        &rt,
+    );
     member.send(&code);
     let member_room = token_after(&member.expect("房间已打开 "), "房间已打开 ");
     assert_eq!(member_room, room, "成员加入的房间和房主不是同一个");
@@ -454,7 +463,13 @@ fn durable_room_offline_backlog_and_relay_restart() {
     owner.send("e2e-offline-1");
     owner.expect("我  e2e-offline-1");
     owner.expect("已提交投递");
-    let mut member = Peer::spawn("成员", member_root.path(), &["group", "open", &room], &relay, &rt);
+    let mut member = Peer::spawn(
+        "成员",
+        member_root.path(),
+        &["group", "open", &room],
+        &relay,
+        &rt,
+    );
     member.expect("已进入聊天");
     member.expect("  e2e-offline-1");
 
@@ -466,11 +481,23 @@ fn durable_room_offline_backlog_and_relay_restart() {
     owner.close();
     let relay = relay.restart(&rt, relay_root.path());
 
-    let mut member = Peer::spawn("成员", member_root.path(), &["group", "open", &room], &relay, &rt);
+    let mut member = Peer::spawn(
+        "成员",
+        member_root.path(),
+        &["group", "open", &room],
+        &relay,
+        &rt,
+    );
     member.expect("已进入聊天");
     member.expect("  e2e-restart-1");
 
-    let mut owner = Peer::spawn("房主", owner_root.path(), &["group", "open", &room], &relay, &rt);
+    let mut owner = Peer::spawn(
+        "房主",
+        owner_root.path(),
+        &["group", "open", &room],
+        &relay,
+        &rt,
+    );
     owner.expect("已进入聊天");
     owner.send("e2e-after-restart");
     owner.expect("我  e2e-after-restart");

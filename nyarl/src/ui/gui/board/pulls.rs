@@ -125,11 +125,7 @@ impl BoardWindow {
                             ui.horizontal(|ui| {
                                 ui.label(view::label(card.name.clone(), 14., view::INK).strong());
                                 ui.label(view::label(
-                                    format!(
-                                        "{} · {} 个种子",
-                                        human_size(card.size),
-                                        card.seeds
-                                    ),
+                                    format!("{} · {} 个种子", human_size(card.size), card.seeds),
                                     12.,
                                     view::MUTED,
                                 ));

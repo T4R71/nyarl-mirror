@@ -366,7 +366,11 @@ mod tests {
         assert_eq!(first.len(), 32);
         assert_eq!(mode_of(&file), 0o600, "device.key 只留属主");
         create_device_key(dir, &file).unwrap();
-        assert_eq!(fs::read(&file).unwrap(), first, "已有的 device.key 不能被换掉");
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            first,
+            "已有的 device.key 不能被换掉"
+        );
     }
 
     /// 拒绝路径：父目录不存在时不能凭空写 device.key。
@@ -453,4 +457,3 @@ mod tests {
         assert_eq!(mode_of(&file), 0o600);
     }
 }
-

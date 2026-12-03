@@ -20,16 +20,21 @@ impl MlsGroupState {
     }
 
     pub(crate) fn add_board_packages<T: AsRef<[u8]>>(
-        &mut self, packages: &[T],
+        &mut self,
+        packages: &[T],
     ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), PqcError> {
-        if !self.is_creator { return Err(PqcError::Crypto("only the owner may add members".into())); }
+        if !self.is_creator {
+            return Err(PqcError::Crypto("only the owner may add members".into()));
+        }
         let group = get_group(&mut self.group)?;
         let mut verified = Vec::with_capacity(packages.len());
         for package in packages {
             let kp = KeyPackageIn::tls_deserialize_exact(package.as_ref())
                 .map_err(|e| PqcError::Format(format!("KeyPackage 反序列化失败: {e:?}")))?;
-            verified.push(kp.validate(self.backend.crypto(), ProtocolVersion::Mls10)
-                .map_err(|e| PqcError::Format(format!("KeyPackage 验证失败: {e:?}")))?);
+            verified.push(
+                kp.validate(self.backend.crypto(), ProtocolVersion::Mls10)
+                    .map_err(|e| PqcError::Format(format!("KeyPackage 验证失败: {e:?}")))?,
+            );
         }
         // L8: 一个凭据只允许对应一个叶子。恶意成员提交与现有成员同凭据的 KeyPackage，
         // 会让 leaf_index_for_peer 命中多个叶子（群主既不能定向移除，也不会被当成错误），

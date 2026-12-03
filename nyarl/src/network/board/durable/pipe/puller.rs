@@ -64,9 +64,19 @@ pub(in crate::network::board::durable) enum Outcome {
 /// 给界面看的事件，与 seed.rs 的 Event 同一风格；本文件不依赖 terminal.rs。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(in crate::network::board::durable) enum Event {
-    Progress { cid: String, recv_bytes: u64, total: u64 },
-    Done { cid: String, path: PathBuf },
-    Failed { cid: String, reason: String },
+    Progress {
+        cid: String,
+        recv_bytes: u64,
+        total: u64,
+    },
+    Done {
+        cid: String,
+        path: PathBuf,
+    },
+    Failed {
+        cid: String,
+        reason: String,
+    },
 }
 
 /// 流水线的一步：继续，或者已经收场。
@@ -104,7 +114,12 @@ pub(in crate::network::board::durable) struct Puller {
 
 impl Puller {
     /// 接线用的入口：续传点落在 `<local::root()>/<room>.parts/`（设计 §3.2）。
-    pub(in crate::network::board::durable) fn new(card: Card, room: [u8; 32], device: SigningKey, target: PathBuf) -> Result<Self> {
+    pub(in crate::network::board::durable) fn new(
+        card: Card,
+        room: [u8; 32],
+        device: SigningKey,
+        target: PathBuf,
+    ) -> Result<Self> {
         let puller = device.verifying_key().to_bytes();
         Ok(Self {
             cid: id32(&card.cid)?,
@@ -148,7 +163,10 @@ impl Puller {
     }
 
     /// 进度事件出口。
-    pub(in crate::network::board::durable) fn with_events(mut self, events: UnboundedSender<Event>) -> Self {
+    pub(in crate::network::board::durable) fn with_events(
+        mut self,
+        events: UnboundedSender<Event>,
+    ) -> Self {
         self.events = Some(events);
         self
     }
@@ -159,18 +177,28 @@ impl Puller {
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let mut pipe = Pipe {
-            stream, transfer: 0, chunk: self.card.chunk, idle: self.idle,
-            life: PROGRESS_TIMEOUT, moved: Instant::now(),
+            stream,
+            transfer: 0,
+            chunk: self.card.chunk,
+            idle: self.idle,
+            life: PROGRESS_TIMEOUT,
+            moved: Instant::now(),
         };
         let outcome = self.drive(&mut pipe).await?;
         match &outcome {
             Outcome::Done { path, .. } => {
                 let path = path.clone();
-                self.emit(Event::Done { cid: self.card.cid.clone(), path });
+                self.emit(Event::Done {
+                    cid: self.card.cid.clone(),
+                    path,
+                });
             }
             Outcome::Failed { reason } => {
                 let reason = reason.clone();
-                self.emit(Event::Failed { cid: self.card.cid.clone(), reason });
+                self.emit(Event::Failed {
+                    cid: self.card.cid.clone(),
+                    reason,
+                });
             }
             _ => {}
         }
@@ -199,7 +227,10 @@ impl Puller {
             state::Resumable::open(&self.root, &self.card, &room, &id_hex(&self.seed), &device)?;
         // 上一趟已经落盘、只是 sidecar 删不掉：同一个 cid 直接收场，不再下第二份（N14）。
         if let Some(path) = store.completed() {
-            return Ok(Outcome::Done { path, size: self.card.size });
+            return Ok(Outcome::Done {
+                path,
+                size: self.card.size,
+            });
         }
         if store.manifest().is_none() {
             match self.manifest(pipe, &mut store).await? {
@@ -223,7 +254,10 @@ impl Puller {
             let path = store.finish(&self.target)?;
             // 落盘已经成功，DONE 只是通知：对端断了不影响这次的结果。
             let _ = pipe.write(&done(pipe.transfer, true, 0)?).await;
-            Ok(Outcome::Done { path, size: self.card.size })
+            Ok(Outcome::Done {
+                path,
+                size: self.card.size,
+            })
         } else {
             let bad = store.mark_bad()?;
             let _ = pipe.write(&done(pipe.transfer, false, 1)?).await;
@@ -238,7 +272,14 @@ impl Puller {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let body = hello_body(challenge, &self.room, &self.puller, ROLE_PULLER, &self.cid, &self.seed);
+        let body = hello_body(
+            challenge,
+            &self.room,
+            &self.puller,
+            ROLE_PULLER,
+            &self.cid,
+            &self.seed,
+        );
         let hello = Hello {
             room: self.room,
             who: self.puller,
@@ -293,7 +334,8 @@ impl Puller {
                     // 直连（没有中继）时 transfer 只有种子知道：这一帧就给出来了。
                     pipe.transfer = frame.transfer;
                     let challenge = proof_req_parse(&frame)?;
-                    let body = proof_body(&challenge, &self.room, &self.cid, &self.seed, &self.puller);
+                    let body =
+                        proof_body(&challenge, &self.room, &self.cid, &self.seed, &self.puller);
                     let sig = self.device.sign(&body).to_bytes();
                     pipe.write(&proof(frame.transfer, &sig)?).await?;
                     return Ok(Flow::Go);
@@ -321,14 +363,19 @@ impl Puller {
 
 impl Puller {
     /// 分 part 拉清单并验收（设计 §2.4 的 ①）：段内哈希拼齐后重算 root，对不上立刻 ABORT。
-    async fn manifest<S>(&mut self, pipe: &mut Pipe<S>, store: &mut state::Resumable) -> Result<Flow>
+    async fn manifest<S>(
+        &mut self,
+        pipe: &mut Pipe<S>,
+        store: &mut state::Resumable,
+    ) -> Result<Flow>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let mut builder =
             ManifestBuilder::new(self.cid, self.card.size, self.card.chunk, self.card.chunks)?;
         for part in 0..expected_parts(self.card.chunks) {
-            pipe.write(&request(pipe.transfer, MANIFEST, part, pipe.chunk)?).await?;
+            pipe.write(&request(pipe.transfer, MANIFEST, part, pipe.chunk)?)
+                .await?;
             let frame = loop {
                 let frame = match reply(pipe).await? {
                     Reply::Frame(frame) => frame,
@@ -375,7 +422,13 @@ impl Puller {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let _ = pipe.write(&abort(pipe.transfer, ABORT_SOURCE_CHANGED, "清单与 cid 不符")?).await;
+        let _ = pipe
+            .write(&abort(
+                pipe.transfer,
+                ABORT_SOURCE_CHANGED,
+                "清单与 cid 不符",
+            )?)
+            .await;
         Ok(Flow::Stop(Outcome::Paused {
             reason: format!("清单验收不通过：{reason}"),
             retry: true,
@@ -421,7 +474,8 @@ impl Puller {
         S: AsyncRead + AsyncWrite + Unpin,
     {
         for index in start..manifest.chunks {
-            pipe.write(&request(pipe.transfer, DATA, index, pipe.chunk)?).await?;
+            pipe.write(&request(pipe.transfer, DATA, index, pipe.chunk)?)
+                .await?;
             let chunk = loop {
                 let frame = match reply(pipe).await? {
                     Reply::Frame(frame) => frame,
@@ -492,7 +546,11 @@ impl Puller {
             // 写失败就 ABORT 并保留 sidecar：下一趟从这一片重来。
             if let Err(error) = store.write_chunk(&chunk) {
                 let _ = pipe
-                    .write(&abort(pipe.transfer, ABORT_PULLER_LOCAL, "本机写续传文件失败")?)
+                    .write(&abort(
+                        pipe.transfer,
+                        ABORT_PULLER_LOCAL,
+                        "本机写续传文件失败",
+                    )?)
                     .await;
                 return Err(error);
             }
@@ -530,8 +588,13 @@ impl Puller {
             }
             hashes.push(hasher.finalize().into());
         }
-        Ok(manifest_root(&self.card.name, manifest.size, manifest.chunk, manifest.chunks, &hashes)
-            == self.cid)
+        Ok(manifest_root(
+            &self.card.name,
+            manifest.size,
+            manifest.chunk,
+            manifest.chunks,
+            &hashes,
+        ) == self.cid)
     }
 
     fn emit(&self, event: Event) {
@@ -557,19 +620,28 @@ fn abort_outcome(code: u8, msg: &str) -> Outcome {
             reason: format!("种子空闲超时：{msg}"),
             retry: true,
         },
-        ABORT_EXPIRED => Outcome::Failed { reason: format!("卡片已过期：{msg}") },
-        ABORT_OUT_OF_RANGE | ABORT_FRAME => {
-            Outcome::Failed { reason: format!("协议错误（码 {code}）：{msg}") }
-        }
-        other => Outcome::Failed { reason: format!("对端中止（码 {other}）：{msg}") },
+        ABORT_EXPIRED => Outcome::Failed {
+            reason: format!("卡片已过期：{msg}"),
+        },
+        ABORT_OUT_OF_RANGE | ABORT_FRAME => Outcome::Failed {
+            reason: format!("协议错误（码 {code}）：{msg}"),
+        },
+        other => Outcome::Failed {
+            reason: format!("对端中止（码 {other}）：{msg}"),
+        },
     }
 }
 
 /// REJECT 码 -> 结局（设计 §1.3/§5）。
 fn reject_outcome(code: u8) -> Outcome {
     match code {
-        REJECT_BUSY => Outcome::Paused { reason: "种子忙".into(), retry: true },
-        REJECT_NO_CID => Outcome::Failed { reason: "种子没有这张卡片（已撤销）".into() },
+        REJECT_BUSY => Outcome::Paused {
+            reason: "种子忙".into(),
+            retry: true,
+        },
+        REJECT_NO_CID => Outcome::Failed {
+            reason: "种子没有这张卡片（已撤销）".into(),
+        },
         REJECT_SOURCE_CHANGED => Outcome::Paused {
             reason: "种子报告源已变".into(),
             retry: true,
@@ -584,7 +656,9 @@ fn reject_outcome(code: u8) -> Outcome {
             reason: "没有在线的成员提供这个 cid".into(),
             retry: true,
         },
-        other => Outcome::Failed { reason: format!("中继拒绝（码 {other}）") },
+        other => Outcome::Failed {
+            reason: format!("中继拒绝（码 {other}）"),
+        },
     }
 }
 
@@ -606,14 +680,20 @@ enum Incoming {
     Idle,
     Closed,
     /// 对端声明的帧尾超过卡片这一档允许的上限（典型：种子按 1 MiB 档发，卡片是 64 KiB 档）。
-    Oversize { kind: u8, tail: usize, limit: usize },
+    Oversize {
+        kind: u8,
+        tail: usize,
+        limit: usize,
+    },
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Pipe<S> {
     /// 单次读的时间上限：min(空闲超时, 距上次进展剩下的时间)。后者就是无进展看门狗：不论
     /// 对端发多少 PING/PONG，`moved` 不动，剩余时间减到 0 就转 Paused。
     fn wait(&self) -> Duration {
-        self.life.saturating_sub(self.moved.elapsed()).min(self.idle)
+        self.life
+            .saturating_sub(self.moved.elapsed())
+            .min(self.idle)
     }
 
     /// 已经越过无进展死线：一路只有 PING/PONG 走过。
@@ -628,7 +708,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Pipe<S> {
             Ok(Err(error)) => return Err(format!("写帧失败：{error}").into()),
             Ok(Ok(())) => {}
         }
-        self.stream.flush().await.map_err(|error| format!("写帧刷新失败：{error}"))?;
+        self.stream
+            .flush()
+            .await
+            .map_err(|error| format!("写帧刷新失败：{error}"))?;
         Ok(())
     }
 
@@ -708,7 +791,9 @@ fn tail_limit(kind: u8, chunk: u32) -> usize {
 /// 载荷里从第 `at` 字节起的 4 字节大端整数。
 fn be32(payload: &[u8], at: usize) -> Result<u32> {
     let bytes = payload.get(at..at + 4).ok_or("帧载荷不足 4 字节")?;
-    Ok(u32::from_be_bytes(bytes.try_into().map_err(|_| "帧载荷长度不符")?))
+    Ok(u32::from_be_bytes(
+        bytes.try_into().map_err(|_| "帧载荷长度不符")?,
+    ))
 }
 
 /// 读满缓冲。`Ok(false)` 是空闲超时（对端暂时没动静），`Err` 是断了或读坏。

@@ -6,7 +6,8 @@
 use super::{fields, pack, Result};
 
 /// `"\xffNYBCTL\0"`
-pub(in crate::network::board) const CTL_MAGIC: [u8; 8] = [0xFF, 0x4E, 0x59, 0x42, 0x43, 0x54, 0x4C, 0x00];
+pub(in crate::network::board) const CTL_MAGIC: [u8; 8] =
+    [0xFF, 0x4E, 0x59, 0x42, 0x43, 0x54, 0x4C, 0x00];
 /// 交付：body = gen:u32le || wrap_count:u8 || wrap_i
 pub(in crate::network::board) const OP_DELIVER: u8 = 1;
 /// 请求：body 空，任何成员可发，不含任何秘密
@@ -70,7 +71,9 @@ pub(in crate::network::board) fn parse_delivery(frame: &[u8]) -> Result<Delivery
     if frame.len() > MAX_FRAME {
         return Err("房间密钥交付帧过长".into());
     }
-    let body = frame.get(CTL_MAGIC.len() + 1..).ok_or("房间密钥交付帧截断")?;
+    let body = frame
+        .get(CTL_MAGIC.len() + 1..)
+        .ok_or("房间密钥交付帧截断")?;
     let (generation, rest) = body.split_at_checked(4).ok_or("房间密钥交付帧截断")?;
     let generation = u32::from_le_bytes(generation.try_into()?);
     let (&count, mut rest) = rest.split_first().ok_or("房间密钥交付帧截断")?;

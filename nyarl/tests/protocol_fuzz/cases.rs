@@ -13,8 +13,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use crate::wire::{
     appended, create_capability, development_invite, flip_bit, guard, hex_preview, lossy,
     materials, sample_len, signed_genesis, transport_frame, transport_recv, with_u16_at,
-    with_u32_max_at, Demand, Rng, CREATE_CODE_PREFIX, INVITE_CODE_PREFIX,
-    INVITE_SECRET_SEPARATOR, TRANSPORT_LEN_OFFSET,
+    with_u32_max_at, Demand, Rng, CREATE_CODE_PREFIX, INVITE_CODE_PREFIX, INVITE_SECRET_SEPARATOR,
+    TRANSPORT_LEN_OFFSET,
 };
 
 // ── 目标一：随机字节 ──────────────────────────────────────────────────────
@@ -65,9 +65,8 @@ fn random_bytes_are_rejected_or_self_consistent_never_panic() {
                 &sample,
                 || {
                     SignedDevelopmentRoomGenesis::decode(&sample).is_ok_and(|genesis| {
-                        let reparsed =
-                            SignedDevelopmentRoomGenesis::decode(&genesis.encode())
-                                .expect("签名 genesis 重编码后应可再解码");
+                        let reparsed = SignedDevelopmentRoomGenesis::decode(&genesis.encode())
+                            .expect("签名 genesis 重编码后应可再解码");
                         assert_eq!(reparsed, genesis, "签名 genesis 重编码后再解码字段不等");
                         true
                     })
@@ -124,9 +123,12 @@ fn random_bytes_are_rejected_or_self_consistent_never_panic() {
         let _ = guard("DevelopmentRoomGenesisCore::decode", SEED, &sample, || {
             DevelopmentRoomGenesisCore::decode(&sample)
         });
-        let _ = guard("SignedDevelopmentRoomGenesis::decode", SEED, &sample, || {
-            SignedDevelopmentRoomGenesis::decode(&sample)
-        });
+        let _ = guard(
+            "SignedDevelopmentRoomGenesis::decode",
+            SEED,
+            &sample,
+            || SignedDevelopmentRoomGenesis::decode(&sample),
+        );
         let _ = guard(
             "DevelopmentRoomCreateCapability::decode",
             SEED,
@@ -204,7 +206,9 @@ fn random_bytes_never_panic_in_transport_recv() {
             _ => 1_048_576,
         };
         let sample = rng.bytes(len);
-        if guard("transport::recv", seed, &sample, || transport_recv(&sample).is_ok()) {
+        if guard("transport::recv", seed, &sample, || {
+            transport_recv(&sample).is_ok()
+        }) {
             accepted += 1;
         }
     }
@@ -217,16 +221,15 @@ fn random_bytes_never_panic_in_transport_recv() {
         field.copy_from_slice(&u32::MAX.to_le_bytes());
     }
     assert!(
-        guard("transport::recv(u32::MAX 长度)", SEED, &hostile, || transport_recv(
-            &hostile
-        ))
+        guard("transport::recv(u32::MAX 长度)", SEED, &hostile, || {
+            transport_recv(&hostile)
+        })
         .is_err(),
         "长度字段 u32::MAX 必须被拒"
     );
 
     println!("传输层随机前缀：{SAMPLES} 个样本，被接受 {accepted} 次");
 }
-
 
 #[test]
 fn mutated_room_codes_are_rejected() {
@@ -296,9 +299,12 @@ fn mutated_room_codes_are_rejected() {
     let genesis_wire = genesis.encode();
     let tailed = appended(&genesis_wire, &garbage);
     assert!(
-        guard("SignedDevelopmentRoomGenesis::decode(尾部垃圾)", SEED, &tailed, || {
-            SignedDevelopmentRoomGenesis::decode(&tailed)
-        })
+        guard(
+            "SignedDevelopmentRoomGenesis::decode(尾部垃圾)",
+            SEED,
+            &tailed,
+            || { SignedDevelopmentRoomGenesis::decode(&tailed) }
+        )
         .is_err(),
         "签名 genesis 尾部垃圾必须被拒"
     );
@@ -334,9 +340,12 @@ fn mutated_room_codes_are_rejected() {
         let truncated = encoded.get(..keep).expect("截断切片");
         let text = format!("{INVITE_CODE_PREFIX}{truncated}");
         assert!(
-            guard("parse_room_invite(base64 截断)", SEED, text.as_bytes(), || {
-                parse_room_invite(&text)
-            })
+            guard(
+                "parse_room_invite(base64 截断)",
+                SEED,
+                text.as_bytes(),
+                || { parse_room_invite(&text) }
+            )
             .is_err(),
             "base64 截断到 {keep} 字符的邀请码必须被拒"
         );
@@ -346,18 +355,24 @@ fn mutated_room_codes_are_rejected() {
         tail.push(char::from(b'a' + (byte % 26)));
     }
     assert!(
-        guard("parse_room_invite(尾部垃圾)", SEED, tail.as_bytes(), || {
-            parse_room_invite(&tail)
-        })
+        guard(
+            "parse_room_invite(尾部垃圾)",
+            SEED,
+            tail.as_bytes(),
+            || { parse_room_invite(&tail) }
+        )
         .is_err(),
         "邀请码尾部追加垃圾字符必须被拒"
     );
     for bad_secret in ["", "AAAA", "!!!!", "#", "=", "AAAA===="] {
         let text = format!("{base}{INVITE_SECRET_SEPARATOR}{bad_secret}");
         assert!(
-            guard("parse_room_invite(坏凭据后缀)", SEED, text.as_bytes(), || {
-                parse_room_invite(&text)
-            })
+            guard(
+                "parse_room_invite(坏凭据后缀)",
+                SEED,
+                text.as_bytes(),
+                || { parse_room_invite(&text) }
+            )
             .is_err(),
             "加入凭据后缀 {bad_secret:?} 必须被拒"
         );
@@ -378,9 +393,12 @@ fn mutated_room_codes_are_rejected() {
     );
     let with_secret = format!("{create_code}{INVITE_SECRET_SEPARATOR}{secret}");
     assert!(
-        guard("parse_room_invite(创建码带凭据)", SEED, with_secret.as_bytes(), || {
-            parse_room_invite(&with_secret)
-        })
+        guard(
+            "parse_room_invite(创建码带凭据)",
+            SEED,
+            with_secret.as_bytes(),
+            || { parse_room_invite(&with_secret) }
+        )
         .is_err(),
         "创建码带加入凭据后缀必须被拒"
     );
@@ -398,13 +416,23 @@ fn mutated_transport_frames_are_rejected() {
     );
 
     // 截断：任何短于整帧的前缀都必须被拒（read_exact 提前 EOF）。
-    for cut in [0usize, 1, 27, 28, 29, 55, 56, frame.len() - 33, frame.len() - 1] {
+    for cut in [
+        0usize,
+        1,
+        27,
+        28,
+        29,
+        55,
+        56,
+        frame.len() - 33,
+        frame.len() - 1,
+    ] {
         let cut = cut.min(frame.len());
         let truncated = frame.get(..cut).expect("截断切片");
         assert!(
-            guard("transport::recv(截断)", SEED, truncated, || transport_recv(
-                truncated
-            ))
+            guard("transport::recv(截断)", SEED, truncated, || {
+                transport_recv(truncated)
+            })
             .is_err(),
             "截断到 {cut} 字节的传输帧必须被拒"
         );
@@ -416,9 +444,9 @@ fn mutated_transport_frames_are_rejected() {
         field.copy_from_slice(&u32::MAX.to_le_bytes());
     }
     assert!(
-        guard("transport::recv(len=u32::MAX)", SEED, &hostile, || transport_recv(
-            &hostile
-        ))
+        guard("transport::recv(len=u32::MAX)", SEED, &hostile, || {
+            transport_recv(&hostile)
+        })
         .is_err(),
         "长度字段 u32::MAX 必须被拒"
     );
@@ -431,9 +459,12 @@ fn mutated_transport_frames_are_rejected() {
         );
     }
     assert!(
-        guard("transport::recv(len=上限+1)", SEED, &slightly_over, || {
-            transport_recv(&slightly_over)
-        })
+        guard(
+            "transport::recv(len=上限+1)",
+            SEED,
+            &slightly_over,
+            || { transport_recv(&slightly_over) }
+        )
         .is_err(),
         "长度字段 MAX_FRAME_SIZE+1 必须被拒"
     );
@@ -458,9 +489,9 @@ fn mutated_transport_frames_are_rejected() {
         *dir = 0x7F;
     }
     assert!(
-        guard("transport::recv(dir=0x7F)", SEED, &bad_dir, || transport_recv(
-            &bad_dir
-        ))
+        guard("transport::recv(dir=0x7F)", SEED, &bad_dir, || {
+            transport_recv(&bad_dir)
+        })
         .is_err(),
         "未定义方向标签必须被拒"
     );
@@ -515,11 +546,7 @@ fn random_structural_mutations_are_rejected_or_ignored() {
             // 截断
             0 => {
                 let cut = rng.below(material.bytes.len().max(1));
-                let mutated = material
-                    .bytes
-                    .get(..cut)
-                    .expect("截断切片")
-                    .to_vec();
+                let mutated = material.bytes.get(..cut).expect("截断切片").to_vec();
                 (
                     "截断",
                     mutated,
@@ -537,7 +564,11 @@ fn random_structural_mutations_are_rejected_or_ignored() {
                     with_u32_max_at(&material.bytes, offset),
                     Demand::Reject,
                 ),
-                None => ("位翻转", flip_bit(&material.bytes, &mut rng), Demand::Anything),
+                None => (
+                    "位翻转",
+                    flip_bit(&material.bytes, &mut rng),
+                    Demand::Anything,
+                ),
             },
             // 2 字节长度/计数段改成 0xFFFF
             2 => match material.u16_len_offset {
@@ -546,7 +577,11 @@ fn random_structural_mutations_are_rejected_or_ignored() {
                     with_u16_at(&material.bytes, offset, u16::MAX),
                     Demand::Reject,
                 ),
-                None => ("位翻转", flip_bit(&material.bytes, &mut rng), Demand::Anything),
+                None => (
+                    "位翻转",
+                    flip_bit(&material.bytes, &mut rng),
+                    Demand::Anything,
+                ),
             },
             // 尾部追加垃圾
             3 => {
@@ -600,11 +635,8 @@ fn random_structural_mutations_are_rejected_or_ignored() {
         }
     }
 
-    println!(
-        "目标二随机轮：{SAMPLES} 个变异样本，被拒/被接受 = {rejected}/{accepted}"
-    );
+    println!("目标二随机轮：{SAMPLES} 个变异样本，被拒/被接受 = {rejected}/{accepted}");
 }
-
 
 #[test]
 fn invite_code_parsing_never_panics() {
@@ -671,9 +703,12 @@ fn invite_code_parsing_never_panics() {
             }
         };
 
-        let accepted_here = guard("room_protocol::parse_room_invite", seed, text.as_bytes(), || {
-            room_code_is_canonical(&text, seed, text.as_bytes())
-        });
+        let accepted_here = guard(
+            "room_protocol::parse_room_invite",
+            seed,
+            text.as_bytes(),
+            || room_code_is_canonical(&text, seed, text.as_bytes()),
+        );
         if accepted_here {
             accepted += 1;
         }
@@ -686,9 +721,12 @@ fn invite_code_parsing_never_panics() {
             "{INVITE_CODE_PREFIX}{}",
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&raw)
         );
-        let _ = guard("parse_room_invite(长度上界)", SEED, text.as_bytes(), || {
-            parse_room_invite(&text)
-        });
+        let _ = guard(
+            "parse_room_invite(长度上界)",
+            SEED,
+            text.as_bytes(),
+            || parse_room_invite(&text),
+        );
     }
 
     println!("目标三：{SAMPLES} 个文本样本，被接受 {accepted} 次（合法码本身应计入）");
@@ -726,7 +764,11 @@ fn legal_roundtrips_preserve_fields() {
     let code = format_room_invite_code(&invite).expect("邀请码");
     assert!(code.starts_with(INVITE_CODE_PREFIX), "邀请码前缀");
     let parsed = parse_room_invite(&code).expect("解邀请码");
-    assert_eq!(parsed, ParsedRoomCode::DevelopmentInvite(invite.clone()), "邀请码往返不等");
+    assert_eq!(
+        parsed,
+        ParsedRoomCode::DevelopmentInvite(invite.clone()),
+        "邀请码往返不等"
+    );
 
     invite.join_secret = Some([0x5a; 32]);
     let code_with_secret = format_room_invite_code(&invite).expect("带凭据邀请码");
@@ -771,12 +813,9 @@ fn legal_roundtrips_preserve_fields() {
 fn failure_report_carries_seed_and_input_hex() {
     let payload = [0xDEu8, 0xAD, 0xBE, 0xEF];
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        let _ = guard(
-            "self-check",
-            0x0123_4567_89AB_CDEF,
-            &payload,
-            || -> () { panic!("故意触发的解析器 panic") },
-        );
+        let _ = guard("self-check", 0x0123_4567_89AB_CDEF, &payload, || -> () {
+            panic!("故意触发的解析器 panic")
+        });
     }));
     let payload = outcome.expect_err("故意 panic 应被 guard 拦住");
     let message = payload

@@ -2,12 +2,24 @@
 mod admission;
 mod durable;
 pub use durable::saved_rooms;
-pub(crate) fn forget_local(id: &str)->Result<()> {durable::forget_local(id)}
-#[cfg(not(target_os="android"))]
-pub(crate) fn saved_address(id:&str)->Result<String>{durable::address_for_room(id)}
-#[cfg(target_os="android")]
+pub(crate) fn forget_local(id: &str) -> Result<()> {
+    durable::forget_local(id)
+}
+#[cfg(not(target_os = "android"))]
+pub(crate) fn saved_address(id: &str) -> Result<String> {
+    durable::address_for_room(id)
+}
+#[cfg(target_os = "android")]
 pub(crate) use durable::configure as configure_rooms;
-pub(crate) fn address_for_invite(s:&str)->Result<String>{durable::invite_address(s).map_err(|_| if admission::Invite::decode(s).is_ok(){"这是旧版临时群的邀请码，请群主创建新版房间并重新邀请。".into()}else{"邀请码无效，请粘贴完整内容。".into()})}
+pub(crate) fn address_for_invite(s: &str) -> Result<String> {
+    durable::invite_address(s).map_err(|_| {
+        if admission::Invite::decode(s).is_ok() {
+            "这是旧版临时群的邀请码，请群主创建新版房间并重新邀请。".into()
+        } else {
+            "邀请码无效，请粘贴完整内容。".into()
+        }
+    })
+}
 mod attachment;
 pub(crate) use attachment::{Attachment, FILE_LIMIT};
 mod group;
@@ -29,16 +41,19 @@ use crate::network::tor;
 use rand::RngCore as _;
 use std::time::Duration;
 #[cfg(not(target_os = "android"))]
-use std::{net::{Ipv4Addr, SocketAddr}, sync::Arc};
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    sync::Arc,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
     time::timeout,
 };
 
 #[cfg(not(target_os = "android"))]
-use tokio::sync::{broadcast, Semaphore};
-#[cfg(not(target_os = "android"))]
 use durable::pipe::relay::{Limits as PipeLimits, Registry as PipeRegistry};
+#[cfg(not(target_os = "android"))]
+use tokio::sync::{broadcast, Semaphore};
 
 const CELL: usize = 32768;
 const SLOTS: usize = 8;
@@ -110,13 +125,13 @@ pub async fn serve_listener(listener: tokio::net::TcpListener) -> std::result::R
     )
     .map_err(|e| format!("中继 TLS 身份初始化失败：{e}"))?;
     let identity = Arc::new(identity);
-    let hub=durable::server::Hub::open(root.join("rooms-v6")).map_err(|e|e.to_string())?;
+    let hub = durable::server::Hub::open(root.join("rooms-v6")).map_err(|e| e.to_string())?;
     println!(
         "NYB3 {}  TLS SHA-256 {}",
         listener.local_addr().map_err(|e| e.to_string())?,
         hex::encode(identity.fingerprint())
     );
-    serve_on(listener, identity,hub).await
+    serve_on(listener, identity, hub).await
 }
 
 /// 当前 unix 秒；取不到就给 0，配对表的过期判断只需单调前进。
@@ -138,16 +153,16 @@ async fn serve_on(
     // 管道连接单列池，避免大文件把 128 个 accept 许可全吃掉。
     let capacity = Arc::new(Semaphore::new(128));
     let pipe_capacity = Arc::new(Semaphore::new(64));
-    let live_capacity=Arc::new(Semaphore::new(SLOTS));
+    let live_capacity = Arc::new(Semaphore::new(SLOTS));
     // NYB4 的配对表与记账全进程一份，随事件循环活到底。
     let registry = Arc::new(PipeRegistry::new(PipeLimits::default()));
-    let mut cleanup=tokio::time::interval(Duration::from_secs(15));
+    let mut cleanup = tokio::time::interval(Duration::from_secs(15));
     // H13：长轮询等待者压满连接许可时按登记先后驱逐，正常空闲不踢（阈值判断在 Hub 内）。
-    let mut evict=tokio::time::interval(Duration::from_secs(2));
+    let mut evict = tokio::time::interval(Duration::from_secs(2));
     let mut id = 0u64;
     let mut accept_failures = 0u32;
     loop {
-        let accepted = tokio::select!{
+        let accepted = tokio::select! {
             a=listener.accept()=>a,
             _=cleanup.tick()=>{let h=hub.clone();if !matches!(tokio::task::spawn_blocking(move||h.sweep()).await,Ok(Ok(()))){eprintln!("暂存清理失败，将自动重试");}continue;}
             _=evict.tick()=>{hub.evict_waiters();registry.sweep(unix_secs());continue;}
@@ -166,11 +181,24 @@ async fn serve_on(
         };
         id = id.checked_add(1).ok_or("connection counter exhausted")?;
         let identity = identity.clone();
-        let bus = bus.clone();let hub=hub.clone();let live_capacity=live_capacity.clone();
-        let registry=registry.clone();let pipe_capacity=pipe_capacity.clone();
+        let bus = bus.clone();
+        let hub = hub.clone();
+        let live_capacity = live_capacity.clone();
+        let registry = registry.clone();
+        let pipe_capacity = pipe_capacity.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = relay_session(socket, &identity, bus, id,hub,live_capacity,registry,pipe_capacity).await;
+            let _ = relay_session(
+                socket,
+                &identity,
+                bus,
+                id,
+                hub,
+                live_capacity,
+                registry,
+                pipe_capacity,
+            )
+            .await;
         });
     }
 }
@@ -197,17 +225,24 @@ async fn relay_session(
     socket: tokio::net::TcpStream,
     identity: &crate::network::tls::TlsCertIdentity,
     bus: broadcast::Sender<Arc<Publication>>,
-    id: u64, hub:Arc<durable::server::Hub>, live_capacity:Arc<Semaphore>,
-    registry:Arc<PipeRegistry>, pipe_capacity:Arc<Semaphore>,
+    id: u64,
+    hub: Arc<durable::server::Hub>,
+    live_capacity: Arc<Semaphore>,
+    registry: Arc<PipeRegistry>,
+    pipe_capacity: Arc<Semaphore>,
 ) -> Result<()> {
     socket.set_nodelay(true)?;
     let mut stream = timeout(LIMIT, tls::accept_relay_tls(socket, identity)).await??;
     let mut magic = [0; 4];
     timeout(LIMIT, stream.read_exact(&mut magic)).await??;
-    if &magic==durable::MAGIC {return durable::server::serve(&mut stream,hub).await;}
+    if &magic == durable::MAGIC {
+        return durable::server::serve(&mut stream, hub).await;
+    }
     // NYB4：大文件通道单列池，许可拿到就活到 serve 返回；池满只关这一条连接。
     if &magic == durable::pipe::MAGIC {
-        let _permit = pipe_capacity.try_acquire_owned().map_err(|_| "中继管道连接已满")?;
+        let _permit = pipe_capacity
+            .try_acquire_owned()
+            .map_err(|_| "中继管道连接已满")?;
         return durable::pipe::relay::serve(stream, &hub, &registry, PipeLimits::default()).await;
     }
     if &magic != MAGIC {
@@ -291,11 +326,17 @@ impl<'a> RelayEndpoint<'a> {
         self.via_tor
     }
 
-    async fn connect(&self, pins: FingerprintSet) -> Result<Box<dyn AsyncStream>> {self.connect_protocol(pins,MAGIC).await}
-    async fn connect_protocol(&self, pins: FingerprintSet,magic:&[u8;4]) -> Result<Box<dyn AsyncStream>> {
+    async fn connect(&self, pins: FingerprintSet) -> Result<Box<dyn AsyncStream>> {
+        self.connect_protocol(pins, MAGIC).await
+    }
+    async fn connect_protocol(
+        &self,
+        pins: FingerprintSet,
+        magic: &[u8; 4],
+    ) -> Result<Box<dyn AsyncStream>> {
         let mut tls = self.dial(pins, magic).await?;
         let mut ready = [0; 4];
-        let echoed=timeout(LIMIT,tls.read_exact(&mut ready)).await;
+        let echoed = timeout(LIMIT, tls.read_exact(&mut ready)).await;
         if !matches!(echoed, Ok(Ok(_))) || &ready != magic {
             return Err("中继未就绪，请确认客户端和中继都已更新且有空余连接".into());
         }
@@ -306,13 +347,15 @@ impl<'a> RelayEndpoint<'a> {
     /// 只做到这里，是因为各代协议的「就绪」定义不同：NYB2/NYB3 由中继回显 4 字节 magic，
     /// NYB4 则由中继先发 32 字节 challenge、没有回显。回显校验留在 [Self::connect_protocol]，
     /// 不读回显的通道走 [Self::connect_pipe]。
-    async fn dial(&self, pins: FingerprintSet, magic: &[u8;4]) -> Result<Box<dyn AsyncStream>> {
+    async fn dial(&self, pins: FingerprintSet, magic: &[u8; 4]) -> Result<Box<dyn AsyncStream>> {
         timeout(LIMIT, async {
             let socket: Box<dyn AsyncStream> = if self.via_tor {
                 #[cfg(target_os = "android")]
                 return Err("安卓版目前支持直连中继，请使用直连房间的邀请码".into());
                 #[cfg(not(target_os = "android"))]
-                { Box::new(tor::tor_connect(self.host, self.port).await?) }
+                {
+                    Box::new(tor::tor_connect(self.host, self.port).await?)
+                }
             } else {
                 let connection = tokio::net::TcpStream::connect((self.host, self.port)).await;
                 #[cfg(target_os = "android")]
@@ -437,8 +480,12 @@ mod tests {
             .await
             .unwrap();
         let address = socket.local_addr().unwrap().to_string();
-        let store=tempfile::tempdir().unwrap();
-        let server = tokio::spawn(serve_on(socket, identity,durable::server::Hub::open(store.path().into()).unwrap()));
+        let store = tempfile::tempdir().unwrap();
+        let server = tokio::spawn(serve_on(
+            socket,
+            identity,
+            durable::server::Hub::open(store.path().into()).unwrap(),
+        ));
         let relay = RelayEndpoint::parse(&address).unwrap();
         assert!(relay
             .connect(FingerprintSet::new([1; 32], None).unwrap())
@@ -575,7 +622,8 @@ mod tests {
             .unwrap();
         let address = listener.local_addr().unwrap();
         let client = tokio::spawn(async move { tokio::net::TcpStream::connect(address).await });
-        let (stream, peer) = accept_outcome(listener.accept().await).expect("成功接受到的连接应被放行");
+        let (stream, peer) =
+            accept_outcome(listener.accept().await).expect("成功接受到的连接应被放行");
         let client = client.await.unwrap().unwrap();
         assert_eq!(peer, client.local_addr().unwrap());
         assert_eq!(stream.peer_addr().unwrap(), peer);
@@ -592,7 +640,10 @@ mod tests {
         let registry = PipeRegistry::new(PipeLimits::default());
         assert_eq!(registry.slots(), 0);
         let usage = registry.room_usage(&[7u8; 32]);
-        assert_eq!((usage.active, usage.bytes_24h, usage.transfers_24h), (0, 0, 0));
+        assert_eq!(
+            (usage.active, usage.bytes_24h, usage.transfers_24h),
+            (0, 0, 0)
+        );
     }
 
     /// H13/M14：说对 magic 之后不发数据的连接，首帧超时一到就必须断开（返回错误）；

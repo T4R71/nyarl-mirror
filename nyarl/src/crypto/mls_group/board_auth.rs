@@ -53,15 +53,23 @@ impl MlsGroupState {
             .map_err(|_| PqcError::Crypto("无法签署同步请求".into()))
     }
 
-    pub(crate) fn verify_board_query(&self, device: &str, data: &[u8], sig: &[u8]) -> Result<(), PqcError> {
+    pub(crate) fn verify_board_query(
+        &self,
+        device: &str,
+        data: &[u8],
+        sig: &[u8],
+    ) -> Result<(), PqcError> {
         let index = self.leaf_index_for_peer(device)?;
-        let member = self.group.as_ref().and_then(|g| g.members().find(|m| m.index == index))
+        let member = self
+            .group
+            .as_ref()
+            .and_then(|g| g.members().find(|m| m.index == index))
             .ok_or_else(|| PqcError::Crypto("未知群成员".into()))?;
         let key = ed25519_dalek::VerifyingKey::try_from(member.signature_key.as_slice())
             .map_err(|_| PqcError::Crypto("无效成员公钥".into()))?;
         let signature = ed25519_dalek::Signature::from_slice(sig)
             .map_err(|_| PqcError::Crypto("无效同步签名".into()))?;
-        key.verify_strict(data, &signature).map_err(|_| PqcError::Crypto("同步签名不符".into()))
+        key.verify_strict(data, &signature)
+            .map_err(|_| PqcError::Crypto("同步签名不符".into()))
     }
-
 }

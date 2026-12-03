@@ -125,8 +125,7 @@ mod tests {
             .map(|_| {
                 std::thread::spawn(|| {
                     for _ in 0..200 {
-                        wall_clock_now_secs()
-                            .expect("同一进程内的并发读数不应被判成时钟回退");
+                        wall_clock_now_secs().expect("同一进程内的并发读数不应被判成时钟回退");
                     }
                 })
             })

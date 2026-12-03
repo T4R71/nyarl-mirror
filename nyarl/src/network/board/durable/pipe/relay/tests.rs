@@ -1,7 +1,7 @@
 use super::super::super::{cipher, dec};
 use super::super::{
-    abort_parse, hello_ok_parse, id32, paired_parse, pong, reject_parse, seal_chunk, Frame,
-    REJECT, ROLE_PULLER,
+    abort_parse, hello_ok_parse, id32, paired_parse, pong, reject_parse, seal_chunk, Frame, REJECT,
+    ROLE_PULLER,
 };
 use super::*;
 use std::sync::Arc;
@@ -32,24 +32,44 @@ fn hub(members: &[[u8; 32]]) -> (TempDir, Arc<Hub>) {
 /// 一个假对端：自己的密钥、准备报的 role / cid / peer。
 struct Peer {
     keys: cipher::Keys,
-    role: u8, cid: [u8; 32], peer: [u8; 32],
+    role: u8,
+    cid: [u8; 32],
+    peer: [u8; 32],
 }
 
 impl Peer {
     fn new(role: u8) -> Self {
-        Self { keys: cipher::Keys::new(), role, cid: CID, peer: [0u8; 32] }
+        Self {
+            keys: cipher::Keys::new(),
+            role,
+            cid: CID,
+            peer: [0u8; 32],
+        }
     }
 
-    fn id(&self) -> [u8; 32] { id32(&self.keys.public().ed).unwrap() }
+    fn id(&self) -> [u8; 32] {
+        id32(&self.keys.public().ed).unwrap()
+    }
 
-    fn hello(&self, challenge: &[u8; 32]) -> Vec<u8> { self.hello_to(challenge, self.cid, self.peer) }
+    fn hello(&self, challenge: &[u8; 32]) -> Vec<u8> {
+        self.hello_to(challenge, self.cid, self.peer)
+    }
 
     /// 同一个身份报另一条传输：`cid` / `peer` 由调用方给。
     fn hello_to(&self, challenge: &[u8; 32], cid: [u8; 32], peer: [u8; 32]) -> Vec<u8> {
         let who = self.id();
         let body = hello_body(challenge, &ROOM, &who, self.role, &cid, &peer);
         let sig: [u8; 64] = dec(&self.keys.ed_sign(&body)).unwrap().try_into().unwrap();
-        Hello { room: ROOM, who, role: self.role, cid, peer, sig }.encode().unwrap()
+        Hello {
+            room: ROOM,
+            who,
+            role: self.role,
+            cid,
+            peer,
+            sig,
+        }
+        .encode()
+        .unwrap()
     }
 }
 
@@ -58,13 +78,24 @@ fn couple() -> (Peer, Peer) {
     let seed = Peer::new(ROLE_SEED);
     let puller = Peer::new(ROLE_PULLER);
     let (seed_id, puller_id) = (seed.id(), puller.id());
-    (Peer { peer: puller_id, ..seed }, Peer { peer: seed_id, ..puller })
+    (
+        Peer {
+            peer: puller_id,
+            ..seed
+        },
+        Peer {
+            peer: seed_id,
+            ..puller
+        },
+    )
 }
 
 /// 起一条连接：serve 在后台跑，句柄丢掉即分离。
 fn run(io: DuplexStream, hub: &Arc<Hub>, registry: &Arc<Registry>, limits: Limits) {
     let (hub, registry) = (hub.clone(), registry.clone());
-    tokio::spawn(async move { let _ = serve(io, &hub, &registry, limits).await; });
+    tokio::spawn(async move {
+        let _ = serve(io, &hub, &registry, limits).await;
+    });
 }
 
 /// 读一帧中继发来的帧：这些测试用到的四种（HELLO_OK / PAIRED / REJECT / ABORT）。
@@ -118,15 +149,28 @@ async fn wire_pair(
     run(puller_io, hub, registry, puller_limits);
     let second = hello_ok_parse(&hello_reply(&mut puller_end, puller).await).unwrap();
     assert_eq!(first, second);
-    assert_eq!(paired_parse(&recv(&mut seed_end).await).unwrap(), ROLE_PULLER);
-    assert_eq!(paired_parse(&recv(&mut puller_end).await).unwrap(), ROLE_SEED);
+    assert_eq!(
+        paired_parse(&recv(&mut seed_end).await).unwrap(),
+        ROLE_PULLER
+    );
+    assert_eq!(
+        paired_parse(&recv(&mut puller_end).await).unwrap(),
+        ROLE_SEED
+    );
     (seed_end, puller_end, first)
 }
 
 /// 自己一套 registry + 名册的一条已配对连接。
 async fn wired(
     limits: Limits,
-) -> (DuplexStream, DuplexStream, Arc<Registry>, Arc<Hub>, TempDir, u32) {
+) -> (
+    DuplexStream,
+    DuplexStream,
+    Arc<Registry>,
+    Arc<Hub>,
+    TempDir,
+    u32,
+) {
     wired_as(limits, limits).await
 }
 
@@ -134,7 +178,14 @@ async fn wired(
 async fn wired_as(
     seed_limits: Limits,
     puller_limits: Limits,
-) -> (DuplexStream, DuplexStream, Arc<Registry>, Arc<Hub>, TempDir, u32) {
+) -> (
+    DuplexStream,
+    DuplexStream,
+    Arc<Registry>,
+    Arc<Hub>,
+    TempDir,
+    u32,
+) {
     let registry = Arc::new(Registry::new(seed_limits));
     let (seed, puller) = couple();
     let (dir, hub) = hub(&[seed.id(), puller.id()]);
@@ -146,13 +197,18 @@ async fn wired_as(
 /// 一帧 DATA：内容与索引都不重要，只要帧形状合法。
 fn data_frame(transfer: u32, body: &[u8]) -> Vec<u8> {
     let payload = seal_chunk(&[3u8; 32], CHUNK_1M, 0, 0, body).unwrap();
-    Frame::new(DATA, transfer, payload).encode(CHUNK_1M).unwrap()
+    Frame::new(DATA, transfer, payload)
+        .encode(CHUNK_1M)
+        .unwrap()
 }
 /// N18：同键同角色的重复 HELLO 不让对端吃 BUSY 后干等 PAIR_TTL —— 旧的挂起项让位，新连接
 /// 接替等待，transfer 照旧；对端到达时与接替的那一条配对。已经配对的键仍是 BUSY。
 #[tokio::test]
 async fn same_key_twice_joins_the_wait() {
-    let limits = Limits { pair: Duration::from_secs(30), ..Limits::default() };
+    let limits = Limits {
+        pair: Duration::from_secs(30),
+        ..Limits::default()
+    };
     let registry = Arc::new(Registry::new(limits));
     let (seed, puller) = couple();
     let (_dir, hub) = hub(&[seed.id(), puller.id()]);
@@ -163,9 +219,17 @@ async fn same_key_twice_joins_the_wait() {
     let (second_io, mut second) = tokio::io::duplex(BUF);
     run(second_io, &hub, &registry, limits);
     let again = hello_reply(&mut second, &seed).await;
-    assert_eq!(hello_ok_parse(&again).unwrap(), transfer, "同一个键照旧报同一个 transfer");
+    assert_eq!(
+        hello_ok_parse(&again).unwrap(),
+        transfer,
+        "同一个键照旧报同一个 transfer"
+    );
     let old = recv(&mut first).await;
-    assert_eq!(reject_parse(&old).unwrap(), REJECT_NO_SEED, "旧连接要让位并明确收场");
+    assert_eq!(
+        reject_parse(&old).unwrap(),
+        REJECT_NO_SEED,
+        "旧连接要让位并明确收场"
+    );
     assert_eq!(registry.slots(), 1, "接替不新增挂起槽");
     assert_eq!(registry.room_usage(&ROOM).waiting, 1);
     for _ in 0..100 {
@@ -184,20 +248,24 @@ async fn same_key_twice_joins_the_wait() {
     // 已配对的键再来一次同角色 HELLO：一条连接只服务一次传输，仍是 BUSY。
     let (fourth_io, mut fourth) = tokio::io::duplex(BUF);
     run(fourth_io, &hub, &registry, limits);
-    assert_eq!(hello_ok_parse(&hello_reply(&mut fourth, &seed).await).unwrap(), transfer);
+    assert_eq!(
+        hello_ok_parse(&hello_reply(&mut fourth, &seed).await).unwrap(),
+        transfer
+    );
     assert_eq!(reject_parse(&recv(&mut fourth).await).unwrap(), REJECT_BUSY);
 }
 
 #[tokio::test]
 async fn paired_sides_see_each_other_and_frames_flow_both_ways() {
-    let (mut seed, mut puller, _registry, _hub, _dir, transfer) =
-        wired(Limits::default()).await;
+    let (mut seed, mut puller, _registry, _hub, _dir, transfer) = wired(Limits::default()).await;
     let data = data_frame(transfer, &vec![0x5au8; 4096]);
     seed.write_all(&data).await.unwrap();
     let mut got = vec![0u8; data.len()];
     puller.read_exact(&mut got).await.unwrap();
     assert_eq!(got, data);
-    let ack = Frame::new(ACK, transfer, 32u32.to_be_bytes().to_vec()).encode(CHUNK_1M).unwrap();
+    let ack = Frame::new(ACK, transfer, 32u32.to_be_bytes().to_vec())
+        .encode(CHUNK_1M)
+        .unwrap();
     puller.write_all(&ack).await.unwrap();
     let mut back = vec![0u8; ack.len()];
     seed.read_exact(&mut back).await.unwrap();
@@ -206,7 +274,10 @@ async fn paired_sides_see_each_other_and_frames_flow_both_ways() {
 
 #[tokio::test]
 async fn pending_side_times_out_with_no_seed() {
-    let limits = Limits { pair: Duration::from_millis(80), ..Limits::default() };
+    let limits = Limits {
+        pair: Duration::from_millis(80),
+        ..Limits::default()
+    };
     let registry = Arc::new(Registry::new(limits));
     let (seed, puller) = couple();
     let (_dir, hub) = hub(&[seed.id(), puller.id()]);
@@ -236,21 +307,32 @@ async fn handshake_rejections() {
         bytes
     });
     assert_eq!(reject_parse(&forged.await).unwrap(), REJECT_PERMISSION);
-    let outsider = Peer { peer: seed.id(), ..Peer::new(ROLE_PULLER) };
+    let outsider = Peer {
+        peer: seed.id(),
+        ..Peer::new(ROLE_PULLER)
+    };
     let (io, mut end) = tokio::io::duplex(BUF);
     run(io, &hub, &registry, Limits::default());
-    assert_eq!(reject_parse(&hello_reply(&mut end, &outsider).await).unwrap(), REJECT_PERMISSION);
-    let broken = Peer { cid: [0u8; 32], ..Peer::new(ROLE_SEED) };
+    assert_eq!(
+        reject_parse(&hello_reply(&mut end, &outsider).await).unwrap(),
+        REJECT_PERMISSION
+    );
+    let broken = Peer {
+        cid: [0u8; 32],
+        ..Peer::new(ROLE_SEED)
+    };
     let (io, mut end) = tokio::io::duplex(BUF);
     run(io, &hub, &registry, Limits::default());
-    assert_eq!(reject_parse(&hello_reply(&mut end, &broken).await).unwrap(), REJECT_NO_CID);
+    assert_eq!(
+        reject_parse(&hello_reply(&mut end, &broken).await).unwrap(),
+        REJECT_NO_CID
+    );
     assert_eq!(registry.slots(), 0);
 }
 
 #[tokio::test]
 async fn unknown_kind_is_dropped_with_abort() {
-    let (mut seed, _puller, _registry, _hub, _dir, transfer) =
-        wired(Limits::default()).await;
+    let (mut seed, _puller, _registry, _hub, _dir, transfer) = wired(Limits::default()).await;
     seed.write_all(&[0x77, 0, 0, 0, 0]).await.unwrap();
     let abort = recv(&mut seed).await;
     assert_eq!(abort_parse(&abort).unwrap().0, ABORT_FRAME);
@@ -259,7 +341,10 @@ async fn unknown_kind_is_dropped_with_abort() {
 
 #[tokio::test]
 async fn oversized_frame_is_rejected() {
-    let limits = Limits { chunk: 64 * 1024, ..Limits::default() };
+    let limits = Limits {
+        chunk: 64 * 1024,
+        ..Limits::default()
+    };
     let (mut seed, _puller, _registry, _hub, _dir, transfer) = wired(limits).await;
     // 只发 21 字节头：声明 chunk + 4 KiB 的密文，中继必须在读正文之前拒绝。
     let mut frame = vec![DATA];
@@ -274,8 +359,7 @@ async fn oversized_frame_is_rejected() {
 
 #[tokio::test]
 async fn accounting_counts_bytes_and_releases_rooms() {
-    let (mut seed, mut puller, registry, _hub, _dir, transfer) =
-        wired(Limits::default()).await;
+    let (mut seed, mut puller, registry, _hub, _dir, transfer) = wired(Limits::default()).await;
     let data = data_frame(transfer, &vec![1u8; 1024]);
     let relayed = (data.len() - 21) as u64;
     seed.write_all(&data).await.unwrap();
@@ -300,7 +384,10 @@ async fn accounting_counts_bytes_and_releases_rooms() {
 
 #[tokio::test]
 async fn sweep_drops_expired_pending() {
-    let limits = Limits { pair: Duration::from_secs(60), ..Limits::default() };
+    let limits = Limits {
+        pair: Duration::from_secs(60),
+        ..Limits::default()
+    };
     let registry = Arc::new(Registry::new(limits));
     let (seed, puller) = couple();
     let (_dir, hub) = hub(&[seed.id(), puller.id()]);
@@ -332,7 +419,11 @@ async fn sweep_drops_idle_room_ledger_but_keeps_waiting_room() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(registry.slots(), 0);
-    assert_eq!(registry.rooms(), 1, "跑过数据的房间要留账，24 h 窗口内还算配额");
+    assert_eq!(
+        registry.rooms(),
+        1,
+        "跑过数据的房间要留账，24 h 窗口内还算配额"
+    );
     // 24 h 还没到：条目留着。
     registry.sweep(now() + ROOM_IDLE_SECS - 60);
     assert_eq!(registry.rooms(), 1, "24 h 之内不能清");
@@ -341,8 +432,16 @@ async fn sweep_drops_idle_room_ledger_but_keeps_waiting_room() {
     assert_eq!(registry.rooms(), 0, "空房间的记账条目要清掉");
     // 还在等配对的房间：账目是空的，但 slot 还在，sweep 不能动它。
     let (seed_id, puller_id) = ([0xC0u8; 32], [0xC1u8; 32]);
-    let key = PairKey { room: ROOM, cid: [0x21u8; 32], seed: seed_id, puller: puller_id };
-    assert!(matches!(registry.place(key, puller_id, ROLE_PULLER), Place::Wait { .. }));
+    let key = PairKey {
+        room: ROOM,
+        cid: [0x21u8; 32],
+        seed: seed_id,
+        puller: puller_id,
+    };
+    assert!(matches!(
+        registry.place(key, puller_id, ROLE_PULLER),
+        Place::Wait { .. }
+    ));
     assert_eq!(registry.rooms(), 1);
     registry.sweep(now());
     assert_eq!(registry.slots(), 1, "挂起项还在");
@@ -358,13 +457,20 @@ async fn sweep_drops_idle_room_ledger_but_keeps_waiting_room() {
 /// 不再按新传输拒绝），而真正的新传输才回 REJECT_BUSY。
 #[tokio::test]
 async fn quota_counts_paired_transfers_only() {
-    let limits = Limits { pair: Duration::from_secs(5), ..Limits::default() };
+    let limits = Limits {
+        pair: Duration::from_secs(5),
+        ..Limits::default()
+    };
     let registry = Arc::new(Registry::new(limits));
     let seeds: Vec<Peer> = (0..5).map(|_| Peer::new(ROLE_SEED)).collect();
     let pullers: Vec<Peer> = seeds
         .iter()
         .enumerate()
-        .map(|(i, seed)| Peer { cid: [0x40 + i as u8; 32], peer: seed.id(), ..Peer::new(ROLE_PULLER) })
+        .map(|(i, seed)| Peer {
+            cid: [0x40 + i as u8; 32],
+            peer: seed.id(),
+            ..Peer::new(ROLE_PULLER)
+        })
         .collect();
     let mut ids: Vec<[u8; 32]> = seeds.iter().map(|seed| seed.id()).collect();
     ids.extend(pullers.iter().map(|puller| puller.id()));
@@ -377,7 +483,11 @@ async fn quota_counts_paired_transfers_only() {
         ends.push(end);
     }
     let usage = registry.room_usage(&ROOM);
-    assert_eq!((usage.active, usage.waiting), (0, 5), "挂着等的不该占传输额度");
+    assert_eq!(
+        (usage.active, usage.waiting),
+        (0, 5),
+        "挂着等的不该占传输额度"
+    );
     // 种子逐条到达。两侧的流要一直拿在手上：一侧掉线，中继会把这条传输的另一半也关掉。
     let mut seed_ends = Vec::new();
     for (i, seed) in seeds.iter().enumerate() {
@@ -385,7 +495,10 @@ async fn quota_counts_paired_transfers_only() {
         let (io, mut end) = tokio::io::duplex(BUF);
         run(io, &hub, &registry, limits);
         let hello = hello_with(&mut end, |c| seed.hello_to(c, cid, peer)).await;
-        assert!(hello_ok_parse(&hello).is_ok(), "第二侧到达必须配对，不能 REJECT_BUSY");
+        assert!(
+            hello_ok_parse(&hello).is_ok(),
+            "第二侧到达必须配对，不能 REJECT_BUSY"
+        );
         assert_eq!(paired_parse(&recv(&mut end).await).unwrap(), ROLE_PULLER);
         assert_eq!(paired_parse(&recv(&mut ends[i]).await).unwrap(), ROLE_SEED);
         seed_ends.push(end);
@@ -399,8 +512,15 @@ async fn quota_counts_paired_transfers_only() {
     // 真正的新传输（房间已满）才 Busy。
     let (io, mut end) = tokio::io::duplex(BUF);
     run(io, &hub, &registry, limits);
-    let hello = hello_with(&mut end, |c| pullers[0].hello_to(c, [0x60u8; 32], seeds[0].id())).await;
-    assert_eq!(reject_parse(&hello).unwrap(), REJECT_BUSY, "新传输在房间满时必须 Busy");
+    let hello = hello_with(&mut end, |c| {
+        pullers[0].hello_to(c, [0x60u8; 32], seeds[0].id())
+    })
+    .await;
+    assert_eq!(
+        reject_parse(&hello).unwrap(),
+        REJECT_BUSY,
+        "新传输在房间满时必须 Busy"
+    );
 }
 
 /// H3：单成员最多挂 MEMBER_WAITING 条等待，第 9 条直接 Busy（防单人刷表）。
@@ -409,10 +529,23 @@ fn member_waiting_is_capped() {
     let registry = Registry::new(Limits::default());
     let (seed, puller) = ([0xA0u8; 32], [0xA1u8; 32]);
     for n in 1..=u8::try_from(MEMBER_WAITING).unwrap() {
-        let key = PairKey { room: ROOM, cid: [n; 32], seed, puller };
-        assert!(matches!(registry.place(key, puller, ROLE_PULLER), Place::Wait { .. }));
+        let key = PairKey {
+            room: ROOM,
+            cid: [n; 32],
+            seed,
+            puller,
+        };
+        assert!(matches!(
+            registry.place(key, puller, ROLE_PULLER),
+            Place::Wait { .. }
+        ));
     }
-    let key = PairKey { room: ROOM, cid: [0xFFu8; 32], seed, puller };
+    let key = PairKey {
+        room: ROOM,
+        cid: [0xFFu8; 32],
+        seed,
+        puller,
+    };
     let denied = registry.place(key, puller, ROLE_PULLER);
     assert!(matches!(denied, Place::Denied { code: REJECT_BUSY }));
 }
@@ -422,9 +555,16 @@ fn member_waiting_is_capped() {
 async fn ping_only_peer_is_aborted_idle() {
     // 两侧的死线要错开：只让种子侧那条先到点。对侧先收场等于整条传输结束，本侧会直接
     // 关连接而不写 ABORT（那是正常收场），这条用例就变成看谁先到点。
-    let seed_limits = Limits { progress: Duration::from_millis(80), ..Limits::default() };
-    let puller_limits = Limits { progress: Duration::from_secs(30), ..Limits::default() };
-    let (seed, _puller, _registry, _hub, _dir, transfer) = wired_as(seed_limits, puller_limits).await;
+    let seed_limits = Limits {
+        progress: Duration::from_millis(80),
+        ..Limits::default()
+    };
+    let puller_limits = Limits {
+        progress: Duration::from_secs(30),
+        ..Limits::default()
+    };
+    let (seed, _puller, _registry, _hub, _dir, transfer) =
+        wired_as(seed_limits, puller_limits).await;
     let (mut rd, mut wr) = tokio::io::split(seed);
     let frame = pong(transfer).unwrap();
     tokio::spawn(async move {
@@ -436,7 +576,11 @@ async fn ping_only_peer_is_aborted_idle() {
         }
     });
     let abort = recv(&mut rd).await;
-    assert_eq!(abort_parse(&abort).unwrap().0, ABORT_IDLE, "只有 PONG 的连接必须被关");
+    assert_eq!(
+        abort_parse(&abort).unwrap().0,
+        ABORT_IDLE,
+        "只有 PONG 的连接必须被关"
+    );
 }
 
 /// M4：读帧被 select 取消之后，已读的半帧字节不能被吃掉：续读要解析出同一帧。
@@ -455,6 +599,8 @@ async fn read_frame_survives_cancel() {
     assert!(cut.is_err(), "半帧必须挂住");
     assert_eq!(filled, 3000, "已读字节要留在 filled 上");
     far.write_all(&frame[3000..]).await.unwrap();
-    let got = read_frame(&mut near, &mut buf, &mut filled, &mut fresh, limits).await.unwrap();
+    let got = read_frame(&mut near, &mut buf, &mut filled, &mut fresh, limits)
+        .await
+        .unwrap();
     assert_eq!(got.unwrap(), frame);
 }

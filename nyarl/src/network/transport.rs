@@ -8,10 +8,10 @@
 //! 方向标签取自连接角色（发起方 = `Role::Client`，接受方 = `Role::Server`），
 //! 接收端只接受「对端方向」的帧，因此同一把密钥下的两个方向互不可反射。
 
-use dryoc::types::NewByteArray as _;
 use crate::error::PqcError;
 use dryoc::dryocsecretbox::{DryocSecretBox, Key, Nonce};
 use dryoc::generichash::{GenericHash, Key as HashKey};
+use dryoc::types::NewByteArray as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use subtle::ConstantTimeEq as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -166,9 +166,14 @@ impl Channel {
         hdr
     }
 
-    fn frame_mac(&self, header: &[u8], nonce: &[u8; 24], len: u32, ct: &[u8]) -> Result<[u8; 32], PqcError> {
-        let mut mac_input =
-            Vec::with_capacity(header.len() + 24 + 4 + ct.len());
+    fn frame_mac(
+        &self,
+        header: &[u8],
+        nonce: &[u8; 24],
+        len: u32,
+        ct: &[u8],
+    ) -> Result<[u8; 32], PqcError> {
+        let mut mac_input = Vec::with_capacity(header.len() + 24 + 4 + ct.len());
         mac_input.extend_from_slice(header);
         mac_input.extend_from_slice(nonce);
         mac_input.extend_from_slice(&len.to_le_bytes());
@@ -259,8 +264,8 @@ pub async fn recv<R: tokio::io::AsyncRead + Unpin + ?Sized>(
     let mut len_bytes = [0u8; 4];
     reader.read_exact(&mut len_bytes).await?;
     let raw_len = u32::from_le_bytes(len_bytes);
-    let ct_len = usize::try_from(raw_len)
-        .map_err(|_e| PqcError::Crypto("length overflow".into()))?;
+    let ct_len =
+        usize::try_from(raw_len).map_err(|_e| PqcError::Crypto("length overflow".into()))?;
     if ct_len > MAX_FRAME_SIZE {
         return Err(PqcError::Network(format!(
             "帧大小 {ct_len} 超过上限 {MAX_FRAME_SIZE}"
@@ -282,8 +287,7 @@ pub async fn recv<R: tokio::io::AsyncRead + Unpin + ?Sized>(
     let plain = boxed
         .decrypt_to_vec(&nonce, &k)
         .map_err(|e| PqcError::Crypto(format!("传输层解密失败: {e:?}")))?;
-    chan.recv_seq
-        .store(seq.wrapping_add(1), Ordering::SeqCst);
+    chan.recv_seq.store(seq.wrapping_add(1), Ordering::SeqCst);
     Ok(plain)
 }
 
@@ -351,7 +355,9 @@ mod tests {
         // 真正的对端方向仍可解开同一帧
         let mut client_reader = frame.as_slice();
         assert_eq!(
-            recv(&mut client_reader, &client).await.expect("client recv"),
+            recv(&mut client_reader, &client)
+                .await
+                .expect("client recv"),
             b"secret"
         );
     }
@@ -361,7 +367,10 @@ mod tests {
         let (client, server) = pair();
         let frame = send_frame(&client, b"once").await;
         let mut reader = frame.as_slice();
-        assert_eq!(recv(&mut reader, &server).await.expect("first recv"), b"once");
+        assert_eq!(
+            recv(&mut reader, &server).await.expect("first recv"),
+            b"once"
+        );
 
         let mut replay = frame.as_slice();
         let err = recv(&mut replay, &server)
@@ -488,7 +497,9 @@ mod tests {
         let (client, server) = pair();
         let payload = b"one segment per frame".to_vec();
         let mut sink = RecordingWriter::default();
-        send(&mut sink, &client, &payload).await.expect("send frame");
+        send(&mut sink, &client, &payload)
+            .await
+            .expect("send frame");
 
         assert_eq!(sink.writes.len(), 1, "一帧必须只调用一次 write");
         assert_eq!(sink.flushes, 0, "send 不应额外 flush");
@@ -511,7 +522,12 @@ mod tests {
 
         // MAC 与旧实现同一算法、同一覆盖范围（header|nonce|len|ct）
         let expected_mac = client
-            .frame_mac(&frame[..HEADER_LEN], &nonce, u32::from_le_bytes(raw_len), ct)
+            .frame_mac(
+                &frame[..HEADER_LEN],
+                &nonce,
+                u32::from_le_bytes(raw_len),
+                ct,
+            )
             .expect("mac");
         assert_eq!(mac, expected_mac.as_slice());
 

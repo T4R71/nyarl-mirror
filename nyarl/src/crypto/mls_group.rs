@@ -5,8 +5,8 @@
 //!
 //! 实现按职责拆进 mls_group/ 子目录：本文件只留公开类型定义、use、mod 声明与对外 re-export。
 
-use crate::crypto::mls_signer::SignatureKeyPair;
 use crate::crypto::kdf;
+use crate::crypto::mls_signer::SignatureKeyPair;
 use crate::crypto::sealed_box;
 use crate::error::PqcError;
 use crate::room_protocol::SignedDevelopmentRoomGenesis;
@@ -26,8 +26,8 @@ use state::get_group;
 
 mod board_auth;
 mod genesis;
-mod message;
 mod membership;
+mod message;
 mod pq_inner;
 mod snapshot;
 mod state;

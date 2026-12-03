@@ -138,11 +138,7 @@ impl DevelopmentRoomInviteCore {
         now_ms: u64,
     ) -> Result<(), String> {
         genesis.verify()?;
-        validate_endpoint_for_policy(
-            &self.relay_host,
-            self.relay_port,
-            self.transport_policy,
-        )?;
+        validate_endpoint_for_policy(&self.relay_host, self.relay_port, self.transport_policy)?;
         validate_fingerprint_set(&self.relay_tls_fingerprints)?;
         validate_relay_signing_public_key(&self.relay_signing_public_key)?;
         validate_room_id(&self.room_id)?;
@@ -157,9 +153,7 @@ impl DevelopmentRoomInviteCore {
         if self.invite_token.iter().all(|byte| *byte == 0) {
             return Err("room invite token must not be all zero".into());
         }
-        if self.expires_at_ms
-            != checked_deadline(self.issued_at_ms, DEVELOPMENT_INVITE_TTL_MS)?
-        {
+        if self.expires_at_ms != checked_deadline(self.issued_at_ms, DEVELOPMENT_INVITE_TTL_MS)? {
             return Err("room invite does not have the required 30-minute lifetime".into());
         }
         validate_issue_window(self.issued_at_ms, now_ms, "room invite")?;
@@ -233,8 +227,10 @@ impl DevelopmentRoomInviteCore {
             .map_err(|error| error.to_string())?;
         // v1/v2 只带一个指纹，按单元素集合读；v3 带固定指纹槽。
         let relay_tls_fingerprints = if schema == INVITE_CORE_SCHEMA_V3 {
-            FingerprintSet::decode_slot(reader.take(FINGERPRINT_SET_SLOT_LEN, "relay TLS fingerprints")?)
-                .map_err(|error| error.to_string())?
+            FingerprintSet::decode_slot(
+                reader.take(FINGERPRINT_SET_SLOT_LEN, "relay TLS fingerprints")?,
+            )
+            .map_err(|error| error.to_string())?
         } else {
             FingerprintSet::single(reader.array("relay TLS fingerprint")?)
         };
@@ -257,10 +253,9 @@ impl DevelopmentRoomInviteCore {
             let mut endpoints = Vec::with_capacity(count);
             for _ in 0..count {
                 let addr_len = usize::from(reader.u16("invite endpoint address length")?);
-                let addr = String::from_utf8(
-                    reader.take(addr_len, "invite endpoint address")?.to_vec(),
-                )
-                .map_err(|_| "invite endpoint address is not UTF-8".to_owned())?;
+                let addr =
+                    String::from_utf8(reader.take(addr_len, "invite endpoint address")?.to_vec())
+                        .map_err(|_| "invite endpoint address is not UTF-8".to_owned())?;
                 let peer_id = reader.array("invite endpoint peer id")?;
                 endpoints.push((addr, peer_id));
             }
@@ -316,9 +311,7 @@ impl DevelopmentRoomInvite {
         core: DevelopmentRoomInviteCore,
         signing_key: &SigningKey,
     ) -> Result<Self, String> {
-        if signing_key.verifying_key().to_bytes()
-            != genesis.core.creator_room_auth_public_key
-        {
+        if signing_key.verifying_key().to_bytes() != genesis.core.creator_room_auth_public_key {
             return Err("invite signer is not the creator room authentication key".into());
         }
         core.validate_against(&genesis, now_ms()?)?;
@@ -334,10 +327,9 @@ impl DevelopmentRoomInvite {
     pub fn verify_at(&self, now_ms: u64) -> Result<(), String> {
         self.genesis.verify()?;
         self.core.validate_against(&self.genesis, now_ms)?;
-        let verifying_key = VerifyingKey::from_bytes(
-            &self.genesis.core.creator_room_auth_public_key,
-        )
-        .map_err(|_| "creator room authentication public key is invalid".to_owned())?;
+        let verifying_key =
+            VerifyingKey::from_bytes(&self.genesis.core.creator_room_auth_public_key)
+                .map_err(|_| "creator room authentication public key is invalid".to_owned())?;
         let signature = Signature::from_bytes(&self.author_room_signature);
         verifying_key
             .verify(&self.core.signature_message()?, &signature)
@@ -371,9 +363,8 @@ impl DevelopmentRoomInvite {
             }
             return Err("signed development room genesis length is not canonical".into());
         }
-        let genesis = SignedDevelopmentRoomGenesis::decode(
-            reader.take(genesis_len, "signed room genesis")?,
-        )?;
+        let genesis =
+            SignedDevelopmentRoomGenesis::decode(reader.take(genesis_len, "signed room genesis")?)?;
         let core_len = usize::from(reader.u16("invite core length")?);
         let core = DevelopmentRoomInviteCore::decode(reader.take(core_len, "invite core")?)?;
         let author_room_signature = reader.array("author room signature")?;

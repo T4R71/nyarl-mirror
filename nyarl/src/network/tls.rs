@@ -1,12 +1,12 @@
-#[cfg(not(target_os = "android"))]
-use rustls::crypto::aws_lc_rs::default_provider;
-#[cfg(target_os = "android")]
-use rustls::crypto::ring::default_provider;
 use crate::error::PqcError;
 use crate::network::endpoint::AsyncStream;
 use blake2::{Blake2b512, Digest as BlakeDigest};
 use rcgen::generate_simple_self_signed;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+#[cfg(not(target_os = "android"))]
+use rustls::crypto::aws_lc_rs::default_provider;
+#[cfg(target_os = "android")]
+use rustls::crypto::ring::default_provider;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, ServerConfig, SignatureScheme};
@@ -109,8 +109,8 @@ impl FingerprintSet {
         let backup_slot = self.backup.unwrap_or([0u8; FINGERPRINT_LEN]);
         let primary_hit = candidate.ct_eq(&self.primary);
         // 备用位未设置时按「不命中」计算，但比较本身照常执行。
-        let backup_hit = candidate.ct_eq(&backup_slot)
-            & subtle::Choice::from(u8::from(self.backup.is_some()));
+        let backup_hit =
+            candidate.ct_eq(&backup_slot) & subtle::Choice::from(u8::from(self.backup.is_some()));
         bool::from(primary_hit | backup_hit)
     }
 
@@ -268,7 +268,8 @@ impl TlsCertIdentity {
                 // identity installed by a concurrent process or an incomplete restore.
                 let mut key_file =
                     tempfile::NamedTempFile::new_in(key_path.parent().unwrap_or(Path::new(".")))?;
-                crate::file_permissions::restrict_to_owner(key_file.path()).map_err(std::io::Error::other)?;
+                crate::file_permissions::restrict_to_owner(key_file.path())
+                    .map_err(std::io::Error::other)?;
                 let secret = zeroize::Zeroizing::new(identity.private_key_der());
                 key_file.write_all(&secret)?;
                 key_file.as_file().sync_all()?;
@@ -558,9 +559,13 @@ mod tests {
         let cert = dir.path().join("relay.crt");
         let key = dir.path().join("relay.key");
         let names = vec!["localhost".to_owned()];
-        let identity =
-            TlsCertIdentity::load_or_generate(&cert, &key, names.clone(), FingerprintAlgorithm::Sha256)
-                .unwrap();
+        let identity = TlsCertIdentity::load_or_generate(
+            &cert,
+            &key,
+            names.clone(),
+            FingerprintAlgorithm::Sha256,
+        )
+        .unwrap();
         assert!(cert.is_file());
         assert!(key.is_file());
         let reloaded =
@@ -580,9 +585,13 @@ mod tests {
         let cert = dir.path().join("relay.crt");
         let key = dir.path().join("relay.key");
         let names = vec!["localhost".to_owned()];
-        let identity =
-            TlsCertIdentity::load_or_generate(&cert, &key, names.clone(), FingerprintAlgorithm::Sha256)
-                .unwrap();
+        let identity = TlsCertIdentity::load_or_generate(
+            &cert,
+            &key,
+            names.clone(),
+            FingerprintAlgorithm::Sha256,
+        )
+        .unwrap();
         let before = fs::read(&key).unwrap();
         fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
 
@@ -691,7 +700,10 @@ mod tests {
         let slot = set.encode_slot();
         assert_eq!(slot.len(), FINGERPRINT_SET_SLOT_LEN);
         assert_eq!(FingerprintSet::decode_slot(&slot).unwrap(), set);
-        assert_eq!(FingerprintSet::decode_slot(&slot).unwrap().backup(), Some(backup));
+        assert_eq!(
+            FingerprintSet::decode_slot(&slot).unwrap().backup(),
+            Some(backup)
+        );
 
         // 备用位全零 → 单元素集合
         let single = FingerprintSet::single(primary);
@@ -703,10 +715,7 @@ mod tests {
         // 主指纹全零、备用指纹全零、与主指纹重复都按既定语义处理
         assert!(FingerprintSet::new([0u8; FINGERPRINT_LEN], None).is_err());
         assert!(FingerprintSet::new(primary, Some([0u8; FINGERPRINT_LEN])).is_err());
-        assert_eq!(
-            FingerprintSet::new(primary, Some(primary)).unwrap(),
-            single
-        );
+        assert_eq!(FingerprintSet::new(primary, Some(primary)).unwrap(), single);
         assert!(FingerprintSet::decode_slot(&[0u8; FINGERPRINT_SET_SLOT_LEN]).is_err());
     }
 

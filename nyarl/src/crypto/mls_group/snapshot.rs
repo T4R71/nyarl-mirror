@@ -494,9 +494,7 @@ impl MlsGroupState {
                     .ok_or_else(|| PqcError::Crypto("v0x04 overflow".into()))?
                     > plain.len()
                 {
-                    return Err(PqcError::Crypto(
-                        "v0x04 pq key history is truncated".into(),
-                    ));
+                    return Err(PqcError::Crypto("v0x04 pq key history is truncated".into()));
                 }
                 let gen = u16::from_le_bytes(
                     <[u8; 2]>::try_from(
@@ -635,10 +633,7 @@ impl MlsGroupState {
         let development_room_genesis = if genesis_bytes.is_empty() {
             None
         } else {
-            Some(
-                SignedDevelopmentRoomGenesis::decode(genesis_bytes)
-                    .map_err(PqcError::Crypto)?,
-            )
+            Some(SignedDevelopmentRoomGenesis::decode(genesis_bytes).map_err(PqcError::Crypto)?)
         };
         pos = genesis_end;
         // v0x06: 房间密钥轮换代次；旧 v0x05 记录没有该字段，视为代号 0
@@ -779,5 +774,4 @@ impl MlsGroupState {
             development_room_genesis,
         })
     }
-
 }

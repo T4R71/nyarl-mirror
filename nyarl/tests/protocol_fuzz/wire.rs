@@ -31,7 +31,11 @@ pub(crate) struct Rng {
 impl Rng {
     pub(crate) fn new(seed: u64) -> Self {
         Self {
-            state: if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed },
+            state: if seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                seed
+            },
         }
     }
 
@@ -141,7 +145,9 @@ pub(crate) fn signed_genesis() -> (SigningKey, SignedDevelopmentRoomGenesis) {
     let core = DevelopmentRoomGenesisCore::new(
         [0x41; 32],
         [0x51; 32],
-        SigningKey::from_bytes(&[0x61; 32]).verifying_key().to_bytes(),
+        SigningKey::from_bytes(&[0x61; 32])
+            .verifying_key()
+            .to_bytes(),
         TransportPolicy::TorRequired,
         signer.verifying_key().to_bytes(),
     )
@@ -172,7 +178,9 @@ pub(crate) fn create_capability() -> DevelopmentRoomCreateCapability {
         "127.0.0.1",
         9443,
         &[0x61; 32],
-        &SigningKey::from_bytes(&[0x51; 32]).verifying_key().to_bytes(),
+        &SigningKey::from_bytes(&[0x51; 32])
+            .verifying_key()
+            .to_bytes(),
         TransportPolicy::DirectLocalOnly,
         issued_at,
         &[0x71; 16],

@@ -1,13 +1,13 @@
+use super::super::terminal::{transfer_text, Notice};
 use super::super::{Attachment, BoardEvent as Ev, BoardInput as Input};
+use super::pull_client::{self, PullEvent, Pulls};
 use super::{
     cipher::{self, Epoch, JoinKeys, Joiner, Keys, Member, Payload, Public},
     local::{StorageFailure, Store},
     *,
 };
-use super::pull_client::{self, PullEvent, Pulls};
 use crate::network::board::group::handoff as ctl;
 use crate::network::tls::FingerprintSet;
-use super::super::terminal::{transfer_text, Notice};
 use std::{
     collections::{BTreeMap, VecDeque},
     path::Path,
@@ -15,174 +15,11 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+mod disk;
 mod gap;
+pub(in crate::network::board::durable) use disk::Disk;
 use gap::Lost;
 
-#[derive(Serialize, Deserialize)]
-struct Admin {
-    members: BTreeMap<Id, Member>,
-    tickets: BTreeMap<Id, (Invitation, u64)>,
-    txn: Option<Txn>,
-    registered: bool,
-}
-#[derive(Serialize, Deserialize)]
-struct Txn {
-    cmd: Command,
-    next: BTreeMap<Id, Member>,
-}
-#[derive(Serialize, Deserialize)]
-struct Joining {
-    invite: Invitation,
-    keys: JoinKeys,
-    request: String,
-}
-#[derive(Serialize, Deserialize)]
-pub(super) struct Disk {
-    room: Id,
-    address: String,
-    pin: String,
-    keys: Keys,
-    who: Id,
-    owner: Option<Public>,
-    epoch: Option<Epoch>,
-    chain: [u8; 32],
-    joining: Option<Joining>,
-    admin: Option<Admin>,
-    ack: Option<Id>,
-}
-impl Disk {
-    fn new(address: &str, pin: &str, invite: Option<Invitation>) -> Result<Self> {
-        RelayEndpoint::parse(address)?;
-        FingerprintSet::parse_hex(pin)?;
-        let keys = Keys::new();
-        let public = keys.public();
-        let who = public.ed.clone();
-        let chain = nonce();
-        let (room, owner, admin, joining) = if let Some(i) = invite {
-            let jk = JoinKeys::new()?;
-            let request = jk.request(&keys, &i)?;
-            (
-                i.room.clone(),
-                None,
-                None,
-                Some(Joining {
-                    keys: jk,
-                    invite: i,
-                    request,
-                }),
-            )
-        } else {
-            let ad = Admin {
-                members: [(
-                    who.clone(),
-                    Member {
-                        author: public.clone(),
-                        chain,
-                    },
-                )]
-                .into(),
-                tickets: Default::default(),
-                txn: None,
-                registered: false,
-            };
-            (public.room()?, Some(public), Some(ad), None)
-        };
-        Ok(Self {
-            room,
-            address: address.into(),
-            pin: pin.into(),
-            keys,
-            who,
-            owner,
-            epoch: None,
-            chain,
-            joining,
-            admin,
-            ack: None,
-        })
-    }
-    fn n(&self) -> u64 {
-        self.epoch.as_ref().map_or(0, |e| e.n)
-    }
-    fn roster(&self) -> Option<Vec<String>> {
-        self.admin.as_ref().map(|a| {
-            std::iter::once(self.who.clone())
-                .chain(a.members.keys().filter(|id| *id != &self.who).cloned())
-                .collect()
-        })
-    }
-    fn ready(&self) -> Ev {
-        Ev::RoomReady {
-            room: self.room.clone(),
-            device: self.who.clone(),
-            address: self.address.clone(),
-            pin: self.pin.clone(),
-            members: self.roster(),
-        }
-    }
-    fn prepare(&mut self, join: Option<(Id, Joiner)>, remove: Option<Id>) -> Result<()> {
-        let n = self.n();
-        // 轮换不换房间密钥：把当代那把带进新代（设计 §3.1）
-        let inherited = self.epoch.as_ref().and_then(|e| e.handoff().ok());
-        let a = self.admin.as_mut().ok_or("只有群主可以更改成员")?;
-        let mut next = a.members.clone();
-        if let Some(old) = &remove {
-            if old == &self.who || next.remove(old).is_none() {
-                return Err("不能移出此设备".into());
-            }
-        }
-        if let Some((_, j)) = &join {
-            if next
-                .insert(
-                    j.author.ed.clone(),
-                    Member {
-                        author: j.author.clone(),
-                        chain: [0; 32],
-                    },
-                )
-                .is_some()
-            {
-                return Err("设备已加入".into());
-            }
-        }
-        let packets = cipher::rotate_inheriting(
-            &self.keys,
-            n.checked_add(1).ok_or("群代数已满")?,
-            &mut next,
-            join.as_ref().map(|x| &x.1),
-            inherited.as_ref(),
-        )?;
-        let cmd = Command::Rotate {
-            previous: n,
-            token: hex::encode(nonce()),
-            add: join.map(|(tag, j)| (tag, j.author.ed)),
-            remove,
-            packets,
-        };
-        a.txn = Some(Txn { cmd, next });
-        Ok(())
-    }
-    /// 原子「读并推进」（L6）：同一把锁内解出一条投递，并把推进后的读取位置整份落盘。
-    ///
-    /// 崩溃只可能落在这两步之前或之后：之前位置没动，重投还能读出（at-least-once）；
-    /// 之后位置已在盘上，同一条重投由 `Epoch::seen` 认出来（`Ok(None)`），调用方确认掉即可，
-    /// 不再当新消息投一次。落盘失败直接把会话打断（`StorageFailure`），不会留下盘上盘下不一致。
-    fn deliver(&mut self, store: &Store, epoch: u64, blob: &str) -> Result<Option<Payload>> {
-        let key = id(blob.as_bytes());
-        let state = self
-            .epoch
-            .as_mut()
-            .filter(|e| e.n == epoch)
-            .ok_or("缺少本代入群凭据")?;
-        if state.seen(&key) {
-            return Ok(None);
-        }
-        let owner = self.owner.as_ref().ok_or("缺少群主身份")?;
-        let payload = state.read(&self.room, owner, blob)?;
-        store.save(self)?;
-        Ok(Some(payload))
-    }
-}
 #[derive(Debug)]
 struct Denied(String);
 impl std::fmt::Display for Denied {
@@ -468,16 +305,24 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
                 cid: card.cid,
                 seeds: card.seeds.len(),
             },
-            PullEvent::Progress { name, done, total, .. } => Ev::Pull { name, done, total },
-            PullEvent::Done { name, path, size, .. } => Ev::PullDone {
+            PullEvent::Progress {
+                name, done, total, ..
+            } => Ev::Pull { name, done, total },
+            PullEvent::Done {
+                name, path, size, ..
+            } => Ev::PullDone {
                 name,
                 path: path.display().to_string(),
                 size,
             },
             PullEvent::Failed { reason, .. } => Ev::PullFailed { reason },
-            PullEvent::Seed { name, sent, total, .. } => {
-                Ev::Pull { name, done: sent, total }
-            }
+            PullEvent::Seed {
+                name, sent, total, ..
+            } => Ev::Pull {
+                name,
+                done: sent,
+                total,
+            },
         };
         (self.emit)(ev);
     }
@@ -686,7 +531,9 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
                 match answer {
                     Some(Ok(text)) => (self.emit)(Ev::Info(text)),
                     Some(Err(error)) => (self.emit)(Ev::Problem(error.to_string())),
-                    None => (self.emit)(Ev::Info("/offer 路径 | /cards | /pull CID | /drop CID".into())),
+                    None => (self.emit)(Ev::Info(
+                        "/offer 路径 | /cards | /pull CID | /drop CID".into(),
+                    )),
                 }
                 return Ok(true);
             }
@@ -750,13 +597,7 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
                 commit_admin(d, &self.store).await?;
             }
             Input::Say(_) | Input::File(_) => {
-                if !self
-                    .d
-                    .epoch
-                    .as_ref()
-                    .ok_or("尚未加入房间")?
-                    .has_room_key()
-                {
+                if !self.d.epoch.as_ref().ok_or("尚未加入房间")?.has_room_key() {
                     if self.waiting.is_some() {
                         return Err("正在等待房间密钥，请稍后再发".into());
                     }
@@ -779,7 +620,14 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
             Input::SendFile { path } => {
                 // 房间内串行，一次一个传输：发送期间主循环不做 Next（设计 §2.6）
                 let mut deferred = std::mem::take(&mut self.deferred);
-                outgoing::send(self, Path::new(&path), file::new_xfer(), inbox, &mut deferred).await;
+                outgoing::send(
+                    self,
+                    Path::new(&path),
+                    file::new_xfer(),
+                    inbox,
+                    &mut deferred,
+                )
+                .await;
                 self.deferred = deferred;
             }
             _ => {}

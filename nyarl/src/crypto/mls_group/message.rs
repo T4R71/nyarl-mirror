@@ -53,7 +53,8 @@ impl MlsGroupState {
                 MAX_FORWARD_DISTANCE,
             ))
             .build();
-        get_group(&mut self.group)?.set_configuration(self.backend.storage(), &config)
+        get_group(&mut self.group)?
+            .set_configuration(self.backend.storage(), &config)
             .map_err(|e| PqcError::Crypto(format!("MLS receive configuration: {e:?}")))
     }
 
@@ -114,7 +115,8 @@ impl MlsGroupState {
         ciphertext: &[u8],
         expected_author: &str,
     ) -> Result<BoardPlain, PqcError> {
-        let (plaintext, sender_key) = self.receive_board_application(ciphertext, expected_author)?;
+        let (plaintext, sender_key) =
+            self.receive_board_application(ciphertext, expected_author)?;
         let frame = plaintext.as_slice();
         if frame.len() >= 7 && frame.starts_with(&BOARD_FRAME_MAGIC) {
             let version = frame[6];
@@ -144,23 +146,32 @@ impl MlsGroupState {
             .map_err(|_| PqcError::Format("invalid MLS message".into()))?
             .try_into_protocol_message()
             .map_err(|_| PqcError::Format("expected MLS content".into()))?;
-        let current = self.group.as_ref()
+        let current = self
+            .group
+            .as_ref()
             .ok_or_else(|| PqcError::Crypto("尚未入群".into()))?;
         if message.wire_format() != WireFormat::PrivateMessage
             || message.content_type() != ContentType::Application
             || message.epoch() != current.epoch()
             || message.group_id() != current.group_id()
         {
-            return Err(PqcError::Format("需要当前群和代次的 MLS 私有应用消息".into()));
+            return Err(PqcError::Format(
+                "需要当前群和代次的 MLS 私有应用消息".into(),
+            ));
         }
         // OpenMLS consumes a sender generation during decryption. Stage only its
         // storage and group so a mismatched second identity cannot consume it.
         let candidate = OpenMlsRustCrypto::default();
         {
-            let storage = self.backend.storage().values
+            let storage = self
+                .backend
+                .storage()
+                .values
                 .read()
                 .map_err(|_| PqcError::Crypto("MLS storage lock poisoned".into()))?;
-            candidate.storage().values
+            candidate
+                .storage()
+                .values
                 .write()
                 .map_err(|_| PqcError::Crypto("MLS storage lock poisoned".into()))?
                 .clone_from(&storage);
@@ -168,9 +179,11 @@ impl MlsGroupState {
         let mut group = MlsGroup::load(candidate.storage(), current.group_id())
             .map_err(|e| PqcError::Crypto(format!("MLS load: {e:?}")))?
             .ok_or_else(|| PqcError::Crypto("缺少群状态".into()))?;
-        let processed = catch_unwind(AssertUnwindSafe(|| group.process_message(&candidate, message)))
-            .map_err(|_| PqcError::Crypto("MLS 密文解密失败".into()))?
-            .map_err(|e| PqcError::Crypto(format!("MLS application: {e:?}")))?;
+        let processed = catch_unwind(AssertUnwindSafe(|| {
+            group.process_message(&candidate, message)
+        }))
+        .map_err(|_| PqcError::Crypto("MLS 密文解密失败".into()))?
+        .map_err(|e| PqcError::Crypto(format!("MLS application: {e:?}")))?;
         let sender_key = replay_sender_key(processed.sender(), processed.epoch())?;
         let same_author = processed.credential().serialized_content() == expected_author.as_bytes();
         let ProcessedMessageContent::ApplicationMessage(msg) = processed.into_content() else {
@@ -263,5 +276,4 @@ impl MlsGroupState {
         let payload = self.decrypt_inner_payload(&plaintext, sender_key)?;
         Ok(RoomPayload::Text { bytes: payload })
     }
-
 }

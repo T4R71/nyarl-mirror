@@ -10,8 +10,8 @@ use super::pipe::{
     PullRequest, ABORT, HEADER, HELLO_OK, K_ACC, K_CARD, K_REJ, K_REQ, K_WD, MAX_SEEDS, PAIRED,
     PING, PONG, REJECT, ROLE_PULLER, ROLE_SEED,
 };
-use super::*;
 use super::PULL_TAG;
+use super::*;
 use crate::network::{endpoint::AsyncStream as Stream, tls::FingerprintSet};
 use ed25519_dalek::{Signer as _, SigningKey};
 use std::collections::{HashMap, HashSet};
@@ -25,6 +25,13 @@ use tokio::{
     sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
     task::JoinHandle,
     time::timeout,
+};
+
+mod tasks;
+
+use tasks::{
+    check_offer_size, expire_req, failed_event, once_pull, once_seed, seed_at, seed_order, JobKey,
+    Pending, Role,
 };
 
 /// 卡片有效期：7 天。
@@ -52,10 +59,28 @@ pub(super) enum Msg {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) enum PullEvent {
     Card(Card),
-    Progress { cid: String, name: String, done: u64, total: u64 },
-    Done { cid: String, name: String, path: PathBuf, size: u64 },
-    Failed { cid: String, reason: String },
-    Seed { cid: String, name: String, sent: u64, total: u64 },
+    Progress {
+        cid: String,
+        name: String,
+        done: u64,
+        total: u64,
+    },
+    Done {
+        cid: String,
+        name: String,
+        path: PathBuf,
+        size: u64,
+    },
+    Failed {
+        cid: String,
+        reason: String,
+    },
+    Seed {
+        cid: String,
+        name: String,
+        sent: u64,
+        total: u64,
+    },
 }
 
 /// 是不是本通道的控制消息：client.rs 在「文件帧」判断之后用它一次。
@@ -73,14 +98,20 @@ pub(super) fn describe(event: &PullEvent) -> std::result::Result<String, String>
             short_cid(&card.cid),
             card.seeds.len()
         ),
-        PullEvent::Progress { name, done, total, .. } => {
+        PullEvent::Progress {
+            name, done, total, ..
+        } => {
             format!("拉取 {name} · {done}/{total} 字节")
         }
-        PullEvent::Done { name, path, size, .. } => {
+        PullEvent::Done {
+            name, path, size, ..
+        } => {
             format!("已下载 {name} · {size} 字节\n已存到 {}", path.display())
         }
         PullEvent::Failed { reason, .. } => return Err(format!("拉取失败：{reason}")),
-        PullEvent::Seed { name, sent, total, .. } => format!("分享 {name} · {sent}/{total} 字节"),
+        PullEvent::Seed {
+            name, sent, total, ..
+        } => format!("分享 {name} · {sent}/{total} 字节"),
     })
 }
 
@@ -172,27 +203,6 @@ struct Owned {
     seed: [u8; 32],
 }
 
-/// 会话层任务的角色：种子与拉取各自成账，同一 cid 互不 abort。
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum Role {
-    Seed,
-    Pull,
-}
-
-/// 一条任务的键：cid + 角色 + 对端（种子任务是拉取方 id，拉取任务是种子 id）。
-type JobKey = ([u8; 32], Role, [u8; 32]);
-
-/// 等待中的拉取请求：超时任务到期也要清它，所以这张表在本体与任务之间共享。
-#[derive(Clone, Default)]
-struct Pending(Arc<Mutex<HashMap<[u8; 32], PullRequest>>>);
-
-impl Pending {
-    fn lock(&self) -> MutexGuard<'_, HashMap<[u8; 32], PullRequest>> {
-        // 任务 panic 让锁中毒时照样取回数据：一条任务死不该拖垮整条通道。
-        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
-    }
-}
-
 /// 卡片表 + 我报的卡片 + 在跑的任务。
 pub(super) struct Pulls {
     /// 本机设备 id（ed25519 公钥）：跳过「自己就是种子」的卡片。
@@ -246,7 +256,13 @@ impl Pulls {
         }
         let me = device.verifying_key().to_bytes();
         let (mut pulls, inbox) = Self::new(me);
-        pulls.net = Some(Net { room, address, pin, device, root });
+        pulls.net = Some(Net {
+            room,
+            address,
+            pin,
+            device,
+            root,
+        });
         Ok((pulls, inbox))
     }
 
@@ -311,7 +327,11 @@ impl Pulls {
         let cid = id32(&card.cid)?;
         self.mine.insert(
             cid,
-            Owned { path: path.to_path_buf(), name: card.name.clone(), seed: self.me },
+            Owned {
+                path: path.to_path_buf(),
+                name: card.name.clone(),
+                seed: self.me,
+            },
         );
         self.remember(self.me, card.clone());
         post(&encode(&Msg::Card(card.clone()))?)?;
@@ -333,7 +353,10 @@ impl Pulls {
         if !self.mine.contains_key(&id32(&cid)?) {
             return Err("这张卡片不是我报的，撤不了".into());
         }
-        let wd = CardWithdraw { k: K_WD.to_string(), cid: cid.clone() };
+        let wd = CardWithdraw {
+            k: K_WD.to_string(),
+            cid: cid.clone(),
+        };
         post(&encode(&Msg::Wd(wd.clone()))?)?;
         let _ = self.offers.withdraw(&cid);
         self.withdrawn(self.me, &wd);
@@ -454,7 +477,9 @@ impl Pulls {
         if req.seed != id_hex(&self.me) {
             return;
         }
-        let Some(owned) = self.mine.get(&cid) else { return };
+        let Some(owned) = self.mine.get(&cid) else {
+            return;
+        };
         if !owned.path.exists() {
             return self.failed(&cid, "源文件已不在，卡片作废");
         }
@@ -495,7 +520,9 @@ impl Pulls {
         if req.seed != id_hex(&author) {
             return;
         }
-        let Some(card) = self.cards.get(&cid).cloned() else { return };
+        let Some(card) = self.cards.get(&cid).cloned() else {
+            return;
+        };
         self.spawn_pull(cid, card, author);
     }
 
@@ -516,7 +543,9 @@ impl Pulls {
     /// 撤卡片：只认作者的撤销（作者即 card.seed）；他人的撤销忽略，同一 cid 只提示一次。
     fn withdrawn(&mut self, author: [u8; 32], wd: &CardWithdraw) {
         let Ok(cid) = id32(&wd.cid) else { return };
-        let Some(owner) = self.owner(&cid) else { return };
+        let Some(owner) = self.owner(&cid) else {
+            return;
+        };
         if owner != author {
             // 他人的 wd：卡片、种子表、mine 与在跑的任务一律不动。
             if self.warned.insert(cid) {
@@ -684,7 +713,9 @@ impl Pulls {
             return;
         }
         let Some(net) = self.net.clone() else { return };
-        let Some(name) = self.mine.get(&cid).map(|own| own.name.clone()) else { return };
+        let Some(name) = self.mine.get(&cid).map(|own| own.name.clone()) else {
+            return;
+        };
         let cards = self.offers.clone();
         let events = self.events.clone();
         let job = tokio::spawn(async move {
@@ -700,7 +731,9 @@ impl Pulls {
 
     /// 某个拉取方的种子任务是否还在跑（起了、还没结束）。
     fn seed_running(&self, cid: [u8; 32], puller_id: [u8; 32]) -> bool {
-        self.jobs.get(&(cid, Role::Seed, puller_id)).is_some_and(|job| !job.is_finished())
+        self.jobs
+            .get(&(cid, Role::Seed, puller_id))
+            .is_some_and(|job| !job.is_finished())
     }
 }
 
@@ -710,126 +743,12 @@ impl Drop for Pulls {
     }
 }
 
-fn failed_event(events: &UnboundedSender<PullEvent>, cid: &str, reason: &str) {
-    let _ = events.send(PullEvent::Failed {
-        cid: cid.to_string(),
-        reason: reason.to_string(),
-    });
-}
-
-/// 卡片的大小门：超过中继单次传输上限的卡片不必再算清单。
-fn check_offer_size(size: u64) -> Result<()> {
-    if size > MAX_OFFER {
-        return Err("单个文件最大 8 GiB".into());
-    }
-    Ok(())
-}
-
-/// 请求超时：请求还在（nonce 未变）就清掉并报「种子未响应」。
-fn expire_req(
-    reqs: &Pending,
-    events: &UnboundedSender<PullEvent>,
-    cid: [u8; 32],
-    req: &PullRequest,
-) {
-    let mut waiting = reqs.lock();
-    if !waiting.get(&cid).is_some_and(|cur| cur.nonce == req.nonce) {
-        return;
-    }
-    waiting.remove(&cid);
-    drop(waiting);
-    failed_event(events, &id_hex(&cid), "种子未响应");
-}
-
-/// 可用的种子顺序：主种子（卡片作者）在前，其余按卡片 seeds 列表顺序，去重并跳过本机。
-fn seed_order(card: &Card, me: &[u8; 32]) -> Vec<[u8; 32]> {
-    let mut order: Vec<[u8; 32]> = Vec::new();
-    for hexed in std::iter::once(&card.seed).chain(card.seeds.iter()) {
-        let Ok(seed) = id32(hexed) else { continue };
-        if seed == *me || order.contains(&seed) {
-            continue;
-        }
-        order.push(seed);
-    }
-    order
-}
-
-/// 第 attempt 次重试用哪颗种子：从接单的那颗起按列表顺序轮换，用尽一轮再从头来。
-fn seed_at(order: &[[u8; 32]], start: [u8; 32], attempt: usize) -> Option<[u8; 32]> {
-    if order.is_empty() {
-        return None;
-    }
-    let at = order.iter().position(|seed| *seed == start).unwrap_or(0);
-    order.get((at + attempt) % order.len()).copied()
-}
-
 /// 下载目录：<rooms-v6>/downloads，不存在就建，仅本账号可读。
 fn downloads(root: &Path) -> Result<PathBuf> {
     let dir = root.join("downloads");
     std::fs::create_dir_all(&dir)?;
     crate::file_permissions::restrict_to_owner(&dir)?;
     Ok(dir)
-}
-
-/// 连一次中继并跑一次 Puller::run（退避循环在 spawn_pull 里）。
-async fn once_pull(
-    net: &Net,
-    card: Card,
-    seed: [u8; 32],
-    target: PathBuf,
-    events: &UnboundedSender<puller::Event>,
-) -> Result<puller::Outcome> {
-    let (stream, challenge) = admit(net).await?;
-    puller::Puller::new(card, net.room, net.device.clone(), target)?
-        .with_seed(seed)
-        .with_idle(IDLE)
-        .with_events(events.clone())
-        .through_relay(challenge)
-        .run(stream)
-        .await
-}
-
-/// 种子侧一条连接的全过程：HELLO 准入 → seed::serve。
-async fn once_seed(
-    net: &Net,
-    cards: seed::Cards,
-    cid: [u8; 32],
-    puller_id: [u8; 32],
-    name: String,
-    events: &UnboundedSender<PullEvent>,
-) -> Result<()> {
-    let me = net.device.verifying_key().to_bytes();
-    let (mut stream, challenge) = admit(net).await?;
-    let transfer =
-        handshake_seed(&mut stream, &challenge, &net.room, &me, &net.device, &cid, &puller_id)
-            .await?;
-    let pairing = seed::Pairing { room: net.room, cid, seed: me, puller: puller_id, transfer };
-    let (tx, mut rx) = unbounded_channel::<seed::Event>();
-    let forward = {
-        let events = events.clone();
-        tokio::spawn(async move {
-            while let Some(event) = rx.recv().await {
-                let mapped = match event {
-                    seed::Event::Progress { cid, sent_bytes, total } => PullEvent::Seed {
-                        cid,
-                        name: name.clone(),
-                        sent: sent_bytes,
-                        total,
-                    },
-                    seed::Event::Failed { cid, reason } => PullEvent::Failed {
-                        cid,
-                        reason: format!("种子传输失败：{reason}"),
-                    },
-                    seed::Event::Done { .. } => continue,
-                };
-                let _ = events.send(mapped);
-            }
-        })
-    };
-    let result = seed::serve(stream, &cards, pairing, IDLE, Some(&tx)).await;
-    drop(tx);
-    let _ = forward.await;
-    result
 }
 
 /// 连中继并读出它的 32 字节 challenge（NYB4 magic）。

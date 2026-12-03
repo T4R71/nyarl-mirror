@@ -1,10 +1,10 @@
 use super::*;
-use crate::network::board::group::handoff as ctl;
 use crate::crypto::{
     kdf,
     mls_group::{BoardKind, BoardPlain, MlsGroupState, PqRoomKeyHandoff},
     pq_kem, sealed_box,
 };
+use crate::network::board::group::handoff as ctl;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use ml_dsa::{KeyInit, MlDsa65, Signer as _, Verifier as _};
 use rand::seq::SliceRandom;
@@ -333,10 +333,7 @@ pub(super) fn control_delivery(
     ctl::deliver(generation, &wraps)
 }
 /// 成员打开 op 1：逐个试开，取第一个打得开且代次相符的封装（设计 §4.3）
-pub(super) fn open_delivery(
-    delivery: &ctl::Delivery,
-    chain: &[u8; 32],
-) -> Result<(u32, [u8; 32])> {
+pub(super) fn open_delivery(delivery: &ctl::Delivery, chain: &[u8; 32]) -> Result<(u32, [u8; 32])> {
     let key = Zeroizing::new(transfer_key(chain)?);
     for wrap in &delivery.wraps {
         let Ok(plain) = sealed_box::open(&key, wrap) else {
@@ -618,7 +615,8 @@ mod tests {
                 let author = device.public();
                 let chain = nonce();
                 room.chains.insert(author.ed.clone(), chain);
-                room.members.insert(author.ed.clone(), Member { author, chain });
+                room.members
+                    .insert(author.ed.clone(), Member { author, chain });
             }
             room.rotate(keys[0], n, inherit);
             room
@@ -646,7 +644,10 @@ mod tests {
         let keys = [&owner, &reader];
         let mut room = Room::build(1, &keys, None);
         let name = room.name.clone();
-        let blob = room.state(&owner).post(&owner, &name, "", b"hello").unwrap();
+        let blob = room
+            .state(&owner)
+            .post(&owner, &name, "", b"hello")
+            .unwrap();
         let read = room
             .state(&reader)
             .read(&name, &owner.public(), &blob)
@@ -655,7 +656,10 @@ mod tests {
         assert_eq!(read.data.as_slice(), b"hello");
         assert!(!read.legacy, "新格式必须带内层信封");
         // 反向：成员发的房主也解得出
-        let back = room.state(&reader).post(&reader, &name, "", b"world").unwrap();
+        let back = room
+            .state(&reader)
+            .post(&reader, &name, "", b"world")
+            .unwrap();
         let read = room
             .state(&owner)
             .read(&name, &owner.public(), &back)
@@ -753,7 +757,10 @@ mod tests {
         let read = stale.read(&name, &owner.public(), &late).unwrap();
         assert_eq!(read.data.as_slice(), b"late");
         // 新代照常互解
-        let fresh = room.state(&owner).post(&owner, &name, "", b"after").unwrap();
+        let fresh = room
+            .state(&owner)
+            .post(&owner, &name, "", b"after")
+            .unwrap();
         let read = room
             .state(&reader)
             .read(&name, &owner.public(), &fresh)

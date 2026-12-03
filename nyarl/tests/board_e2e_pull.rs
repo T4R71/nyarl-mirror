@@ -196,7 +196,9 @@ impl Relay {
             let refused = handle.take().expect("句柄还在");
             refused.abort();
             let _ = rt.block_on(refused);
-            return Err(format!("{addr} 探活失败（两次都连不上，判定这个回环端口被过滤）"));
+            return Err(format!(
+                "{addr} 探活失败（两次都连不上，判定这个回环端口被过滤）"
+            ));
         }
         Ok(Self {
             probe: RelayProbe::new(handle.take().expect("句柄还在")),
@@ -391,9 +393,7 @@ impl<'a> Peer<'a> {
                         return line;
                     }
                 }
-                Err(RecvTimeoutError::Timeout) => {
-                    self.fail("已存到 ", &format!("{wait:?} 内超时"))
-                }
+                Err(RecvTimeoutError::Timeout) => self.fail("已存到 ", &format!("{wait:?} 内超时")),
                 Err(RecvTimeoutError::Disconnected) => self.fail("已存到 ", "进程已关闭输出"),
             }
         }
@@ -406,9 +406,7 @@ impl<'a> Peer<'a> {
                 self.record(&line);
                 line
             }
-            Err(RecvTimeoutError::Timeout) => {
-                self.fail("下一行输出", &format!("{wait:?} 内超时"))
-            }
+            Err(RecvTimeoutError::Timeout) => self.fail("下一行输出", &format!("{wait:?} 内超时")),
             Err(RecvTimeoutError::Disconnected) => self.fail("下一行输出", "进程已关闭输出"),
         }
     }
@@ -543,7 +541,10 @@ fn rest_after<'a>(line: &'a str, marker: &str) -> &'a str {
 /// 从「… cid <前 12 位>…」里取那 12 位十六进制。
 fn short_cid(line: &str) -> String {
     let token = token_after(line, "cid ");
-    let hexed: String = token.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+    let hexed: String = token
+        .chars()
+        .take_while(|c| c.is_ascii_hexdigit())
+        .collect();
     assert!(!hexed.is_empty(), "cid 之后没有十六进制：{line:?}");
     hexed
 }
@@ -584,8 +585,7 @@ fn read_full(reader: &mut impl Read, buf: &mut [u8]) -> usize {
 /// 逐块比较两份文件：任何一块不同就报出偏移，内存里同时只有两块 64 KiB。
 fn assert_same_bytes(src: &Path, dst: &Path, total: u64) {
     let mut a = BufReader::new(File::open(src).unwrap_or_else(|e| panic!("打开源文件失败：{e}")));
-    let mut b =
-        BufReader::new(File::open(dst).unwrap_or_else(|e| panic!("打开接收文件失败：{e}")));
+    let mut b = BufReader::new(File::open(dst).unwrap_or_else(|e| panic!("打开接收文件失败：{e}")));
     let mut buf_a = vec![0u8; BLOCK];
     let mut buf_b = vec![0u8; BLOCK];
     let mut offset: u64 = 0;

@@ -9,7 +9,7 @@
 use super::super::server::Hub;
 use super::super::{cipher::verify_ed, enc, now, Result};
 use super::{
-    abort, advances, hello_body, hello_ok, id_hex, paired, parse_frame, reject, Hello, ACK, ABORT,
+    abort, advances, hello_body, hello_ok, id_hex, paired, parse_frame, reject, Hello, ABORT, ACK,
     CHUNK_1M, DATA, DONE, HEADER, HELLO_OK, MANIFEST, PAIRED, PING, PONG, PROGRESS_TIMEOUT, PROOF,
     PROOF_REQ, ROLE_SEED,
 };
@@ -109,9 +109,17 @@ pub(super) struct PairKey {
 impl PairKey {
     /// role 决定 who 填进 seed 还是 puller：两侧各自算出的键必须相等。
     fn from_hello(hello: &Hello) -> Self {
-        let (seed, puller) =
-            if hello.role == ROLE_SEED { (hello.who, hello.peer) } else { (hello.peer, hello.who) };
-        Self { room: hello.room, cid: hello.cid, seed, puller }
+        let (seed, puller) = if hello.role == ROLE_SEED {
+            (hello.who, hello.peer)
+        } else {
+            (hello.peer, hello.who)
+        };
+        Self {
+            room: hello.room,
+            cid: hello.cid,
+            seed,
+            puller,
+        }
     }
 }
 
@@ -120,7 +128,10 @@ impl PairKey {
 /// 表里存 `bytes_24h` / `transfers_24h` 与最后一次记账的时刻。
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(in crate::network::board) struct RoomUsage {
-    pub active: u8, pub waiting: u8, pub bytes_24h: u64, pub transfers_24h: u32,
+    pub active: u8,
+    pub waiting: u8,
+    pub bytes_24h: u64,
+    pub transfers_24h: u32,
     /// 最后一次配对 / 记账 / 有帧流动的时刻（秒）：[`Registry::sweep`] 靠它判房间条目该不该清。
     pub touched: u64,
 }
@@ -128,7 +139,9 @@ pub(in crate::network::board) struct RoomUsage {
 /// 全局记账。
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(super) struct GlobalUsage {
-    pub active: u64, pub bytes: u64, pub timeouts: u64,
+    pub active: u64,
+    pub bytes: u64,
+    pub timeouts: u64,
 }
 
 /// 一条连接留给对端的两个端：本侧读到的帧经 `out` 送到对侧的 `inp`，容量 1 = 在途只一帧。
@@ -141,7 +154,16 @@ struct Half {
 fn channels() -> (Half, Half) {
     let (mine_out, theirs_in) = mpsc::channel(1);
     let (theirs_out, mine_in) = mpsc::channel(1);
-    (Half { out: mine_out, inp: mine_in }, Half { out: theirs_out, inp: theirs_in })
+    (
+        Half {
+            out: mine_out,
+            inp: mine_in,
+        },
+        Half {
+            out: theirs_out,
+            inp: theirs_in,
+        },
+    )
 }
 
 /// 挂起中的一侧：对端到达时取走 [`Half`] 并回一个角色把它唤醒。
@@ -163,10 +185,22 @@ struct Slot {
 
 /// 登记的结果。
 enum Place {
-    Wait { transfer: u32, half: Half, ready: oneshot::Receiver<u8> },
-    Paired { transfer: u32, peer: u8, half: Half },
-    Duplicate { transfer: u32 },
-    Denied { code: u8 },
+    Wait {
+        transfer: u32,
+        half: Half,
+        ready: oneshot::Receiver<u8>,
+    },
+    Paired {
+        transfer: u32,
+        peer: u8,
+        half: Half,
+    },
+    Duplicate {
+        transfer: u32,
+    },
+    Denied {
+        code: u8,
+    },
 }
 
 /// 这一侧就位的状态：对端已在等，或自己还要挂着等对端。
@@ -199,8 +233,16 @@ impl Registry {
         let out = Bucket::new(limits.global_rate, limits.global_burst);
         let (slots, rooms) = (BTreeMap::new(), BTreeMap::new());
         let global = GlobalUsage::default();
-        let inner = Inner { slots, rooms, global, next: 0, out };
-        Self { inner: Mutex::new(inner) }
+        let inner = Inner {
+            slots,
+            rooms,
+            global,
+            next: 0,
+            out,
+        };
+        Self {
+            inner: Mutex::new(inner),
+        }
     }
 
     /// 登记一方：某个已等待键的第二侧直接配对（不再占新传输额度）；只有新传输才过配额，
@@ -208,14 +250,18 @@ impl Registry {
     /// 就能把整房锁死一个 PAIR_TTL。
     fn place(&self, key: PairKey, who: [u8; 32], role: u8) -> Place {
         let mut inner = self.inner.lock();
-        let state = inner.slots.get(&key).map(|s| (s.transfer, s.first, s.wait.is_some(), s.live));
+        let state = inner
+            .slots
+            .get(&key)
+            .map(|s| (s.transfer, s.first, s.wait.is_some(), s.live));
         if let Some((transfer, first, true, _)) = state {
             if first != role {
                 // 唯一的例外：房间 24 h 字节已经用完，就不再开新传输。
                 if over_bytes(&inner, &key.room) {
                     return Place::Denied { code: REJECT_BUSY };
                 }
-                let Some(waiter) = inner.slots.get_mut(&key).and_then(|slot| slot.wait.take()) else {
+                let Some(waiter) = inner.slots.get_mut(&key).and_then(|slot| slot.wait.take())
+                else {
                     return Place::Duplicate { transfer };
                 };
                 if let Some(slot) = inner.slots.get_mut(&key) {
@@ -228,7 +274,11 @@ impl Registry {
                 inner.global.active = inner.global.active.saturating_add(1);
                 // 唤醒先到的一方：告诉它对面是什么角色。它已经不在了也算收场。
                 let _ = waiter.ready.send(role);
-                return Place::Paired { transfer, peer: first, half: waiter.half };
+                return Place::Paired {
+                    transfer,
+                    peer: first,
+                    half: waiter.half,
+                };
             }
         }
         if let Some((transfer, _, true, _)) = state {
@@ -239,13 +289,20 @@ impl Registry {
             let (mine, theirs) = channels();
             let (ready, waiting) = oneshot::channel();
             if let Some(slot) = inner.slots.get_mut(&key) {
-                slot.wait = Some(Waiter { half: theirs, ready });
+                slot.wait = Some(Waiter {
+                    half: theirs,
+                    ready,
+                });
                 slot.live = slot.live.saturating_add(1);
                 slot.touched = now();
             }
             inner.global.active = inner.global.active.saturating_add(1);
             inner.rooms.entry(key.room).or_default().touched = now();
-            return Place::Wait { transfer, half: mine, ready: waiting };
+            return Place::Wait {
+                transfer,
+                half: mine,
+                ready: waiting,
+            };
         }
         {
             let (active, _) = tally(&inner, &key.room, None);
@@ -272,13 +329,26 @@ impl Registry {
         let (mine, theirs) = channels();
         let (ready, waiting) = oneshot::channel();
         inner.global.active = inner.global.active.saturating_add(1);
-        let wait = Some(Waiter { half: theirs, ready });
-        let slot = Slot { transfer, first: role, wait, live: 1, touched: now() };
+        let wait = Some(Waiter {
+            half: theirs,
+            ready,
+        });
+        let slot = Slot {
+            transfer,
+            first: role,
+            wait,
+            live: 1,
+            touched: now(),
+        };
         inner.slots.insert(key, slot);
         // 房间从「有人要传」这一刻入账：只等配对、还没跑数据的房间也有 touched 可判，
         // 挂起项被清掉之后它的空账目不会一直留在表里。
         inner.rooms.entry(key.room).or_default().touched = now();
-        Place::Wait { transfer, half: mine, ready: waiting }
+        Place::Wait {
+            transfer,
+            half: mine,
+            ready: waiting,
+        }
     }
 
     /// 收场：累计字节、清全局计数、摘掉登记。房间与成员的活动/等待数由 [`tally`] 现算，
@@ -310,7 +380,11 @@ impl Registry {
     pub(in crate::network::board) fn sweep(&self, now: u64) {
         let mut inner = self.inner.lock();
         inner.slots.retain(|_, slot| {
-            let limit = if slot.wait.is_some() { PAIR_TTL_SECS } else { IDLE_SECS };
+            let limit = if slot.wait.is_some() {
+                PAIR_TTL_SECS
+            } else {
+                IDLE_SECS
+            };
             now.saturating_sub(slot.touched) <= limit
         });
         // 房间记账：还有 slot 的房间（含挂起等配对的）一律留着 —— 它的配额还算在角色上。
@@ -345,7 +419,11 @@ impl Registry {
     pub(in crate::network::board) fn room_usage(&self, room: &[u8; 32]) -> RoomUsage {
         let inner = self.inner.lock();
         let (active, waiting) = tally(&inner, room, None);
-        RoomUsage { active, waiting, ..inner.rooms.get(room).copied().unwrap_or_default() }
+        RoomUsage {
+            active,
+            waiting,
+            ..inner.rooms.get(room).copied().unwrap_or_default()
+        }
     }
 
     #[cfg(test)]
@@ -389,7 +467,10 @@ fn tally(inner: &Inner, room: &[u8; 32], who: Option<[u8; 32]>) -> (u8, u8) {
 
 /// 房间 24 h 的转发字节已经用完：连已配对的第二侧也不该再放进来。
 fn over_bytes(inner: &Inner, room: &[u8; 32]) -> bool {
-    inner.rooms.get(room).is_some_and(|usage| usage.bytes_24h >= MAX_ROOM_BYTES)
+    inner
+        .rooms
+        .get(room)
+        .is_some_and(|usage| usage.bytes_24h >= MAX_ROOM_BYTES)
 }
 
 /// 一次已登记连接的收场守卫：正常、超时、出错三条路径都走 Drop。
@@ -405,7 +486,13 @@ struct Ticket<'a> {
 
 impl<'a> Ticket<'a> {
     fn new(registry: &'a Registry, key: PairKey, who: [u8; 32]) -> Self {
-        Self { registry, key, who, data: 0, timed_out: false }
+        Self {
+            registry,
+            key,
+            who,
+            data: 0,
+            timed_out: false,
+        }
     }
 
     /// 记一笔转发字节；超过单次传输上限即收场。
@@ -426,12 +513,20 @@ impl Drop for Ticket<'_> {
 
 /// 令牌桶：`reserve` 允许欠账并返回要等的时长，调用方在锁外 sleep。
 struct Bucket {
-    rate: f64, burst: f64, tokens: f64, last: Instant,
+    rate: f64,
+    burst: f64,
+    tokens: f64,
+    last: Instant,
 }
 
 impl Bucket {
     fn new(rate: u64, burst: u64) -> Self {
-        Self { rate: rate as f64, burst: burst as f64, tokens: burst as f64, last: Instant::now() }
+        Self {
+            rate: rate as f64,
+            burst: burst as f64,
+            tokens: burst as f64,
+            last: Instant::now(),
+        }
     }
 
     fn reserve(&mut self, bytes: u64) -> Duration {
@@ -453,12 +548,20 @@ impl Bucket {
 /// 一条 NYB4 连接：发 challenge、收 HELLO、配对，然后双向转发。调用方（board.rs 的 NYB4
 /// 分支）已经把 TLS 建好，这里只认流。`Ok` 覆盖被拒、超时、对端断开这些正常收场，`Err`
 /// 只留给写不出去这类本地故障 —— 两种调用方都只需关连接。
-pub(in crate::network::board) async fn serve<S>(mut stream: S, hub: &Hub, registry: &Registry, limits: Limits) -> Result<()>
+pub(in crate::network::board) async fn serve<S>(
+    mut stream: S,
+    hub: &Hub,
+    registry: &Registry,
+    limits: Limits,
+) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let challenge = rand::random::<[u8; 32]>();
-    if write_frame(&mut stream, &challenge, limits.write).await.is_err() {
+    if write_frame(&mut stream, &challenge, limits.write)
+        .await
+        .is_err()
+    {
         return Ok(());
     }
     let Ok(hello) = read_hello(&mut stream, limits).await else {
@@ -470,7 +573,14 @@ where
         return Ok(());
     }
     let who = id_hex(&hello.who);
-    let body = hello_body(&challenge, &hello.room, &hello.who, hello.role, &hello.cid, &hello.peer);
+    let body = hello_body(
+        &challenge,
+        &hello.room,
+        &hello.who,
+        hello.role,
+        &hello.cid,
+        &hello.peer,
+    );
     if verify_ed(&who, &body, &enc(hello.sig)).is_err()
         || !hub.roster_contains(&id_hex(&hello.room), &who)
     {
@@ -492,15 +602,32 @@ where
             refuse(&mut stream, transfer, REJECT_BUSY, limits.write).await;
             return Ok(());
         }
-        Place::Wait { transfer, half, ready } => {
-            (transfer, half, Side::Waiting(ready), Ticket::new(registry, key, hello.who))
-        }
-        Place::Paired { transfer, peer, half } => {
-            (transfer, half, Side::Here(peer), Ticket::new(registry, key, hello.who))
-        }
+        Place::Wait {
+            transfer,
+            half,
+            ready,
+        } => (
+            transfer,
+            half,
+            Side::Waiting(ready),
+            Ticket::new(registry, key, hello.who),
+        ),
+        Place::Paired {
+            transfer,
+            peer,
+            half,
+        } => (
+            transfer,
+            half,
+            Side::Here(peer),
+            Ticket::new(registry, key, hello.who),
+        ),
     };
     let bytes = hello_ok(transfer)?;
-    if write_frame(&mut stream, &bytes, limits.write).await.is_err() {
+    if write_frame(&mut stream, &bytes, limits.write)
+        .await
+        .is_err()
+    {
         return Ok(());
     }
     let peer = match side {
@@ -514,8 +641,23 @@ where
         },
     };
     let bytes = paired(transfer, peer)?;
-    if write_frame(&mut stream, &bytes, limits.write).await.is_err() { return Ok(()); }
-    link(stream, half, key, transfer, hub, registry, &mut ticket, limits).await
+    if write_frame(&mut stream, &bytes, limits.write)
+        .await
+        .is_err()
+    {
+        return Ok(());
+    }
+    link(
+        stream,
+        half,
+        key,
+        transfer,
+        hub,
+        registry,
+        &mut ticket,
+        limits,
+    )
+    .await
 }
 
 /// 形状检查：过就 None，不过给出要回的 REJECT 码。全零不是任何房间/成员/根哈希的合法形态。
@@ -526,7 +668,9 @@ fn shape_code(hello: &Hello) -> Option<u8> {
     if hello.room == [0u8; 32] || hello.who == [0u8; 32] || hello.peer == [0u8; 32] {
         return Some(REJECT_PERMISSION);
     }
-    if hello.peer == hello.who { return Some(REJECT_PERMISSION); }
+    if hello.peer == hello.who {
+        return Some(REJECT_PERMISSION);
+    }
     None
 }
 
@@ -678,7 +822,12 @@ where
 }
 
 /// 帧的定长部分：定长帧直接给出载荷长度，变长帧要先读帧内的长度字段。
-enum Shape { Fixed(usize), Chunk, Manifest, Abort }
+enum Shape {
+    Fixed(usize),
+    Chunk,
+    Manifest,
+    Abort,
+}
 
 /// 白名单：配对成功后只认这 11 个码（设计 §2.2）。HELLO 与 REJECT 只在握手阶段出现，
 /// 配对后再来就是协议错。
@@ -759,10 +908,16 @@ where
     }
     while *filled < need {
         let at = *filled;
-        let got =
-            rd.read(&mut buf[at..need]).await.map_err(|error| format!("读管道失败：{error}"))?;
+        let got = rd
+            .read(&mut buf[at..need])
+            .await
+            .map_err(|error| format!("读管道失败：{error}"))?;
         if got == 0 {
-            return if at == 0 { Ok(false) } else { Err("对端在帧中间断开".into()) };
+            return if at == 0 {
+                Ok(false)
+            } else {
+                Err("对端在帧中间断开".into())
+            };
         }
         *filled = at.checked_add(got).ok_or("读计数溢出")?;
     }
@@ -792,7 +947,9 @@ fn cap(total: usize, limit: usize, name: &str) -> Result<()> {
 fn be<const N: usize>(bytes: &[u8], at: usize) -> Result<usize> {
     let end = at.checked_add(N).ok_or("字段位置溢出")?;
     let field = bytes.get(at..end).ok_or("帧头不足")?;
-    Ok(field.iter().fold(0usize, |value, byte| (value << 8) | usize::from(*byte)))
+    Ok(field
+        .iter()
+        .fold(0usize, |value, byte| (value << 8) | usize::from(*byte)))
 }
 
 /// DATA 帧的密文长度（记账只数这一项），其余帧记 0。
@@ -801,7 +958,9 @@ fn cipher_len(bytes: &[u8]) -> usize {
     if bytes.first() != Some(&DATA) {
         return 0;
     }
-    let len = bytes.get(17..21).and_then(|field| Some(u32::from_be_bytes(field.try_into().ok()?)));
+    let len = bytes
+        .get(17..21)
+        .and_then(|field| Some(u32::from_be_bytes(field.try_into().ok()?)));
     len.unwrap_or(0) as usize
 }
 

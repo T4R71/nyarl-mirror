@@ -149,5 +149,4 @@ impl MlsGroupState {
             u32::try_from(group.members().count()).unwrap_or(u32::MAX)
         })
     }
-
 }

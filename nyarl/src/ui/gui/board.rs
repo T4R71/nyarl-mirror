@@ -355,9 +355,7 @@ impl BoardWindow {
             }
             Route::Seed => {
                 // 后端没有 BoardInput::Offer，拉取通道的入口是 CLI 字符串。
-                if self
-                    .action(BoardInput::Terminal(format!("/offer {}", path.display())))
-                {
+                if self.action(BoardInput::Terminal(format!("/offer {}", path.display()))) {
                     self.room.pending_offers.push((name.clone(), size));
                     self.status =
                         format!("将作为种子提供：{name} · {size} 字节（对方下载时直连本机）");
@@ -701,7 +699,10 @@ mod tests {
             &ctx,
         );
         assert_eq!(view.room.cards[0].progress, None);
-        assert_eq!(view.room.cards[0].state.as_deref(), Some("已存到 /tmp/a.bin"));
+        assert_eq!(
+            view.room.cards[0].state.as_deref(),
+            Some("已存到 /tmp/a.bin")
+        );
         assert!(view.status.contains("已存到 /tmp/a.bin"));
     }
 

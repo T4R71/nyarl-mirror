@@ -297,7 +297,8 @@ impl Incoming {
             return;
         }
         let xfer = header.xfer;
-        self.xfers.insert(xfer, Transfer::new(author, header, dir, at));
+        self.xfers
+            .insert(xfer, Transfer::new(author, header, dir, at));
     }
     /// adopt 之后调用：磁盘上的片已经齐了（进程在 finish 前退出、或拼装失败后重来）就直接拼装
     fn finish_if_full(&mut self, xfer: &[u8; XFER_LEN], step: &mut Step) {
@@ -561,14 +562,19 @@ mod tests {
         assert!(step.ack, "合格的 header 必须确认");
         assert!(step.notices.iter().any(|n| matches!(
             n,
-            Notice::Transfer { state: TransferState::Receiving, .. }
+            Notice::Transfer {
+                state: TransferState::Receiving,
+                ..
+            }
         )));
         for index in 0..header.count {
             let frame = file::build_chunk(&header.xfer, index, piece(&data, index as usize));
             let step = feed(&mut inc, "a", &frame, 2 + index as u64);
             assert!(step.ack);
             let ready = step.notices.iter().find_map(|n| match n {
-                Notice::Ready { path, size, name, .. } => Some((path.clone(), *size, name.clone())),
+                Notice::Ready {
+                    path, size, name, ..
+                } => Some((path.clone(), *size, name.clone())),
                 _ => None,
             });
             if index + 1 < header.count {
@@ -606,10 +612,7 @@ mod tests {
             &file::build_chunk(&header.xfer, 0, piece(&data, 0)),
             2,
         );
-        assert!(
-            inc.sweep(2 + IDLE).is_empty(),
-            "还没到阈值不该报"
-        );
+        assert!(inc.sweep(2 + IDLE).is_empty(), "还没到阈值不该报");
         let notices = inc.sweep(2 + IDLE + 1);
         assert!(matches!(
             notices[0],
@@ -695,7 +698,10 @@ mod tests {
         );
         assert!(step.notices.iter().any(|n| matches!(
             n,
-            Notice::Transfer { state: TransferState::Denied(_), .. }
+            Notice::Transfer {
+                state: TransferState::Denied(_),
+                ..
+            }
         )));
         assert!(
             !inc.dir.join(hex::encode(header.xfer)).join(DONE).exists(),
@@ -762,8 +768,7 @@ mod tests {
             .write(true)
             .open(xfer_dir.join(HEADER))
             .unwrap();
-        f.set_times(fs::FileTimes::new().set_modified(old))
-            .unwrap();
+        f.set_times(fs::FileTimes::new().set_modified(old)).unwrap();
         drop(f);
         Incoming::open_at(dir.path().join("incoming")).unwrap();
         assert!(!xfer_dir.exists(), "超过一天的残留目录要清掉");

@@ -5,7 +5,9 @@ pub(crate) fn restrict_to_owner(path: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt as _;
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
-    use windows_sys::Win32::Security::{SetFileSecurityW, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+    use windows_sys::Win32::Security::{
+        SetFileSecurityW, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    };
 
     const SDDL_REVISION_1: u32 = 1;
     // D:P = 受保护 DACL；A;;FA;;;OW = 所有者完全控制；A;;FA;;;SY = SYSTEM 完全控制

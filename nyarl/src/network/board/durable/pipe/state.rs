@@ -22,12 +22,14 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+mod sidecar;
+
+use sidecar::{read_sidecar, sealer, write_sidecar, Sidecar};
+
 /// 续传子目录的后缀：`<room>.parts`。
 pub(super) const SUFFIX: &str = ".parts";
 /// 多久没动过就算残留（设计 §3.2 的「过期 7 天」）。
 const STALE: u64 = 7 * 24 * 60 * 60;
-/// sidecar 加密密钥的派生标签。
-const SEAL_LABEL: &[u8] = b"nyb4/sidecar";
 /// 重名时试到第几个后缀。
 const MAX_SUFFIX: u32 = 1000;
 /// 跨卷兜底复制用的缓冲：64 KiB 一块，整份不进内存。
@@ -49,86 +51,6 @@ pub(super) enum Phase {
     Done,
 }
 
-/// 一份续传点。字段与设计 §3.1 的表一一对应。
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub(super) struct Sidecar {
-    pub cid: String,
-    pub room: String,
-    pub name: String,
-    pub size: u64,
-    pub chunk: u32,
-    pub chunks: u32,
-    /// 文件密钥：没有它，续传到的字节解不开。
-    pub key: String,
-    /// 已验收的清单，hex 数组，长度等于 `chunks`（还没取到时为空）。
-    pub manifest: Vec<String>,
-    /// 连续已验证到的片号上界（不含）。
-    pub verified: u32,
-    /// .part 当前应有的长度。
-    pub wrote: u64,
-    /// 上次用的种子，重试优先它。
-    pub seed: String,
-    pub state: Phase,
-    /// 已经落盘时的落点：只有「落盘成功、但 sidecar 删不掉」那一次会写，其余时候是 None。
-    /// 重下同一个 cid 时据此直接收场，不再并存出 `<name>.1.<ext>`（N14）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<PathBuf>,
-}
-
-impl Sidecar {
-    /// 字段自洽：id 形状、分档、verified/wrote 不越界、清单长度。
-    fn check(&self) -> Result<()> {
-        id32(&self.cid)?;
-        id32(&self.key)?;
-        id32(&self.seed)?;
-        if !valid_id(&self.room) {
-            return Err("sidecar 的房间标识无效".into());
-        }
-        check_grading(self.size, self.chunk, self.chunks)?;
-        if self.verified > self.chunks {
-            return Err(format!("sidecar 的 verified 超过片数：{} > {}", self.verified, self.chunks).into());
-        }
-        if self.wrote > self.size {
-            return Err(format!("sidecar 的 wrote 超过文件大小：{} > {}", self.wrote, self.size).into());
-        }
-        if !self.manifest.is_empty() && self.manifest.len() != self.chunks as usize {
-            return Err(format!(
-                "sidecar 清单哈希数与片数不符：{} != {}",
-                self.manifest.len(),
-                self.chunks
-            )
-            .into());
-        }
-        for hash in &self.manifest {
-            id32(hash)?;
-        }
-        Ok(())
-    }
-
-    /// 同一个 cid 的卡片字段由 root 决定：对不上说明盘上是别的东西。
-    fn matches(&self, other: &Self) -> bool {
-        self.cid == other.cid
-            && self.room == other.room
-            && self.name == other.name
-            && self.size == other.size
-            && self.chunk == other.chunk
-            && self.chunks == other.chunks
-            && self.key == other.key
-    }
-
-    /// 清单哈希解回字节；个数不对就是没有清单。
-    fn hashes(&self) -> Option<Vec<[u8; 32]>> {
-        if self.manifest.len() != self.chunks as usize {
-            return None;
-        }
-        let mut out = Vec::with_capacity(self.manifest.len());
-        for hash in &self.manifest {
-            out.push(id32(hash).ok()?);
-        }
-        Some(out)
-    }
-}
-
 /// 一个 cid 的续传状态：sidecar 字段、它在盘上的目录、以及 sidecar 的加密密钥。
 pub(super) struct Resumable {
     dir: PathBuf,
@@ -148,49 +70,17 @@ pub(super) fn parts_dir(root: &Path, room: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// sidecar 的加密密钥：从设备 ed25519 私钥派生一次。
-///
-/// 复用 `sealed_box` + `kdf`（与 local.rs 的 device.key 同一套密码学），但不再多存一份密钥文件：
-/// 设备身份换了就等于没有续传点，最多重下一遍。
-fn sealer(device: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
-    let mut key = [0u8; 32];
-    kdf::hkdf_expand_into(device, SEAL_LABEL, &mut key).map_err(|error| error.to_string())?;
-    Ok(Zeroizing::new(key))
-}
-
-/// sidecar 解不开（设备密钥变了、文件被改）：当没有续传点。
-fn unseal(seal: &[u8; 32], cipher: &[u8]) -> Result<Vec<u8>> {
-    sealed_box::open(seal, cipher).map_err(|_| "sidecar 解不开：设备密钥已变".into())
-}
-
-/// 读 sidecar：文件不在、解不开、字段不自洽都返回 None。
-fn read_sidecar(path: &Path, seal: &[u8; 32]) -> Option<Sidecar> {
-    let raw = fs::read(path).ok()?;
-    let plain = unseal(seal, &raw).ok()?;
-    let side: Sidecar = serde_json::from_slice(&plain).ok()?;
-    side.check().ok()?;
-    Some(side)
-}
-
-/// 原子写 sidecar：临时文件 -> fsync -> rename（与 local.rs 的 atomic 同风格）。
-fn write_sidecar(path: &Path, seal: &[u8; 32], side: &Sidecar) -> Result<()> {
-    let dir = path.parent().ok_or("sidecar 没有父目录")?;
-    let plain = Zeroizing::new(serde_json::to_vec(side)?);
-    let mut file = tempfile::Builder::new().prefix(".nyb4-sidecar-").tempfile_in(dir)?;
-    crate::file_permissions::restrict_to_owner(file.path())?;
-    file.write_all(&sealed_box::seal(seal, &plain))?;
-    file.as_file().sync_all()?;
-    file.persist(path).map_err(|error| error.error)?;
-    #[cfg(unix)]
-    fs::File::open(dir)?.sync_all()?;
-    Ok(())
-}
-
 impl Resumable {
     /// 打开（或按卡片新建）续传点。sidecar 与卡片对不上就整份重建。
     ///
     /// 返回时 sidecar 已落盘，.part 还没动：截断与抽验在 [`Self::recover`] 里做，因为抽验要清单。
-    pub(super) fn open(root: &Path, card: &Card, room: &str, seed: &str, device: &[u8; 32]) -> Result<Self> {
+    pub(super) fn open(
+        root: &Path,
+        card: &Card,
+        room: &str,
+        seed: &str,
+        device: &[u8; 32],
+    ) -> Result<Self> {
         let seal = sealer(device)?;
         let dir = parts_dir(root, room)?;
         let fresh = Sidecar {
@@ -252,16 +142,29 @@ impl Resumable {
     pub(super) fn manifest(&self) -> Option<Manifest> {
         let hashes = self.side.hashes()?;
         let cid = id32(&self.side.cid).ok()?;
-        let (name, size, chunk, chunks) = (&self.side.name, self.side.size, self.side.chunk, self.side.chunks);
+        let (name, size, chunk, chunks) = (
+            &self.side.name,
+            self.side.size,
+            self.side.chunk,
+            self.side.chunks,
+        );
         if manifest_root(name, size, chunk, chunks, &hashes) != cid {
             return None;
         }
-        Some(Manifest { cid, size, chunk, chunks, hashes })
+        Some(Manifest {
+            cid,
+            size,
+            chunk,
+            chunks,
+            hashes,
+        })
     }
 
     /// 记下刚验收过的清单（来源是种子的 MANIFEST 段，已用 cid 验过）。
     pub(super) fn set_manifest(&mut self, manifest: &Manifest) -> Result<()> {
-        if manifest.cid != id32(&self.side.cid)? || manifest.hashes.len() != manifest.chunks as usize {
+        if manifest.cid != id32(&self.side.cid)?
+            || manifest.hashes.len() != manifest.chunks as usize
+        {
             return Err("清单与续传点不符：cid 或片数不一致".into());
         }
         self.side.manifest = manifest.hashes.iter().map(hex::encode).collect();
@@ -331,7 +234,11 @@ impl Resumable {
     /// 落一片：只在 .part 的正确偏移写，写完才推进 verified/wrote。
     pub(super) fn write_chunk(&mut self, chunk: &Chunk) -> Result<()> {
         if chunk.index != self.side.verified {
-            return Err(format!("片号不连续：期望 {}，实际 {}", self.side.verified, chunk.index).into());
+            return Err(format!(
+                "片号不连续：期望 {}，实际 {}",
+                self.side.verified, chunk.index
+            )
+            .into());
         }
         let offset = chunk_offset(chunk.index, self.side.chunk);
         if chunk.offset != offset {
@@ -431,7 +338,9 @@ pub(in crate::network::board::durable) fn sweep(root: &Path, now: u64) -> Result
         let Ok(entry) = entry else { continue };
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let Some(room) = name.strip_suffix(SUFFIX) else { continue };
+        let Some(room) = name.strip_suffix(SUFFIX) else {
+            continue;
+        };
         if !valid_id(room) || !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
             continue;
         }
@@ -442,7 +351,9 @@ pub(in crate::network::board::durable) fn sweep(root: &Path, now: u64) -> Result
 
 /// 清一个 `*.parts` 目录。
 fn sweep_dir(dir: &Path, now: u64) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
     let mut parts: Vec<PathBuf> = Vec::new();
     let mut sidecars: Vec<PathBuf> = Vec::new();
     let mut bads: Vec<PathBuf> = Vec::new();
@@ -459,7 +370,10 @@ fn sweep_dir(dir: &Path, now: u64) {
         if !stale(sidecar, now) {
             continue;
         }
-        if let Some(stem) = sidecar.file_stem().map(|stem| stem.to_string_lossy().into_owned()) {
+        if let Some(stem) = sidecar
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+        {
             let _ = fs::remove_file(dir.join(format!("{stem}.part")));
         }
         let _ = fs::remove_file(sidecar);
@@ -479,9 +393,15 @@ fn sweep_dir(dir: &Path, now: u64) {
 
 /// 文件是否已经 7 天没动过；读不到修改时间就当「刚动过」，不清它。
 fn stale(path: &Path, now: u64) -> bool {
-    let Ok(meta) = fs::metadata(path) else { return false };
-    let Ok(modified) = meta.modified() else { return false };
-    let Ok(at) = modified.duration_since(UNIX_EPOCH) else { return false };
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    let Ok(at) = modified.duration_since(UNIX_EPOCH) else {
+        return false;
+    };
     now.saturating_sub(at.as_secs()) >= STALE
 }
 
@@ -490,7 +410,9 @@ fn stale(path: &Path, now: u64) -> bool {
 /// 先试硬链接（同一文件系统上原子，目标已存在即失败）；跨卷不支持硬链接时走复制退路。
 /// 两条路都以「目标已存在就失败」为准，所以没有「先查一次存在、再写」的那个窗口。
 fn place(part: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
-    place_with(part, dir, name, |part, candidate| fs::hard_link(part, candidate))
+    place_with(part, dir, name, |part, candidate| {
+        fs::hard_link(part, candidate)
+    })
 }
 
 /// [`place`] 的本体。`link` 只是把「硬链接」这一步留成可替换的口子：单测拿它模拟跨卷
@@ -502,7 +424,11 @@ fn place_with(
     link: impl Fn(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<PathBuf> {
     for round in 1..=MAX_SUFFIX {
-        let candidate = if round == 1 { dir.join(name) } else { dir.join(suffixed(name, round - 1)) };
+        let candidate = if round == 1 {
+            dir.join(name)
+        } else {
+            dir.join(suffixed(name, round - 1))
+        };
         match link(part, &candidate) {
             Ok(()) => {
                 fs::remove_file(part)?;
@@ -525,13 +451,19 @@ fn place_with(
 /// 流式拷进去（COPY_BUF 一块）、sync_all、关文件。失败留下的半截文件删掉再报错。
 /// 返回 `Ok(false)` 表示目标已存在，由调用方换名重试。
 fn copy_into_new(part: &Path, candidate: &Path) -> Result<bool> {
-    let mut target = match fs::OpenOptions::new().write(true).create_new(true).open(candidate) {
+    let mut target = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(candidate)
+    {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
         Err(error) => return Err(format!("建不了目标文件：{error}").into()),
     };
     let copied = stream_copy(part, &mut target).and_then(|()| {
-        target.sync_all().map_err(|error| format!("目标文件落盘失败：{error}"))?;
+        target
+            .sync_all()
+            .map_err(|error| format!("目标文件落盘失败：{error}"))?;
         Ok(())
     });
     drop(target);
@@ -553,7 +485,9 @@ fn stream_copy(part: &Path, target: &mut fs::File) -> Result<()> {
             Ok(read) => read,
             Err(error) => return Err(format!("读续传文件失败：{error}").into()),
         };
-        target.write_all(&buf[..read]).map_err(|error| format!("写目标文件失败：{error}"))?;
+        target
+            .write_all(&buf[..read])
+            .map_err(|error| format!("写目标文件失败：{error}"))?;
     }
 }
 
@@ -567,7 +501,8 @@ fn suffixed(name: &str, round: u32) -> String {
 
 /// 第 index 片的明文长度：除最后一片外都等于 chunk。
 pub(super) fn chunk_len(size: u64, chunk: u32, index: u32) -> usize {
-    size.saturating_sub(chunk_offset(index, chunk)).min(u64::from(chunk)) as usize
+    size.saturating_sub(chunk_offset(index, chunk))
+        .min(u64::from(chunk)) as usize
 }
 
 /// verified 片应有的字节数。
@@ -587,8 +522,13 @@ fn part_len(path: &Path) -> Result<u64> {
 
 /// 把 .part 截到 `len` 字节（不存在就建出来）。
 fn truncate_to(path: &Path, len: u64) -> Result<()> {
-    let file = fs::OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
-    file.set_len(len).map_err(|error| format!("截断续传文件失败：{error}"))?;
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    file.set_len(len)
+        .map_err(|error| format!("截断续传文件失败：{error}"))?;
     Ok(())
 }
 
@@ -596,7 +536,8 @@ fn truncate_to(path: &Path, len: u64) -> Result<()> {
 fn read_at(path: &Path, offset: u64, buf: &mut [u8]) -> Result<()> {
     let mut file = fs::File::open(path)?;
     file.seek(SeekFrom::Start(offset))?;
-    file.read_exact(buf).map_err(|error| format!("读续传文件失败：{error}"))?;
+    file.read_exact(buf)
+        .map_err(|error| format!("读续传文件失败：{error}"))?;
     Ok(())
 }
 
@@ -608,7 +549,9 @@ mod tests {
 
     /// 造一份内容固定的样本：字节 i = (i * 31 + 7) % 251。
     fn sample(size: usize) -> Vec<u8> {
-        (0..size).map(|index| ((index * 31 + 7) % 251) as u8).collect()
+        (0..size)
+            .map(|index| ((index * 31 + 7) % 251) as u8)
+            .collect()
     }
 
     /// 按设计 §2.4 手工算清单：整份读进内存的做法只出现在测试里。
@@ -623,7 +566,13 @@ mod tests {
             at = end;
         }
         let cid = id32(&cid_hex(name, size, chunk, chunks, &hashes)).unwrap();
-        Manifest { cid, size, chunk, chunks, hashes }
+        Manifest {
+            cid,
+            size,
+            chunk,
+            chunks,
+            hashes,
+        }
     }
 
     fn card_of(manifest: &Manifest, name: &str) -> Card {
@@ -675,7 +624,9 @@ mod tests {
         assert_eq!(store.recover(None).unwrap(), 0);
         store.set_manifest(&manifest).unwrap();
         for index in 0..pieces {
-            store.write_chunk(&chunk_at(data, &manifest, index)).unwrap();
+            store
+                .write_chunk(&chunk_at(data, &manifest, index))
+                .unwrap();
         }
         store.persist(Phase::PausedOffline).unwrap();
         (manifest, card, store)
@@ -685,7 +636,8 @@ mod tests {
     fn backdate(path: &Path, ago: u64) {
         let at = std::time::SystemTime::now() - std::time::Duration::from_secs(ago);
         let file = fs::OpenOptions::new().write(true).open(path).unwrap();
-        file.set_times(fs::FileTimes::new().set_modified(at)).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(at))
+            .unwrap();
     }
 
     #[test]
@@ -695,7 +647,10 @@ mod tests {
         let (manifest, card, store) = setup(temp.path(), &data, 2);
         let again = Resumable::open(temp.path(), &card, &room(), &seed(), &DEVICE).unwrap();
         assert_eq!(again.side, store.side, "写了什么就该读回什么");
-        assert_eq!((again.side.verified, again.side.wrote), (2, 2 * u64::from(CHUNK_64K)));
+        assert_eq!(
+            (again.side.verified, again.side.wrote),
+            (2, 2 * u64::from(CHUNK_64K))
+        );
         assert_eq!(again.side.manifest.len(), manifest.chunks as usize);
         assert_eq!(again.side.state, Phase::PausedOffline);
         assert!(again.manifest().is_some());
@@ -707,13 +662,19 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let data = sample(CHUNK_64K as usize * 4);
         let (manifest, card, store) = setup(temp.path(), &data, 3);
-        let mut tail = fs::OpenOptions::new().append(true).open(store.part()).unwrap();
+        let mut tail = fs::OpenOptions::new()
+            .append(true)
+            .open(store.part())
+            .unwrap();
         tail.write_all(&[0xEE; 4096]).unwrap();
         drop(tail);
         let mut again = Resumable::open(temp.path(), &card, &room(), &seed(), &DEVICE).unwrap();
         let start = again.recover(Some(&manifest)).unwrap();
         assert_eq!(start, 3, "多出来的半片要说不上");
-        assert_eq!(fs::metadata(again.part()).unwrap().len(), 3 * u64::from(CHUNK_64K));
+        assert_eq!(
+            fs::metadata(again.part()).unwrap().len(),
+            3 * u64::from(CHUNK_64K)
+        );
         let _ = store;
     }
 
@@ -736,7 +697,10 @@ mod tests {
         let data = sample(CHUNK_64K as usize * 6);
         let (manifest, card, store) = setup(temp.path(), &data, 6);
         let offset = 5 * u64::from(CHUNK_64K);
-        let mut file = fs::OpenOptions::new().write(true).open(store.part()).unwrap();
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .open(store.part())
+            .unwrap();
         file.seek(SeekFrom::Start(offset)).unwrap();
         file.write_all(&[0x00; 64]).unwrap();
         drop(file);
@@ -776,8 +740,12 @@ mod tests {
         assert_eq!(path.file_name().unwrap().to_str().unwrap(), "报告.1.bin");
         assert_eq!(fs::read(&path).unwrap(), data);
         assert_eq!(fs::read(target.join("报告.bin")).unwrap(), b"previous");
-        assert!(!path.with_file_name(format!("{}.part", id_hex(&manifest.cid))).exists());
-        let parts = fs::read_dir(temp.path().join(format!("{}{SUFFIX}", room()))).unwrap().count();
+        assert!(!path
+            .with_file_name(format!("{}.part", id_hex(&manifest.cid)))
+            .exists());
+        let parts = fs::read_dir(temp.path().join(format!("{}{SUFFIX}", room())))
+            .unwrap()
+            .count();
         assert_eq!(parts, 0, "落盘后 sidecar 与 .part 都不该剩");
     }
 
@@ -795,7 +763,11 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), data, "落盘本身照旧成功");
         let again = Resumable::open(temp.path(), &card, &room(), &seed(), &DEVICE).unwrap();
         assert_eq!(again.phase(), Phase::Done);
-        assert_eq!(again.completed(), Some(path.clone()), "记着落点就不该再下一份");
+        assert_eq!(
+            again.completed(),
+            Some(path.clone()),
+            "记着落点就不该再下一份"
+        );
         assert!(!again.part().exists(), "只看记录，不该凭空造出一个 .part");
         // 落点被用户挪走：记录不再算「已下过」，重下照常落一份新的。
         fs::remove_file(&path).unwrap();
@@ -819,7 +791,10 @@ mod tests {
             .collect();
         assert_eq!(names.len(), 2, "只该剩下 sidecar 与 .bad：{names:?}");
         assert!(names.iter().any(|name| name.ends_with(".json")));
-        assert!(!names.iter().any(|name| name.ends_with(".part")), "坏的 .part 不能留着");
+        assert!(
+            !names.iter().any(|name| name.ends_with(".part")),
+            "坏的 .part 不能留着"
+        );
         let again = Resumable::open(temp.path(), &_card, &room(), &seed(), &DEVICE).unwrap();
         assert_eq!(again.side.state, Phase::FailedRoot);
         assert_eq!(again.side.verified, 0, "留着 sidecar 是为了能重下");
@@ -873,8 +848,16 @@ mod tests {
         fs::write(&part, &data).unwrap();
         let placed = place_with(&part, &target, "报告.bin", cross).unwrap();
         assert_eq!(placed.file_name().unwrap().to_str().unwrap(), "报告.1.bin");
-        assert_eq!(fs::read(&placed).unwrap(), data, "复制退路落盘的字节要与 .part 一致");
-        assert_eq!(fs::read(target.join("报告.bin")).unwrap(), b"previous", "原有文件不能被覆盖");
+        assert_eq!(
+            fs::read(&placed).unwrap(),
+            data,
+            "复制退路落盘的字节要与 .part 一致"
+        );
+        assert_eq!(
+            fs::read(target.join("报告.bin")).unwrap(),
+            b"previous",
+            "原有文件不能被覆盖"
+        );
         assert!(!part.exists(), "落盘后 .part 要删掉");
         // 目标不存在：直接落到本名。
         let part = temp.path().join("b.part");

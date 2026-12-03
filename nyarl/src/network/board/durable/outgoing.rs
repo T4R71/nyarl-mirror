@@ -46,7 +46,8 @@ impl Outgoing {
         xfer: [u8; XFER_LEN],
         progress: &mut dyn FnMut(u64),
     ) -> Result<Self> {
-        let meta = std::fs::metadata(path).map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
+        let meta =
+            std::fs::metadata(path).map_err(|e| format!("读取 {} 失败：{e}", path.display()))?;
         if !meta.is_file() {
             return Err("只能发送普通文件".into());
         }

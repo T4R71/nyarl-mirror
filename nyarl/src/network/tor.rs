@@ -5,17 +5,19 @@
 //! `nyarl.exe`. Development builds can use `NYARL_TOR_BIN` and
 //! `NYARL_LYREBIRD_BIN` to select explicitly installed binaries.
 
-pub use super::endpoint::{parse_host_port, validate_direct_local_endpoint_import, is_direct_local_ip};
-use super::endpoint::{validate_destination, parse_port};
+pub use super::endpoint::{
+    is_direct_local_ip, parse_host_port, validate_direct_local_endpoint_import,
+};
 #[cfg(test)]
 use super::endpoint::{normalize_socket_addr, validate_direct_local_host};
+use super::endpoint::{parse_port, validate_destination};
 use fast_socks5::client::{Config as SocksConfig, Socks5Stream};
 use parking_lot::RwLock;
 use rand::RngCore as _;
 use std::ffi::OsString;
-use std::net::{Ipv4Addr, SocketAddr};
 #[cfg(test)]
 use std::net::IpAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};

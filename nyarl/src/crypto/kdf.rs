@@ -31,11 +31,7 @@ const HISTORY_MAC_INFO_LABEL: &[u8] = b"nyarl-history-v4-mac";
 ///
 /// 当 HKDF 扩展失败时返回 `PqcError`。
 #[cfg(test)]
-fn hkdf_expand(
-    master: &[u8],
-    info: &[u8],
-    key_len: usize,
-) -> Result<Zeroizing<Vec<u8>>, PqcError> {
+fn hkdf_expand(master: &[u8], info: &[u8], key_len: usize) -> Result<Zeroizing<Vec<u8>>, PqcError> {
     let hkdf = Hkdf::<Sha256>::new(None, master);
     let mut okm = Zeroizing::new(vec![0u8; key_len]);
     hkdf.expand(info, &mut okm)

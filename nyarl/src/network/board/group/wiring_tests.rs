@@ -63,7 +63,10 @@ fn wired_live_messages_use_the_inner_frame_in_both_directions() {
     let mut owner = Group::new(None).unwrap();
     let mut member = Group::new(Some(owner.owner)).unwrap();
     add(&mut owner, &mut member);
-    assert!(member.state.has_pq_room_key(), "加入者必须从回执里拿到房间密钥");
+    assert!(
+        member.state.has_pq_room_key(),
+        "加入者必须从回执里拿到房间密钥"
+    );
     let down = owner.send("房主发出的").unwrap();
     assert!(text(member.receive(&down).unwrap()).ends_with("房主发出的"));
     assert!(!member.take_legacy_notice(), "新格式必须走内层帧");
@@ -89,7 +92,10 @@ fn legacy_message_is_read_and_marked_unsealed() {
     // 旧版对端：直接用加密板明文发一条，不带内层帧
     let key = member.state.board_epoch_key(&member.route).unwrap();
     let epoch = member.epoch().unwrap();
-    let data = member.state.encrypt_board_text("旧格式".as_bytes()).unwrap();
+    let data = member
+        .state
+        .encrypt_board_text("旧格式".as_bytes())
+        .unwrap();
     let sig = member
         .member_signer
         .sign(&member_auth::application(
@@ -116,7 +122,10 @@ fn member_without_room_key_requests_and_receives_it_again() {
     add_without_room_key(&mut owner, &mut member);
     assert!(!member.state.has_pq_room_key(), "旧版回执不带房间密钥");
     let refused = member.send("没有密钥").unwrap_err().to_string();
-    assert!(refused.contains("PqRoomKey"), "用户消息必须 fail-closed：{refused}");
+    assert!(
+        refused.contains("PqRoomKey"),
+        "用户消息必须 fail-closed：{refused}"
+    );
     // op 2 放行：房主收到后排队重发 op 1
     let request = member.request_room_key().unwrap();
     assert!(owner.receive(&request).unwrap().is_none());
@@ -135,7 +144,10 @@ fn room_key_delivery_with_older_generation_is_ignored() {
     add(&mut owner, &mut keeper);
     let join = add(&mut owner, &mut leaver);
     keeper.receive(&join).unwrap();
-    let old_key = keeper.state.pq_room_key_bytes().expect("加入后应有房间密钥");
+    let old_key = keeper
+        .state
+        .pq_room_key_bytes()
+        .expect("加入后应有房间密钥");
     assert_eq!(keeper.state.pq_room_key_gen(), 0);
     let kick = owner.kick(&leaver.device).unwrap();
     keeper.receive(&kick).unwrap();
@@ -186,5 +198,8 @@ fn removed_member_cannot_open_messages_under_the_rotated_room_key() {
     assert!(leaver.receive(&after).unwrap().is_none());
     assert!(text(keeper.receive(&after).unwrap()).ends_with("换钥后"));
     let stale = leaver.send("旧成员").unwrap();
-    assert!(owner.receive(&stale).unwrap().is_none(), "旧代次的成员消息进不来");
+    assert!(
+        owner.receive(&stale).unwrap().is_none(),
+        "旧代次的成员消息进不来"
+    );
 }

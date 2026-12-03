@@ -23,14 +23,16 @@ const WINDOW_SIZE: [f32; 2] = [980.0, 640.0];
 pub fn run() -> eframe::Result<()> {
     // 数据根先装好：状态文件路径都按它算
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let create_room=args.iter().any(|s|s=="--create-room");
-    let join_room=args.iter().any(|s|s=="--join-room");
+    let create_room = args.iter().any(|s| s == "--create-room");
+    let join_room = args.iter().any(|s| s == "--join-room");
     let root = brand::resolve_data_root(brand::data_root_from_args(args));
     brand::set_data_root(&root);
     std::env::set_var(brand::DATA_ROOT_ENV, &root);
 
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size(WINDOW_SIZE).with_min_inner_size([340., 300.]),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size(WINDOW_SIZE)
+            .with_min_inner_size([340., 300.]),
         ..Default::default()
     };
     eframe::run_native(
@@ -38,7 +40,7 @@ pub fn run() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             install_cjk_font(&cc.egui_ctx);
-            let view=board::BoardWindow::launch(cc.egui_ctx.clone(),create_room,join_room);
+            let view = board::BoardWindow::launch(cc.egui_ctx.clone(), create_room, join_room);
             Ok(Box::new(view) as Box<dyn eframe::App>)
         }),
     )

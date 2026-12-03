@@ -123,8 +123,10 @@ impl DevelopmentRoomGenesisCore {
         let room_id = reader.array("room id")?;
         // v1 只带一个指纹，按单元素集合读；v3 带固定指纹槽。
         let relay_tls_fingerprints = if schema == GENESIS_SCHEMA_V3 {
-            FingerprintSet::decode_slot(reader.take(FINGERPRINT_SET_SLOT_LEN, "relay TLS fingerprints")?)
-                .map_err(|error| error.to_string())?
+            FingerprintSet::decode_slot(
+                reader.take(FINGERPRINT_SET_SLOT_LEN, "relay TLS fingerprints")?,
+            )
+            .map_err(|error| error.to_string())?
         } else {
             FingerprintSet::single(reader.array("relay TLS fingerprint")?)
         };

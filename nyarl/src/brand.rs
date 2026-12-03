@@ -275,11 +275,7 @@ const STATE_FILE_NAMES: [&str; 3] = [
     LEGACY_STATE_FILE_NAME,
     ORIGINAL_STATE_FILE_NAME,
 ];
-const LOG_FILE_NAMES: [&str; 3] = [
-    LOG_FILE_NAME,
-    LEGACY_LOG_FILE_NAME,
-    ORIGINAL_LOG_FILE_NAME,
-];
+const LOG_FILE_NAMES: [&str; 3] = [LOG_FILE_NAME, LEGACY_LOG_FILE_NAME, ORIGINAL_LOG_FILE_NAME];
 
 /// 指定端口的数据目录三代完整目录名：当前、上一代、最初。
 #[cfg(test)]
@@ -356,10 +352,8 @@ fn move_file_by_copy(source: &Path, target: &Path) -> Result<(), String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let staging = target.with_file_name(format!(
-        "{TEMP_PREFIX}move-{}-{nanos}",
-        std::process::id()
-    ));
+    let staging =
+        target.with_file_name(format!("{TEMP_PREFIX}move-{}-{nanos}", std::process::id()));
 
     let copied = std::fs::copy(source, &staging).map_err(|e| e.to_string());
     if let Err(error) = copied.and_then(|_| same_bytes(source, &staging)) {
@@ -633,7 +627,10 @@ mod tests {
         }
         let data_dir = data_dir_for_port(9000);
         assert!(
-            !data_dir.to_string_lossy().to_ascii_lowercase().contains("nyarl"),
+            !data_dir
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("nyarl"),
             "数据目录路径不含旧名: {}",
             data_dir.display()
         );
@@ -646,10 +643,7 @@ mod tests {
 
     #[test]
     fn data_root_arg_accepts_both_spellings() {
-        let split = vec![
-            "--data-root".to_owned(),
-            "/tmp/root-a".to_owned(),
-        ];
+        let split = vec!["--data-root".to_owned(), "/tmp/root-a".to_owned()];
         assert_eq!(
             data_root_from_args(split),
             Some(PathBuf::from("/tmp/root-a"))
@@ -679,7 +673,8 @@ mod tests {
             data_dir_for_port_at(&root, 9000),
             log_path_at(&root),
             temp_path_at(&root, "probe"),
-            root.join(data_dir_name_for_port(9000)).join(SOFTWARE_ANCHOR_FILE_NAME),
+            root.join(data_dir_name_for_port(9000))
+                .join(SOFTWARE_ANCHOR_FILE_NAME),
         ] {
             assert!(
                 path.starts_with(&root),
@@ -698,13 +693,13 @@ mod tests {
     #[test]
     fn installed_data_root_drives_the_path_helpers() {
         // 全局数据根只在本进程装一次：测试用独立前缀，并确认它真的生效。
-        let root = std::env::temp_dir().join(format!(
-            "data-root-probe-{}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("data-root-probe-{}", std::process::id()));
         set_data_root(&root);
         assert_eq!(data_root(), root);
-        assert_eq!(data_dir_for_port(9000), root.join(data_dir_name_for_port(9000)));
+        assert_eq!(
+            data_dir_for_port(9000),
+            root.join(data_dir_name_for_port(9000))
+        );
         assert!(data_root_from_args(Vec::<String>::new()).is_none());
     }
 }

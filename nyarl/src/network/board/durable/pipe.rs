@@ -47,7 +47,9 @@ pub(super) const PROGRESS_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// 「有进展」的帧：收到它就说明传输真在往前走。PING/PONG 只探活，PAIRED/DONE/ABORT 是控制
 /// 信号，都不算。
-pub(super) fn advances(kind: u8) -> bool { matches!(kind, DATA | MANIFEST | ACK | PROOF) }
+pub(super) fn advances(kind: u8) -> bool {
+    matches!(kind, DATA | MANIFEST | ACK | PROOF)
+}
 
 /// 帧白名单：(名字, 整帧上限)。未知码返回 None —— 这是中继拒绝陌生字节的唯一入口。
 fn kind_meta(code: u8, chunk: u32) -> Option<(&'static str, usize)> {
@@ -68,7 +70,9 @@ fn kind_meta(code: u8, chunk: u32) -> Option<(&'static str, usize)> {
         _ => return None,
     })
 }
-fn kind_name(code: u8) -> Option<&'static str> { kind_meta(code, 0).map(|(name, _)| name) }
+fn kind_name(code: u8) -> Option<&'static str> {
+    kind_meta(code, 0).map(|(name, _)| name)
+}
 
 /// 解析出的一帧：`payload` 是头之后的原始字节，不含 5 字节头。
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -80,13 +84,18 @@ pub(super) struct Frame {
 
 impl Frame {
     pub(super) fn new(kind: u8, transfer: u32, payload: Vec<u8>) -> Self {
-        Self { kind, transfer, payload }
+        Self {
+            kind,
+            transfer,
+            payload,
+        }
     }
 
     /// 编成线上字节；超上限返回 Err（与 [`parse_frame`] 同一把尺）。
     pub(super) fn encode(&self, chunk: u32) -> Result<Vec<u8>> {
         let code = self.kind;
-        let (name, limit) = kind_meta(code, chunk).ok_or_else(|| format!("帧类型未知：0x{code:02x}"))?;
+        let (name, limit) =
+            kind_meta(code, chunk).ok_or_else(|| format!("帧类型未知：0x{code:02x}"))?;
         let total = HEADER.saturating_add(self.payload.len());
         if total > limit {
             return Err(format!("{name} 帧超上限：最多 {limit} 字节，实际 {total}").into());
@@ -103,13 +112,18 @@ impl Frame {
 pub(super) fn parse_frame(raw: &[u8], chunk: u32) -> Result<Frame> {
     let head = raw.get(..HEADER).ok_or("帧头不足 5 字节")?;
     let kind = *head.first().ok_or("帧头不足 5 字节")?;
-    let (name, limit) = kind_meta(kind, chunk).ok_or_else(|| format!("帧类型未知：0x{kind:02x}"))?;
+    let (name, limit) =
+        kind_meta(kind, chunk).ok_or_else(|| format!("帧类型未知：0x{kind:02x}"))?;
     if raw.len() > limit {
         return Err(format!("{name} 帧超上限：最多 {limit} 字节，实际 {}", raw.len()).into());
     }
     let transfer = u32::from_be_bytes(head.get(1..HEADER).ok_or("帧头不足 5 字节")?.try_into()?);
     let payload = raw.get(HEADER..).ok_or("帧头不足 5 字节")?;
-    Ok(Frame { kind, transfer, payload: payload.to_vec() })
+    Ok(Frame {
+        kind,
+        transfer,
+        payload: payload.to_vec(),
+    })
 }
 
 /// 帧类型与期望不符即拒。
@@ -117,7 +131,10 @@ fn kind_is(frame: &Frame, kind: u8) -> Result<()> {
     if frame.kind == kind {
         return Ok(());
     }
-    let (want, got) = (kind_name(kind).unwrap_or("未知"), kind_name(frame.kind).unwrap_or("未知"));
+    let (want, got) = (
+        kind_name(kind).unwrap_or("未知"),
+        kind_name(frame.kind).unwrap_or("未知"),
+    );
     Err(format!("帧类型不符：期望 {want}，实际 {got}").into())
 }
 
@@ -129,8 +146,12 @@ fn bytes_at<const N: usize>(bytes: &[u8], at: usize) -> Result<[u8; N]> {
         .try_into()
         .map_err(|_| "字段长度不符".into())
 }
-fn u32_at(bytes: &[u8], at: usize) -> Result<u32> { Ok(u32::from_be_bytes(bytes_at(bytes, at)?)) }
-fn u64_at(bytes: &[u8], at: usize) -> Result<u64> { Ok(u64::from_be_bytes(bytes_at(bytes, at)?)) }
+fn u32_at(bytes: &[u8], at: usize) -> Result<u32> {
+    Ok(u32::from_be_bytes(bytes_at(bytes, at)?))
+}
+fn u64_at(bytes: &[u8], at: usize) -> Result<u64> {
+    Ok(u64::from_be_bytes(bytes_at(bytes, at)?))
+}
 /// 定长帧的构帧眼：码 + transfer + 载荷。
 fn plain(kind: u8, transfer: u32, payload: &[u8]) -> Result<Vec<u8>> {
     Frame::new(kind, transfer, payload.to_vec()).encode(NO_CHUNK)
@@ -147,8 +168,12 @@ const HELLO_LEN: usize = 32 + 32 + 1 + 32 + 32 + 64;
 /// `Keys::ed_sign` 的 base64 输出之间要经 `durable::dec` / `durable::enc` 转换。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) struct Hello {
-    pub room: [u8; 32], pub who: [u8; 32], pub role: u8,
-    pub cid: [u8; 32], pub peer: [u8; 32], pub sig: [u8; 64],
+    pub room: [u8; 32],
+    pub who: [u8; 32],
+    pub role: u8,
+    pub cid: [u8; 32],
+    pub peer: [u8; 32],
+    pub sig: [u8; 64],
 }
 
 impl Hello {
@@ -157,7 +182,14 @@ impl Hello {
             return Err(format!("HELLO 角色无效：{}", self.role).into());
         }
         let mut payload = Vec::with_capacity(HELLO_LEN);
-        let parts: [&[u8]; 6] = [&self.room, &self.who, &[self.role], &self.cid, &self.peer, &self.sig];
+        let parts: [&[u8]; 6] = [
+            &self.room,
+            &self.who,
+            &[self.role],
+            &self.cid,
+            &self.peer,
+            &self.sig,
+        ];
         for part in parts {
             payload.extend_from_slice(part);
         }
@@ -175,8 +207,12 @@ impl Hello {
             return Err(format!("HELLO 角色无效：{role}").into());
         }
         Ok(Self {
-            room: bytes_at(payload, 0)?, who: bytes_at(payload, 32)?, role,
-            cid: bytes_at(payload, 65)?, peer: bytes_at(payload, 97)?, sig: bytes_at(payload, 129)?,
+            room: bytes_at(payload, 0)?,
+            who: bytes_at(payload, 32)?,
+            role,
+            cid: bytes_at(payload, 65)?,
+            peer: bytes_at(payload, 97)?,
+            sig: bytes_at(payload, 129)?,
         })
     }
 }
@@ -184,45 +220,83 @@ impl Hello {
 /// HELLO 待签字节：`tagged("nyb4/hello", [relay_challenge, room, who, role, cid, peer])`。
 /// 签名侧 `Keys::ed_sign`，校验侧 `cipher::verify_ed(who_hex, 本函数结果, sig_b64)`。
 pub(super) fn hello_body(
-    relay_challenge: &[u8; 32], room: &[u8; 32], who: &[u8; 32], role: u8, cid: &[u8; 32], peer: &[u8; 32],
+    relay_challenge: &[u8; 32],
+    room: &[u8; 32],
+    who: &[u8; 32],
+    role: u8,
+    cid: &[u8; 32],
+    peer: &[u8; 32],
 ) -> Vec<u8> {
-    tagged(b"nyb4/hello", &[relay_challenge, room, who, &[role], cid, peer])
+    tagged(
+        b"nyb4/hello",
+        &[relay_challenge, room, who, &[role], cid, peer],
+    )
 }
 
 /// PROOF 待签字节：`tagged("nyb4/proof", [challenge, room, cid, seed, puller])`。
 /// 种子自己用 `cipher::verify_ed(puller_hex, 本函数结果, sig_b64)` 验拉取方持有私钥。
 pub(super) fn proof_body(
-    challenge: &[u8; 32], room: &[u8; 32], cid: &[u8; 32], seed: &[u8; 32], puller: &[u8; 32],
+    challenge: &[u8; 32],
+    room: &[u8; 32],
+    cid: &[u8; 32],
+    seed: &[u8; 32],
+    puller: &[u8; 32],
 ) -> Vec<u8> {
     tagged(b"nyb4/proof", &[challenge, room, cid, seed, puller])
 }
 
 /// HELLO_OK：`[transfer:u32]`，后续所有帧头都用这个 transfer。
-pub(super) fn hello_ok(transfer: u32) -> Result<Vec<u8>> { plain(HELLO_OK, transfer, &transfer.to_be_bytes()) }
-pub(super) fn hello_ok_parse(frame: &Frame) -> Result<u32> { kind_is(frame, HELLO_OK)?; u32_at(&frame.payload, 0) }
+pub(super) fn hello_ok(transfer: u32) -> Result<Vec<u8>> {
+    plain(HELLO_OK, transfer, &transfer.to_be_bytes())
+}
+pub(super) fn hello_ok_parse(frame: &Frame) -> Result<u32> {
+    kind_is(frame, HELLO_OK)?;
+    u32_at(&frame.payload, 0)
+}
 /// REJECT：`[code:u8]`（1=忙 2=无此 cid 3=源已变 4=权限 5=无种子）。
-pub(super) fn reject(transfer: u32, code: u8) -> Result<Vec<u8>> { plain(REJECT, transfer, &[code]) }
+pub(super) fn reject(transfer: u32, code: u8) -> Result<Vec<u8>> {
+    plain(REJECT, transfer, &[code])
+}
 pub(super) fn reject_parse(frame: &Frame) -> Result<u8> {
     kind_is(frame, REJECT)?;
     Ok(*frame.payload.first().ok_or("REJECT 载荷不足")?)
 }
 /// PAIRED：`[peer_role:u8]`，告诉两侧对面是什么角色。
-pub(super) fn paired(transfer: u32, role: u8) -> Result<Vec<u8>> { plain(PAIRED, transfer, &[role]) }
+pub(super) fn paired(transfer: u32, role: u8) -> Result<Vec<u8>> {
+    plain(PAIRED, transfer, &[role])
+}
 pub(super) fn paired_parse(frame: &Frame) -> Result<u8> {
     kind_is(frame, PAIRED)?;
     Ok(*frame.payload.first().ok_or("PAIRED 载荷不足")?)
 }
 /// PROOF_REQ：`[challenge:32]`。
-pub(super) fn proof_req(transfer: u32, challenge: &[u8; 32]) -> Result<Vec<u8>> { plain(PROOF_REQ, transfer, challenge) }
-pub(super) fn proof_req_parse(frame: &Frame) -> Result<[u8; 32]> { kind_is(frame, PROOF_REQ)?; bytes_at(&frame.payload, 0) }
+pub(super) fn proof_req(transfer: u32, challenge: &[u8; 32]) -> Result<Vec<u8>> {
+    plain(PROOF_REQ, transfer, challenge)
+}
+pub(super) fn proof_req_parse(frame: &Frame) -> Result<[u8; 32]> {
+    kind_is(frame, PROOF_REQ)?;
+    bytes_at(&frame.payload, 0)
+}
 /// PROOF：`[sig:64]`。
-pub(super) fn proof(transfer: u32, sig: &[u8; 64]) -> Result<Vec<u8>> { plain(PROOF, transfer, sig) }
-pub(super) fn proof_parse(frame: &Frame) -> Result<[u8; 64]> { kind_is(frame, PROOF)?; bytes_at(&frame.payload, 0) }
+pub(super) fn proof(transfer: u32, sig: &[u8; 64]) -> Result<Vec<u8>> {
+    plain(PROOF, transfer, sig)
+}
+pub(super) fn proof_parse(frame: &Frame) -> Result<[u8; 64]> {
+    kind_is(frame, PROOF)?;
+    bytes_at(&frame.payload, 0)
+}
 /// ACK：`[next_index:u32]`，拉取方每 32 片回一个。
-pub(super) fn ack(transfer: u32, next_index: u32) -> Result<Vec<u8>> { plain(ACK, transfer, &next_index.to_be_bytes()) }
-pub(super) fn ack_parse(frame: &Frame) -> Result<u32> { kind_is(frame, ACK)?; u32_at(&frame.payload, 0) }
+pub(super) fn ack(transfer: u32, next_index: u32) -> Result<Vec<u8>> {
+    plain(ACK, transfer, &next_index.to_be_bytes())
+}
+pub(super) fn ack_parse(frame: &Frame) -> Result<u32> {
+    kind_is(frame, ACK)?;
+    u32_at(&frame.payload, 0)
+}
 /// DONE：`[ok:u8][code:u8]`。
-pub(super) fn done(transfer: u32, ok: bool, code: u8) -> Result<Vec<u8>> { plain(DONE, transfer, &[u8::from(ok), code]) }
+pub(super) fn done(transfer: u32, ok: bool, code: u8) -> Result<Vec<u8>> {
+    plain(DONE, transfer, &[u8::from(ok), code])
+}
 pub(super) fn done_parse(frame: &Frame) -> Result<(bool, u8)> {
     kind_is(frame, DONE)?;
     let payload = frame.payload.as_slice();
@@ -258,8 +332,12 @@ pub(super) fn abort_parse(frame: &Frame) -> Result<(u8, String)> {
 /// PING / PONG：空载荷。PING 只探活、不续命（三处 PROGRESS 看门狗见 relay/seed/puller 的注释）。
 /// 当前没有生产调用方（探活由对端发起），只留给 pipe/tests.rs 造帧，所以按测试用编译。
 #[cfg(test)]
-pub(super) fn ping(transfer: u32) -> Result<Vec<u8>> { plain(PING, transfer, &[]) }
-pub(super) fn pong(transfer: u32) -> Result<Vec<u8>> { plain(PONG, transfer, &[]) }
+pub(super) fn ping(transfer: u32) -> Result<Vec<u8>> {
+    plain(PING, transfer, &[])
+}
+pub(super) fn pong(transfer: u32) -> Result<Vec<u8>> {
+    plain(PONG, transfer, &[])
+}
 
 pub(super) const CHUNK_64K: u32 = 64 * 1024;
 pub(super) const CHUNK_256K: u32 = 256 * 1024;
@@ -273,7 +351,13 @@ const SIZE_MEDIUM: u64 = 1024 * 1024 * 1024;
 
 /// 按文件大小分档：<=64 MiB 用 64 KiB，<=1 GiB 用 256 KiB，更大用 1 MiB。
 pub(super) fn chunk_for(size: u64) -> u32 {
-    if size <= SIZE_SMALL { CHUNK_64K } else if size <= SIZE_MEDIUM { CHUNK_256K } else { CHUNK_1M }
+    if size <= SIZE_SMALL {
+        CHUNK_64K
+    } else if size <= SIZE_MEDIUM {
+        CHUNK_256K
+    } else {
+        CHUNK_1M
+    }
 }
 
 /// `chunks = ceil(size / chunk)`。**size = 0 时取 0**：空文件不切片，卡片上写 chunks=0；
@@ -298,10 +382,13 @@ pub(super) fn check_grading(size: u64, chunk: u32, chunks: u32) -> Result<()> {
     if chunks != count {
         return Err(format!("分片数与 size/chunk 不符：应为 {count}，实际 {chunks}").into());
     }
-    Ok(())}
+    Ok(())
+}
 
 /// 片号 -> 起始 offset。offset 由 size/chunk 唯一决定，接收方用它断言「片贴错了位置」。
-pub(super) fn chunk_offset(index: u32, chunk: u32) -> u64 { u64::from(index) * u64::from(chunk) }
+pub(super) fn chunk_offset(index: u32, chunk: u32) -> u64 {
+    u64::from(index) * u64::from(chunk)
+}
 
 pub(super) const CHUNK_LABEL: &[u8] = b"nyb4/chunk";
 /// 清单段片号的基址：`0xFFFF_0000 + part`。真片号最多 65535，永远撞不上。
@@ -334,8 +421,17 @@ pub(super) fn chunk_plain(index: u32, offset: u64, body: &[u8]) -> Result<Vec<u8
 /// 发一片，返回 DATA 载荷 `[index:u32][offset:u64][len:u32][cipher]`。
 /// `len` 是密文字节数（供中继 O(1) 校验帧长、不必解密）；片明文长度在密文内部的 `[len]` 里。
 /// 整段明文进 `sealed_box`（XSalsa20-Poly1305），密钥按片号派生。
-pub(super) fn seal_chunk(file_key: &[u8; 32], chunk: u32, index: u32, offset: u64, body: &[u8]) -> Result<Vec<u8>> {
-    let cipher = sealed_box::seal(&chunk_key(file_key, index, chunk)?, &chunk_plain(index, offset, body)?);
+pub(super) fn seal_chunk(
+    file_key: &[u8; 32],
+    chunk: u32,
+    index: u32,
+    offset: u64,
+    body: &[u8],
+) -> Result<Vec<u8>> {
+    let cipher = sealed_box::seal(
+        &chunk_key(file_key, index, chunk)?,
+        &chunk_plain(index, offset, body)?,
+    );
     let mut payload = Vec::with_capacity(16 + cipher.len());
     payload.extend_from_slice(&index.to_be_bytes());
     payload.extend_from_slice(&offset.to_be_bytes());
@@ -347,12 +443,20 @@ pub(super) fn seal_chunk(file_key: &[u8; 32], chunk: u32, index: u32, offset: u6
 /// 收到的一片的明文部分。`sha` 供与清单第 index 项比对。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) struct Chunk {
-    pub index: u32, pub offset: u64, pub body: Vec<u8>, pub sha: [u8; 32],
+    pub index: u32,
+    pub offset: u64,
+    pub body: Vec<u8>,
+    pub sha: [u8; 32],
 }
 
 /// 解一片。`index` 是接收方期望的片号（顺序模型下等于 verified），密钥按它派生：中继改
 /// index 就等于换掉密钥、解密失败；改 offset、改片字节、跨片重放都在这里挡住。
-pub(super) fn open_chunk(file_key: &[u8; 32], chunk: u32, index: u32, frame: &Frame) -> Result<Chunk> {
+pub(super) fn open_chunk(
+    file_key: &[u8; 32],
+    chunk: u32,
+    index: u32,
+    frame: &Frame,
+) -> Result<Chunk> {
     kind_is(frame, DATA)?;
     let payload = frame.payload.as_slice();
     let head_index = u32_at(payload, 0)?;
@@ -360,7 +464,11 @@ pub(super) fn open_chunk(file_key: &[u8; 32], chunk: u32, index: u32, frame: &Fr
     let len = u32_at(payload, 12)? as usize;
     let cipher = payload.get(16..).ok_or("DATA 载荷不足")?;
     if len != cipher.len() {
-        return Err(format!("DATA 长度字段与实际密文不符：声明 {len}，实际 {}", cipher.len()).into());
+        return Err(format!(
+            "DATA 长度字段与实际密文不符：声明 {len}，实际 {}",
+            cipher.len()
+        )
+        .into());
     }
     let plain = sealed_box::open(&chunk_key(file_key, index, chunk)?, cipher)?;
     let plain_index = u32_at(&plain, 0)?;
@@ -369,10 +477,16 @@ pub(super) fn open_chunk(file_key: &[u8; 32], chunk: u32, index: u32, frame: &Fr
     let sha = bytes_at::<32>(&plain, 16)?;
     let body = plain.get(CHUNK_HEAD..).ok_or("片明文不足")?;
     if plain_len != body.len() {
-        return Err(format!("片明文长度字段与实际不符：声明 {plain_len}，实际 {}", body.len()).into());
+        return Err(format!(
+            "片明文长度字段与实际不符：声明 {plain_len}，实际 {}",
+            body.len()
+        )
+        .into());
     }
     if head_index != index || plain_index != index {
-        return Err(format!("片号不符：期望 {index}，头部 {head_index}，明文 {plain_index}").into());
+        return Err(
+            format!("片号不符：期望 {index}，头部 {head_index}，明文 {plain_index}").into(),
+        );
     }
     let want = chunk_offset(index, chunk);
     if offset != want || plain_offset != want {
@@ -381,7 +495,12 @@ pub(super) fn open_chunk(file_key: &[u8; 32], chunk: u32, index: u32, frame: &Fr
     if sha != fingerprint(body) {
         return Err("片哈希自校验失败".into());
     }
-    Ok(Chunk { index, offset: want, body: body.to_vec(), sha })
+    Ok(Chunk {
+        index,
+        offset: want,
+        body: body.to_vec(),
+        sha,
+    })
 }
 
 pub(super) const MANIFEST_LABEL: &[u8] = b"nyb4/manifest";
@@ -390,42 +509,76 @@ pub(super) const HASHES_PER_PART: usize = 8192;
 
 /// `root = SHA-256(tagged("nyb4/manifest", [name, size_be8, chunk_be4, chunks_be4, hash_0..]))`。
 /// 名字进根哈希：同一份内容换个文件名就是另一个 cid，卡片改不掉名字。
-pub(super) fn manifest_root(name: &str, size: u64, chunk: u32, chunks: u32, hashes: &[[u8; 32]]) -> [u8; 32] {
+pub(super) fn manifest_root(
+    name: &str,
+    size: u64,
+    chunk: u32,
+    chunks: u32,
+    hashes: &[[u8; 32]],
+) -> [u8; 32] {
     let list: Vec<u8> = hashes.iter().flatten().copied().collect();
-    let fields: [&[u8]; 5] = [name.as_bytes(), &size.to_be_bytes(), &chunk.to_be_bytes(), &chunks.to_be_bytes(), &list];
+    let fields: [&[u8]; 5] = [
+        name.as_bytes(),
+        &size.to_be_bytes(),
+        &chunk.to_be_bytes(),
+        &chunks.to_be_bytes(),
+        &list,
+    ];
     fingerprint(&tagged(MANIFEST_LABEL, &fields))
 }
 
-pub(super) fn cid_hex(name: &str, size: u64, chunk: u32, chunks: u32, hashes: &[[u8; 32]]) -> String {
+pub(super) fn cid_hex(
+    name: &str,
+    size: u64,
+    chunk: u32,
+    chunks: u32,
+    hashes: &[[u8; 32]],
+) -> String {
     hex::encode(manifest_root(name, size, chunk, chunks, hashes))
 }
 
 /// 分几段发。chunks = 0 也要发一段（段内无哈希），空文件走同一条验收路径。
-pub(super) fn expected_parts(chunks: u32) -> u32 { (chunks as usize).div_ceil(HASHES_PER_PART).max(1) as u32 }
+pub(super) fn expected_parts(chunks: u32) -> u32 {
+    (chunks as usize).div_ceil(HASHES_PER_PART).max(1) as u32
+}
 
 /// 一份清单：cid 把整张哈希表钉死。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) struct Manifest {
-    pub cid: [u8; 32], pub size: u64, pub chunk: u32,
-    pub chunks: u32, pub hashes: Vec<[u8; 32]>,
+    pub cid: [u8; 32],
+    pub size: u64,
+    pub chunk: u32,
+    pub chunks: u32,
+    pub hashes: Vec<[u8; 32]>,
 }
 
 impl Manifest {
-    pub(super) fn parts(&self) -> u32 { expected_parts(self.chunks) }
+    pub(super) fn parts(&self) -> u32 {
+        expected_parts(self.chunks)
+    }
 
     /// 自检：哈希数与片数一致、分档自洽。
     pub(super) fn check(&self) -> Result<()> {
         check_grading(self.size, self.chunk, self.chunks)?;
         if self.hashes.len() != self.chunks as usize {
-            return Err(format!("清单哈希数与片数不符：{} != {}", self.hashes.len(), self.chunks).into());
+            return Err(format!(
+                "清单哈希数与片数不符：{} != {}",
+                self.hashes.len(),
+                self.chunks
+            )
+            .into());
         }
         Ok(())
     }
 
     fn part_hashes(&self, part: u32) -> Result<&[[u8; 32]]> {
-        let start = (part as usize).checked_mul(HASHES_PER_PART).ok_or("清单段号溢出")?;
+        let start = (part as usize)
+            .checked_mul(HASHES_PER_PART)
+            .ok_or("清单段号溢出")?;
         let end = start.saturating_add(HASHES_PER_PART).min(self.hashes.len());
-        self.hashes.get(start..end).ok_or_else(|| format!("清单段号越界：{part}").into())
+        self.hashes
+            .get(start..end)
+            .ok_or_else(|| format!("清单段号越界：{part}").into())
     }
 
     /// 第 part 段的载荷：`[part:u32][parts:u32][len:u32][cipher]`。段明文
@@ -459,12 +612,21 @@ impl Manifest {
 /// 收到的一段清单。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) struct ManifestPart {
-    pub part: u32, pub parts: u32, pub cid: [u8; 32], pub size: u64,
-    pub chunk: u32, pub chunks: u32, pub hashes: Vec<[u8; 32]>,
+    pub part: u32,
+    pub parts: u32,
+    pub cid: [u8; 32],
+    pub size: u64,
+    pub chunk: u32,
+    pub chunks: u32,
+    pub hashes: Vec<[u8; 32]>,
 }
 
 /// 解一段清单。密钥按 `MANIFEST_BASE + part` 派生，段号被改就是解密失败。
-pub(super) fn open_manifest_part(file_key: &[u8; 32], chunk: u32, frame: &Frame) -> Result<ManifestPart> {
+pub(super) fn open_manifest_part(
+    file_key: &[u8; 32],
+    chunk: u32,
+    frame: &Frame,
+) -> Result<ManifestPart> {
     kind_is(frame, MANIFEST)?;
     let payload = frame.payload.as_slice();
     let part = u32_at(payload, 0)?;
@@ -472,11 +634,16 @@ pub(super) fn open_manifest_part(file_key: &[u8; 32], chunk: u32, frame: &Frame)
     let len = u32_at(payload, 8)? as usize;
     let cipher = payload.get(12..).ok_or("MANIFEST 载荷不足")?;
     if len != cipher.len() {
-        return Err(format!("MANIFEST 长度字段与实际密文不符：声明 {len}，实际 {}", cipher.len()).into());
+        return Err(format!(
+            "MANIFEST 长度字段与实际密文不符：声明 {len}，实际 {}",
+            cipher.len()
+        )
+        .into());
     }
     if parts == 0 || part >= parts {
         return Err(format!("清单段号越界：{part}/{parts}").into());
-    }    let index = MANIFEST_BASE.checked_add(part).ok_or("清单段号溢出")?;
+    }
+    let index = MANIFEST_BASE.checked_add(part).ok_or("清单段号溢出")?;
     let plain = sealed_box::open(&chunk_key(file_key, index, chunk)?, cipher)?;
     let cid = bytes_at(&plain, 0)?;
     let size = u64_at(&plain, 32)?;
@@ -493,7 +660,15 @@ pub(super) fn open_manifest_part(file_key: &[u8; 32], chunk: u32, frame: &Frame)
     for at in (0..rest.len()).step_by(32) {
         hashes.push(bytes_at::<32>(rest, at)?);
     }
-    Ok(ManifestPart { part, parts, cid, size, chunk: plain_chunk, chunks, hashes })
+    Ok(ManifestPart {
+        part,
+        parts,
+        cid,
+        size,
+        chunk: plain_chunk,
+        chunks,
+        hashes,
+    })
 }
 /// 把分段到达的清单拼起来，并按 `root == cid` 验收（设计 §2.4 验收顺序第 ① 步）。
 #[derive(Clone, Debug)]
@@ -511,7 +686,14 @@ impl ManifestBuilder {
     pub(super) fn new(cid: [u8; 32], size: u64, chunk: u32, chunks: u32) -> Result<Self> {
         check_grading(size, chunk, chunks)?;
         let parts = expected_parts(chunks);
-        Ok(Self { cid, size, chunk, chunks, parts, got: vec![None; parts as usize] })
+        Ok(Self {
+            cid,
+            size,
+            chunk,
+            chunks,
+            parts,
+            got: vec![None; parts as usize],
+        })
     }
 
     /// 收一段。段数、cid、size/chunk/chunks 任一项与卡片不符即拒；乱序到达可以。
@@ -524,7 +706,8 @@ impl ManifestBuilder {
         }
         if part.size != self.size || part.chunk != self.chunk || part.chunks != self.chunks {
             return Err("清单段头部与卡片不符".into());
-        }        *self.got.get_mut(part.part as usize).ok_or("清单段号越界")? = Some(part.hashes);
+        }
+        *self.got.get_mut(part.part as usize).ok_or("清单段号越界")? = Some(part.hashes);
         Ok(())
     }
 
@@ -532,15 +715,26 @@ impl ManifestBuilder {
     pub(super) fn finish(self, name: &str) -> Result<Manifest> {
         let mut hashes = Vec::with_capacity(self.chunks as usize);
         for (at, slot) in self.got.iter().enumerate() {
-            hashes.extend_from_slice(slot.as_ref().ok_or_else(|| format!("清单段未到齐：缺第 {at} 段"))?);
+            hashes.extend_from_slice(
+                slot.as_ref()
+                    .ok_or_else(|| format!("清单段未到齐：缺第 {at} 段"))?,
+            );
         }
         if hashes.len() != self.chunks as usize {
-            return Err(format!("清单哈希数与片数不符：{} != {}", hashes.len(), self.chunks).into());
+            return Err(
+                format!("清单哈希数与片数不符：{} != {}", hashes.len(), self.chunks).into(),
+            );
         }
         if manifest_root(name, self.size, self.chunk, self.chunks, &hashes) != self.cid {
             return Err("清单根哈希与 cid 不符：源已变或清单被篡改".into());
         }
-        Ok(Manifest { cid: self.cid, size: self.size, chunk: self.chunk, chunks: self.chunks, hashes })
+        Ok(Manifest {
+            cid: self.cid,
+            size: self.size,
+            chunk: self.chunk,
+            chunks: self.chunks,
+            hashes,
+        })
     }
 }
 
@@ -566,7 +760,9 @@ pub(super) fn id32(s: &str) -> Result<[u8; 32]> {
     }
     Ok(hex::decode(s)?.as_slice().try_into()?)
 }
-pub(super) fn id_hex(id: &[u8; 32]) -> String { hex::encode(id) }
+pub(super) fn id_hex(id: &[u8; 32]) -> String {
+    hex::encode(id)
+}
 
 /// 控制消息共用的一套尺：类型字、3072 字节上限、逐消息的字段校验。
 ///
@@ -591,7 +787,11 @@ trait Control: Sized + Serialize + DeserializeOwned {
     /// 先量长度，超 3072 字节的输入不进 serde。
     fn parse(raw: &[u8]) -> Result<Self> {
         if raw.len() > MAX_CONTROL {
-            return Err(format!("控制消息超过 {MAX_CONTROL} 字节上限（实际 {} 字节）", raw.len()).into());
+            return Err(format!(
+                "控制消息超过 {MAX_CONTROL} 字节上限（实际 {} 字节）",
+                raw.len()
+            )
+            .into());
         }
         let msg: Self = serde_json::from_slice(raw)?;
         msg.check()?;
@@ -602,9 +802,20 @@ trait Control: Sized + Serialize + DeserializeOwned {
 /// 报价卡片。cid 就是唯一主键：`cid == root`，天然内容寻址、天然可校验。
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub(super) struct Card {
-    pub v: u8, pub k: String, pub cid: String, pub root: String, pub name: String, pub size: u64,
-    pub chunk: u32, pub chunks: u32, pub key: String, pub seed: String, pub seeds: Vec<String>,
-    pub mode: u8, pub created: u64, pub expires: u64,
+    pub v: u8,
+    pub k: String,
+    pub cid: String,
+    pub root: String,
+    pub name: String,
+    pub size: u64,
+    pub chunk: u32,
+    pub chunks: u32,
+    pub key: String,
+    pub seed: String,
+    pub seeds: Vec<String>,
+    pub mode: u8,
+    pub created: u64,
+    pub expires: u64,
 }
 
 impl Card {
@@ -640,7 +851,8 @@ impl Card {
         }
         if self.expires < self.created {
             return Err("卡片过期时间早于创建时间".into());
-        }        check_grading(self.size, self.chunk, self.chunks)
+        }
+        check_grading(self.size, self.chunk, self.chunks)
     }
 
     /// 序列化成卡片 JSON。先量尺寸再查字段：超 3072 字节一律拒，文案说清上限。
@@ -660,7 +872,9 @@ impl Card {
     /// 反序列化并校验。解码侧同样先量长度，超限的输入不进 serde。
     pub(super) fn parse(raw: &[u8]) -> Result<Self> {
         if raw.len() > MAX_CONTROL {
-            return Err(format!("卡片超过 {MAX_CONTROL} 字节上限（实际 {} 字节）", raw.len()).into());
+            return Err(
+                format!("卡片超过 {MAX_CONTROL} 字节上限（实际 {} 字节）", raw.len()).into(),
+            );
         }
         let card: Self = serde_json::from_slice(raw)?;
         card.check()?;
@@ -671,35 +885,69 @@ impl Card {
 /// 拉取请求：种子此刻可能不在线，靠 Post 队列唤醒，所以要持久化。`from` 是起始片号，
 /// `nonce` 是 hex64 去重键。
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub(super) struct PullRequest { pub k: String, pub cid: String, pub seed: String, pub from: u32, pub nonce: String }
+pub(super) struct PullRequest {
+    pub k: String,
+    pub cid: String,
+    pub seed: String,
+    pub from: u32,
+    pub nonce: String,
+}
 
 /// 种子接受请求，带上它建议的 transfer。
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub(super) struct PullAccept { pub k: String, pub cid: String, pub puller: String, pub transfer: u32 }
+pub(super) struct PullAccept {
+    pub k: String,
+    pub cid: String,
+    pub puller: String,
+    pub transfer: u32,
+}
 
 /// 种子拒绝请求：`code` 1=忙 2=无此 cid 3=源已变 4=权限。
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub(super) struct PullReject { pub k: String, pub cid: String, pub puller: String, pub code: u8 }
+pub(super) struct PullReject {
+    pub k: String,
+    pub cid: String,
+    pub puller: String,
+    pub code: u8,
+}
 
 /// 种子撤卡片，只有作者本人能发。
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub(super) struct CardWithdraw { pub k: String, pub cid: String }
+pub(super) struct CardWithdraw {
+    pub k: String,
+    pub cid: String,
+}
 
 impl Control for PullRequest {
     const KIND: &'static str = K_REQ;
-    fn kind(&self) -> &str { &self.k }
-    fn body(&self) -> Result<()> { id32(&self.cid)?; id32(&self.seed)?; id32(&self.nonce)?; Ok(()) }
+    fn kind(&self) -> &str {
+        &self.k
+    }
+    fn body(&self) -> Result<()> {
+        id32(&self.cid)?;
+        id32(&self.seed)?;
+        id32(&self.nonce)?;
+        Ok(())
+    }
 }
 
 impl Control for PullAccept {
     const KIND: &'static str = K_ACC;
-    fn kind(&self) -> &str { &self.k }
-    fn body(&self) -> Result<()> { id32(&self.cid)?; id32(&self.puller)?; Ok(()) }
+    fn kind(&self) -> &str {
+        &self.k
+    }
+    fn body(&self) -> Result<()> {
+        id32(&self.cid)?;
+        id32(&self.puller)?;
+        Ok(())
+    }
 }
 
 impl Control for PullReject {
     const KIND: &'static str = K_REJ;
-    fn kind(&self) -> &str { &self.k }
+    fn kind(&self) -> &str {
+        &self.k
+    }
     fn body(&self) -> Result<()> {
         id32(&self.cid)?;
         id32(&self.puller)?;
@@ -712,12 +960,17 @@ impl Control for PullReject {
 
 impl Control for CardWithdraw {
     const KIND: &'static str = K_WD;
-    fn kind(&self) -> &str { &self.k }
-    fn body(&self) -> Result<()> { id32(&self.cid).map(|_| ()) }
+    fn kind(&self) -> &str {
+        &self.k
+    }
+    fn body(&self) -> Result<()> {
+        id32(&self.cid).map(|_| ())
+    }
 }
 
 pub(super) mod puller;
-#[cfg(not(target_os = "android"))] pub(in crate::network::board) mod relay;
+#[cfg(not(target_os = "android"))]
+pub(in crate::network::board) mod relay;
 pub(super) mod seed;
 pub(super) mod state;
 #[cfg(test)]

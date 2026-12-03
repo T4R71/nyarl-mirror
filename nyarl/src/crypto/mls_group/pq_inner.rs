@@ -243,10 +243,7 @@ impl MlsGroupState {
     ///
     /// `encrypt_message` 与 `seal_board_message` 共用这一份构造，避免两套格式漂移。
     /// 没有房间层密钥时失败，不得降级为明文（H3）。
-    pub(super) fn encrypt_inner_payload(
-        &mut self,
-        plaintext: &[u8],
-    ) -> Result<Vec<u8>, PqcError> {
+    pub(super) fn encrypt_inner_payload(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, PqcError> {
         use openmls::prelude::tls_codec::Serialize as _;
         let group = get_group(&mut self.group)?;
         let epoch_id = group
@@ -361,9 +358,8 @@ impl MlsGroupState {
         let inner_ct = plaintext
             .get(6..)
             .ok_or_else(|| PqcError::Crypto("内层密文截断".into()))?;
-        let sender_key = sender_key.ok_or_else(|| {
-            PqcError::Crypto("MLS application message sender is missing".into())
-        })?;
+        let sender_key = sender_key
+            .ok_or_else(|| PqcError::Crypto("MLS application message sender is missing".into()))?;
         check_replay_counter(&self.recv_counters, &sender_key, msg_counter)?;
 
         // 在临时状态上追赶。只有内层认证成功后才提交，避免恶意成员用有效 MLS
@@ -512,9 +508,10 @@ impl MlsGroupState {
     ///
     /// 本地尚未安装 `PqRoomKey`，或尚未加入群组时返回错误。
     pub fn pq_room_key_handoff(&self, epoch: u64) -> Result<PqRoomKeyHandoff, PqcError> {
-        let key = self.pq_room_key.as_ref().ok_or_else(|| {
-            PqcError::Crypto("房间尚未安装 PqRoomKey，无法交接给新成员".into())
-        })?;
+        let key = self
+            .pq_room_key
+            .as_ref()
+            .ok_or_else(|| PqcError::Crypto("房间尚未安装 PqRoomKey，无法交接给新成员".into()))?;
         Ok(PqRoomKeyHandoff {
             binding: Some(self.handoff_binding(epoch)?),
             generation: self.pq_room_key_gen,
@@ -751,5 +748,4 @@ impl MlsGroupState {
         self.recv_counters.clear();
         self.pq_room_key.as_ref().map(|k| **k)
     }
-
 }
