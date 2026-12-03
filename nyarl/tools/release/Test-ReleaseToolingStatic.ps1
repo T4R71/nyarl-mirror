@@ -50,6 +50,8 @@ foreach ($approvedId in $approvedIds) {
 $entryPointParameters = [ordered]@{
     'Invoke-OfflineReleaseGate.ps1' = @('InputsFile', 'OutputDirectory')
     'New-ProjectReleaseSigningRequest.ps1' = @('CandidateDirectory', 'OutputDirectory')
+    'New-ReleaseChecksums.ps1' = @('BundleDirectory', 'OutputDirectory', 'Sign', 'Help')
+    'New-Release.ps1' = @('OutputDirectory', 'Help')
     'Test-SignedRelease.ps1' = @(
         'PayloadDirectory',
         'ManifestPayload',
@@ -76,6 +78,64 @@ foreach ($entry in $entryPointParameters.GetEnumerator()) {
             $actual[$index] -match '(?i)skip|bypass|force|allow|ignore|online|private|secret|key') {
             Throw-ReleaseGate "$($entry.Key) contains an unregistered or bypass-like parameter"
         }
+    }
+}
+
+$checksumRoot = Join-Path ([System.IO.Path]::GetTempPath()) (
+    'nyarl-release-checksum-static-' + [guid]::NewGuid().ToString('N')
+)
+try {
+    $bundleRoot = Join-Path $checksumRoot 'bundle'
+    $checksumOutput = Join-Path $checksumRoot 'output'
+    [System.IO.Directory]::CreateDirectory((Join-Path $bundleRoot 'sub')) | Out-Null
+    [System.IO.File]::WriteAllText(
+        (Join-Path $bundleRoot 'alpha.txt'),
+        "alpha`n",
+        [System.Text.UTF8Encoding]::new($false)
+    )
+    [System.IO.File]::WriteAllBytes((Join-Path $bundleRoot 'sub\beta.bin'), [byte[]](0, 1, 2, 255))
+    $expectedText = (
+        (Get-Sha256Hex -Path (Join-Path $bundleRoot 'alpha.txt')) + '  alpha.txt' + "`n" +
+        (Get-Sha256Hex -Path (Join-Path $bundleRoot 'sub\beta.bin')) + '  sub/beta.bin' + "`n"
+    )
+    $actualText = Get-Sha256SumsText -BundleDirectory $bundleRoot
+    if ($actualText -cne $expectedText) {
+        Throw-ReleaseGate "SHA256SUMS text is not deterministic or does not match the bundle"
+    }
+    $checksumsPath = Join-Path $checksumOutput 'SHA256SUMS'
+    [System.IO.Directory]::CreateDirectory($checksumOutput) | Out-Null
+    Write-Utf8NoBom -Path $checksumsPath -Text $actualText
+    if ((Test-Sha256SumsFile -BundleDirectory $bundleRoot -ChecksumsPath $checksumsPath) -ne 2) {
+        Throw-ReleaseGate "checksum verification did not report the expected file count"
+    }
+    [System.IO.File]::AppendAllText((Join-Path $bundleRoot 'alpha.txt'), 'tampered')
+    $tamperRejected = $false
+    try {
+        Test-Sha256SumsFile -BundleDirectory $bundleRoot -ChecksumsPath $checksumsPath | Out-Null
+    }
+    catch {
+        $tamperRejected = $true
+    }
+    if (-not $tamperRejected) {
+        Throw-ReleaseGate "checksum verification accepted a modified bundle file"
+    }
+    & (Join-Path $PSScriptRoot 'New-ReleaseChecksums.ps1') -Help *> $null
+    if (-not $?) {
+        Throw-ReleaseGate "New-ReleaseChecksums.ps1 -Help failed"
+    }
+    & (Join-Path $PSScriptRoot 'New-Release.ps1') -Help *> $null
+    if (-not $?) {
+        Throw-ReleaseGate "New-Release.ps1 -Help failed"
+    }
+}
+finally {
+    if (Test-Path -LiteralPath $checksumRoot) {
+        $resolvedChecksumRoot = [System.IO.Path]::GetFullPath($checksumRoot)
+        $tempParent = [System.IO.Path]::GetFullPath([System.IO.Path]::GetTempPath())
+        if (-not (Test-PathWithin -Candidate $resolvedChecksumRoot -Parent $tempParent)) {
+            Throw-ReleaseGate "refusing to remove unexpected checksum test path $resolvedChecksumRoot"
+        }
+        Remove-Item -LiteralPath $resolvedChecksumRoot -Recurse -Force
     }
 }
 
@@ -151,4 +211,4 @@ finally {
     }
 }
 
-Write-Host '[release-gate] PowerShell syntax, strict JSON, production-profile allowlist, fixed parameter surfaces, 72-value registry, Rust tests, and Clippy all passed.'
+Write-Host '[release-gate] PowerShell syntax, strict JSON, production-profile allowlist, fixed parameter surfaces, deterministic SHA256SUMS verification, 72-value registry, Rust tests, and Clippy all passed.'

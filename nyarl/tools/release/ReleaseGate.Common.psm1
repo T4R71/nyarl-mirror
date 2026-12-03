@@ -243,6 +243,105 @@ function Assert-PinnedFile {
     return $resolved
 }
 
+function Get-BundleFilePaths {
+    param([Parameter(Mandatory)][string]$BundleDirectory)
+
+    $root = Resolve-ExistingPath -Path $BundleDirectory -Kind Directory
+    $files = [System.Collections.Generic.List[string]]::new()
+    $pending = [System.Collections.Generic.Stack[string]]::new()
+    $pending.Push($root)
+    while ($pending.Count -ne 0) {
+        $current = $pending.Pop()
+        foreach ($entry in [System.IO.Directory]::EnumerateFileSystemEntries($current)) {
+            $attributes = [System.IO.File]::GetAttributes($entry)
+            if (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                Throw-ReleaseGate "release bundle must not contain reparse points: $entry"
+            }
+            if (($attributes -band [System.IO.FileAttributes]::Directory) -ne 0) {
+                $pending.Push($entry)
+            }
+            else {
+                $relative = [System.IO.Path]::GetRelativePath($root, $entry).Replace('\', '/')
+                $files.Add((Assert-SafeRelativePath -Path $relative))
+            }
+        }
+    }
+    if ($files.Count -eq 0) {
+        Throw-ReleaseGate "release bundle contains no files: $root"
+    }
+    $paths = $files.ToArray()
+    [System.Array]::Sort($paths, [System.StringComparer]::Ordinal)
+    return $paths
+}
+
+function Get-Sha256SumsText {
+    param([Parameter(Mandatory)][string]$BundleDirectory)
+
+    $root = Resolve-ExistingPath -Path $BundleDirectory -Kind Directory
+    $lines = [System.Collections.Generic.List[string]]::new()
+    foreach ($relative in @(Get-BundleFilePaths -BundleDirectory $root)) {
+        $path = Join-Path $root ($relative.Replace('/', '\'))
+        $lines.Add((Get-Sha256Hex -Path $path) + '  ' + $relative)
+    }
+    return (($lines -join "`n") + "`n")
+}
+
+function Test-Sha256SumsFile {
+    param(
+        [Parameter(Mandatory)][string]$BundleDirectory,
+        [Parameter(Mandatory)][string]$ChecksumsPath
+    )
+
+    $root = Resolve-ExistingPath -Path $BundleDirectory -Kind Directory
+    $manifestPath = Resolve-ExistingPath -Path $ChecksumsPath -Kind File
+    $bytes = [System.IO.File]::ReadAllBytes($manifestPath)
+    if ($bytes.Length -eq 0) {
+        Throw-ReleaseGate "checksum manifest is empty: $manifestPath"
+    }
+    if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+        Throw-ReleaseGate "checksum manifest must not contain a UTF-8 BOM: $manifestPath"
+    }
+    $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+    if ($text.Contains("`r")) {
+        Throw-ReleaseGate "checksum manifest must use LF line endings: $manifestPath"
+    }
+    if (-not $text.EndsWith("`n", [System.StringComparison]::Ordinal)) {
+        Throw-ReleaseGate "checksum manifest must end with a newline: $manifestPath"
+    }
+    $paths = [System.Collections.Generic.List[string]]::new()
+    $listed = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+    foreach ($line in $text.Substring(0, $text.Length - 1).Split("`n")) {
+        $match = [regex]::Match($line, '^([0-9a-f]{64})  ([A-Za-z0-9][A-Za-z0-9._/-]*)$', 'CultureInvariant')
+        if (-not $match.Success) {
+            Throw-ReleaseGate "checksum manifest contains an invalid line: '$line'"
+        }
+        $relative = Assert-SafeRelativePath -Path $match.Groups[2].Value
+        if (-not $listed.Add($relative)) {
+            Throw-ReleaseGate "checksum manifest contains a duplicate path: $relative"
+        }
+        $actual = Get-Sha256Hex -Path (Join-Path $root ($relative.Replace('/', '\')))
+        if ($actual -cne $match.Groups[1].Value) {
+            Throw-ReleaseGate "checksum mismatch for $($relative): expected $($match.Groups[1].Value), found $actual"
+        }
+        $paths.Add($relative)
+    }
+    $expected = @(Get-BundleFilePaths -BundleDirectory $root)
+    if ($paths.Count -ne $expected.Count) {
+        Throw-ReleaseGate "checksum manifest lists $($paths.Count) files but the bundle contains $($expected.Count)"
+    }
+    $sorted = $paths.ToArray()
+    [System.Array]::Sort($sorted, [System.StringComparer]::Ordinal)
+    for ($index = 0; $index -lt $sorted.Count; $index++) {
+        if ($sorted[$index] -cne $paths[$index]) {
+            Throw-ReleaseGate "checksum manifest is not sorted at $($paths[$index])"
+        }
+        if ($sorted[$index] -cne $expected[$index]) {
+            Throw-ReleaseGate "checksum manifest does not match the bundle file set at $($expected[$index])"
+        }
+    }
+    return $paths.Count
+}
+
 function Write-Utf8NoBom {
     param(
         [Parameter(Mandatory)][string]$Path,
@@ -678,6 +777,9 @@ Export-ModuleMember -Function @(
     'Assert-LowerHex',
     'Get-Sha256Hex',
     'Assert-PinnedFile',
+    'Get-BundleFilePaths',
+    'Get-Sha256SumsText',
+    'Test-Sha256SumsFile',
     'Write-Utf8NoBom',
     'Write-OrderedJson',
     'Invoke-CheckedCommand',

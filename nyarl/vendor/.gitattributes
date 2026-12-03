@@ -1,0 +1,3 @@
+# Keep vendored bytes identical on checkout: checksums.sha256 is computed over
+# the working tree and must stay valid after a fresh clone (core.autocrlf=true).
+* -text

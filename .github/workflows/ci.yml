@@ -16,10 +16,10 @@ jobs:
         working-directory: nyarl
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.96.0
+        uses: dtolnay/rust-toolchain@3cfd829add0beb9cf7406e52147d74ad3db19d01 # 1.96.0
         with:
           components: rustfmt, clippy
 
@@ -37,6 +37,13 @@ jobs:
 
       - name: Install cargo-audit
         run: cargo install cargo-audit --version 0.22.2 --locked
+
+      - name: Verify cargo-audit version
+        run: |
+          $version = (cargo audit --version 2>&1 | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^cargo-audit 0\.22\.2$') {
+            throw "cargo-audit 0.22.2 is required; found: $version"
+          }
 
       - name: Audit dependencies
         run: |

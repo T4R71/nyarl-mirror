@@ -7,10 +7,6 @@ stdout.txt
 test_out.txt
 nyarl-data-*/
 dist*/
-relay-key.bin
-relay-room-*/
-relay-files-*/
-relay-manager-data/
 test-results.json
 nyarl-*-test.txt
 nyarl-test-output.txt
