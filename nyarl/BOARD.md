@@ -4,7 +4,7 @@
 
 1. 群主在 Windows 或安卓点「创建房间」。首次建群需要填写中继地址和校验码，以后使用已保存的设置。
 2. 群主复制一次性邀请码，私下交给一位朋友。对方只需粘贴。每位朋友使用一个新码，须在十分钟内完成入群。批准新设备和移除成员时，群主需要打开房间。
-3. 已入群的成员随时可以发文字或文件（单个最多 8 MiB），群主可以离线。关闭聊天或退出进程会清空本次聊天，从首页点「打开房间」可以继续使用同一身份。已经确认的内容不会再下载。
+3. 已入群的成员随时可以发文字或文件（单个最多 128 MiB：不超过 8 MiB 的随消息直传，更大的分块经中继暂存），群主可以离线。关闭聊天或退出进程会清空本次聊天，从首页点「打开房间」可以继续使用同一身份。已经确认的内容不会再下载。
 4. 「另存为」会把附件写到自己选择的位置。「退出群组」会注销这台设备。「忘记」只删除本机入群凭据，安卓在首页长按房间可选择。群主永久丢弃凭据会失去管理权限。
 
 ## 中继和命令行
@@ -21,11 +21,13 @@ nyarl group list
 nyarl group open ROOM_ID
 ```
 
-命令行输入 `/invite` 生成邀请，`/file 路径` 发送附件，`/save 新路径` 另存最近收到的附件，`/quit` 关闭聊天，`/leave` 退出群组。持久群使用 NYB3 中继。旧版临时群需要通过 `create-live` 和 `join-live-code` 显式选择；迁移须创建新房间并重新邀请。
+命令行输入 `/invite` 生成邀请，`/file 路径` 发送不超过 8 MiB 的附件，`/send 路径` 发送不超过 128 MiB 的大文件（分块经中继暂存，发送中可敲 `/cancel` 停止），`/save 新路径` 另存最近收到的附件，`/quit` 关闭聊天，`/leave` 退出群组。持久群使用 NYB3 中继。旧版临时群需要通过 `create-live` 和 `join-live-code` 显式选择；迁移须创建新房间并重新邀请。
 
 ## 重启和本机多人测试
 
 - **重启中继**时使用同一数据目录。`board-relay/` 下保存 TLS 身份和待投队列，换证书会使已有客户端的校验失败。Windows 启动脚本使用脚本旁的 `data/`，Linux 服务使用 `/var/lib/nyarl-board-relay/`。
+- **中继磁盘配额**由数据目录下的 `quota.json` 决定，内容为 `{"total_bytes": N}`。没有该文件时全局上限 16 GiB，单房上限 256 MiB。改完需重启中继才生效。
+- **接收中的大文件**分片写在客户端数据根的 `rooms-v6/incoming/<传输号>/`：Unix 上为 0700，Windows 上只允许本人与 SYSTEM 访问。收全的传输带 `done` 标记，不清理；没完成且 header 超过一天（86400 秒加 300 秒余量）的目录在下次启动时删除。
 - **重开桌面房间**时使用原来的客户端数据根，从首页选择已保存的房间。数据根依次取 `--data-root`、`NYARL_DATA_ROOT`、当前工作目录。桌面端在 `rooms-v6/` 保存恢复资料，在 `room-service.json` 保存建群的中继设置。
 - **在一台电脑模拟多台设备**时，为每个客户端准备独立目录。例如，首次测试先运行 `mkdir owner, member`，再分别启动 `nyarl-gui --data-root owner` 和 `nyarl-gui --data-root member`。下次仍使用这两个目录。
 - **平板加入局域网房间**时，群主建群用中继电脑的局域网 IP 或可访问的域名。邀请码会带上该地址；若使用 `127.0.0.1`，平板会尝试连接平板自己。
@@ -42,7 +44,7 @@ nyarl group open ROOM_ID
 
 ## 安卓构建与验证
 
-安卓客户端支持 Android 9 及以上 arm64，使用前台直连。构建需要仓库指定的 Rust 工具链、Android arm64 目标、Python、JDK、Android SDK Platform 35、Build Tools 35.0.0 和 NDK 28.2.13676358。
+安卓客户端支持 Android 9 及以上 arm64，使用前台直连。构建需要仓库指定的 Rust 工具链、Android arm64 目标、Python、JDK、Android SDK Platform 35、Build Tools 35.0.0 和 NDK 28.2.13676358。产物是 arm64-v8a 的 `target/android/Nyarl-Room-arm64.apk`（含 `libnyarl.so`，4,436,514 字节）。附件能力以桌面端为准：≤8 MiB 直传、8–128 MiB 分块经中继、>128 MiB 暂不支持；Android 客户端目前只支持 ≤8 MiB 的附件。
 
 ```text
 rustup target add aarch64-linux-android

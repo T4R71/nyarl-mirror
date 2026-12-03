@@ -15,9 +15,5 @@ test-results.json
 nyarl-*-test.txt
 nyarl-test-output.txt
 nyarl-test-relay.conf
-tests/driver/target/
-tests/driver/tmp_*/
-tests/driver/test-results.json
-tests/driver/nyarl*.conf
 archive-data-*/
 tmp_r*/

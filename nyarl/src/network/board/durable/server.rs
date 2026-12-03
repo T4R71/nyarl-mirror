@@ -87,11 +87,41 @@ struct Stored {
     /// 同一房间的写入串行锁：内存变更与落盘都在它之内，全局锁不参与 IO（M25）。
     io: Arc<Mutex<()>>,
 }
-/// 全局磁盘配额：与 relay/file.rs 的 HARD_MAX_ROOM_TOTAL 同量级（2 GiB），单房仍限 96 MiB（M26）。
-const MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// 全局磁盘配额缺省值；实际值从 <root>/quota.json 的 {"total_bytes": N} 读（设计 §5.2）。
+const DEFAULT_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_ROOMS: usize = 128;
 const MAX_QUEUE: usize = 1024;
-const MAX_ROOM_BYTES: usize = 96 * 1024 * 1024;
+/// 单房配额 512 MiB：两人各发一个 128 MiB 文件，在途约 342 MiB blob（333 MiB 数据 + 哨兵帧开销），
+/// 留 170 MiB 给文字消息与收尾写入（设计 §2.5）。
+const MAX_ROOM_BYTES: usize = 512 * 1024 * 1024;
+/// quota.json 的形状
+#[derive(Deserialize)]
+struct Quota {
+    total_bytes: u64,
+}
+/// 读全局配额：没有文件按缺省；写坏了也按缺省，只留一行 stderr（设计 §5.2）。
+fn quota(root: &Path) -> u64 {
+    let path = root.join("quota.json");
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DEFAULT_TOTAL_BYTES,
+        Err(e) => {
+            eprintln!("读取 {} 失败（{e}），全局配额按缺省值处理", path.display());
+            return DEFAULT_TOTAL_BYTES;
+        }
+    };
+    match parse::<Quota>(&bytes) {
+        Ok(q) if q.total_bytes > 0 => q.total_bytes,
+        Ok(_) => {
+            eprintln!("{} 的 total_bytes 为 0，全局配额按缺省值处理", path.display());
+            DEFAULT_TOTAL_BYTES
+        }
+        Err(e) => {
+            eprintln!("{} 解析失败（{e}），全局配额按缺省值处理", path.display());
+            DEFAULT_TOTAL_BYTES
+        }
+    }
+}
 /// H13：长轮询等待者达到该数才启动驱逐，给新连接留 4 个许可余量（全局许可 64，见 board.rs）。
 const WAITERS_SOFT_MAX: usize = 60;
 /// H13：一次驱逐降到该数，约留 8 个空闲许可。正常用户远达不到。
@@ -111,6 +141,8 @@ fn recyclable(r: &Room, t: u64) -> bool {
 }
 pub(in crate::network::board) struct Hub {
     root: PathBuf,
+    /// 全局磁盘配额，启动时读 quota.json
+    total: u64,
     rooms: Mutex<BTreeMap<Id, Stored>>,
     /// 所有房间队列字节数之和，只在持有 rooms 锁时更新（M26）。
     used: AtomicU64,
@@ -159,8 +191,10 @@ impl Hub {
             );
         }
         let used = rooms.values().map(|s: &Stored| queue_bytes(&s.room)).sum();
+        let total = quota(&root);
         let hub = Arc::new(Self {
             root,
+            total,
             rooms: Mutex::new(rooms),
             used: AtomicU64::new(used),
             _lock: lock,
@@ -524,7 +558,7 @@ impl Hub {
             .load(Ordering::Relaxed)
             .saturating_sub(old_bytes)
             .saturating_add(new_bytes as u64)
-            > MAX_TOTAL_BYTES
+            > self.total
         {
             return Err("中继总容量已满，请稍后重试".into());
         }
@@ -644,6 +678,20 @@ mod tests {
         let hub = Hub::open(dir.path().to_path_buf()).unwrap();
         (dir, hub)
     }
+    #[test]
+    fn quota_file_sets_the_global_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("quota.json"), br#"{"total_bytes": 4096}"#).unwrap();
+        let hub = Hub::open(dir.path().to_path_buf()).unwrap();
+        assert_eq!(hub.total, 4096);
+    }
+    #[test]
+    fn broken_quota_file_falls_back_to_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("quota.json"), b"not json").unwrap();
+        let hub = Hub::open(dir.path().to_path_buf()).unwrap();
+        assert_eq!(hub.total, DEFAULT_TOTAL_BYTES);
+    }
     fn create(hub: &Hub) -> (cipher::Keys, cipher::Public, Id) {
         let owner = cipher::Keys::new();
         let public = owner.public();
@@ -737,7 +785,7 @@ mod tests {
         assert!(matches!(reply, Reply::Ok));
         assert!(hub.used.load(Ordering::Relaxed) > 0);
         // 把全局用量推到上限：新投递必须被拒，且不得落地
-        hub.used.store(MAX_TOTAL_BYTES - 1, Ordering::Relaxed);
+        hub.used.store(hub.total - 1, Ordering::Relaxed);
         let before = hub.rooms.lock().get(&room).unwrap().room.queue.len();
         let denied = match hub.change(&request(
             &room,

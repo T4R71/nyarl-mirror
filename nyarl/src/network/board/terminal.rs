@@ -12,6 +12,7 @@ use crate::network::tor;
 #[cfg(not(target_os = "android"))]
 use std::io::BufRead;
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::time::Duration;
 use tokio::time::{sleep_until, Instant};
 use zeroize::{Zeroize, Zeroizing};
@@ -24,6 +25,12 @@ pub(crate) enum BoardInput {
     File(Attachment),
     Say(String),
     Remove(String),
+    /// 按路径发送大文件（≤128 MiB，分块 Post）；老路径仍走 File(Attachment)
+    SendFile { path: String },
+    /// 停发一次大文件传输；已投的片留在中继，靠过期或确认释放（设计 §4.3）。
+    /// 由 GUI/Android 派发；CLI 在发送期间只能敲 /cancel（见 outgoing::send）。
+    #[allow(dead_code)]
+    Cancel { xfer_id: [u8; 16] },
 }
 
 pub(crate) enum BoardEvent {
@@ -54,6 +61,40 @@ pub(crate) enum BoardEvent {
     Problem(String),
     Removed,
     Info(String),
+}
+
+/// 大文件传输的进度状态（设计 §4.2）：发送侧走 Queued→Hashing→Sending，接收侧走
+/// Receiving→Complete/Incomplete，两侧共用 Cancelled/Denied。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TransferState {
+    Hashing,
+    Queued,
+    Sending,
+    Awaiting,
+    Receiving,
+    Complete,
+    Incomplete,
+    Cancelled,
+    Denied(String),
+}
+
+/// 传输层播报给界面的一条通知；client 把它映射成 [BoardEvent]，接收侧单测直接看它。
+#[derive(Clone, Debug)]
+pub(crate) enum Notice {
+    Transfer {
+        xfer_id: [u8; 16],
+        name: String,
+        done: u64,
+        total: u64,
+        state: TransferState,
+    },
+    Ready {
+        author: Option<String>,
+        name: String,
+        path: PathBuf,
+        size: u64,
+    },
+    Problem(String),
 }
 
 // durable 房间把对端消息正文、文件名原样送进终端，ESC(0x1b) 与 C0/C1 控制字符可改写光标、颜色、标题
@@ -235,6 +276,12 @@ fn handle_input(
             emit(BoardEvent::Info("正在发送文件…".into()));
             Ok(None)
         }
+        // 分块大文件只走已保存的 durable 房间；这条链路没有分块通道
+        BoardInput::SendFile { .. } => {
+            emit(BoardEvent::Info("大文件传输只在已保存的群聊里可用".into()));
+            Ok(None)
+        }
+        BoardInput::Cancel { .. } => Ok(None),
         BoardInput::Terminal(line) => {
             let out = command(group, &line, &mut |s| emit(BoardEvent::Info(s)))?;
             if out.is_some() {

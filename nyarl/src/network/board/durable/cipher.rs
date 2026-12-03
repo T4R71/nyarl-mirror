@@ -451,6 +451,17 @@ impl Epoch {
         let (&n, rest) = plain.split_first().ok_or("空消息")?;
         let (name, data) = rest.split_at_checked(n as usize).ok_or("消息损坏")?;
         let name = std::str::from_utf8(name)?;
+        if name == super::file::SENTINEL {
+            // 大文件分块帧：名字与长度由 file.rs 校验、由 incoming.rs 落盘，
+            // 既不是用户文件名也不是 8 MiB 单帧路径，这里原样放行（设计 §2.2）。
+            return Ok(Payload {
+                author: h.author.ed,
+                name: name.to_owned(),
+                data: Zeroizing::new(data.to_vec()),
+                snapshot: enc(m.serialize_encrypted(&self.sk)?),
+                legacy,
+            });
+        }
         if name.is_empty() {
             if data.len() > super::super::MAX_TEXT {
                 return Err("文字过长".into());

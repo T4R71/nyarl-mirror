@@ -5,8 +5,12 @@ mod view;
 use crate::network::board::{self, BoardEvent, BoardInput};
 use board::Attachment;
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
 use tokio::sync::{mpsc, oneshot};
+
+/// 分块通道的单文件上限，与网络侧 `file::MAX_TOTAL` 一致：超过这个大小直接拒绝。
+const CHUNKED_LIMIT: u64 = 128 * 1024 * 1024;
 
 enum Output {
     Event(BoardEvent),
@@ -277,6 +281,41 @@ impl BoardWindow {
             self.room.choose_path = Some(file);
         }
     }
+    /// 选中的路径只在这里读一次元数据：≤8 MiB 走旧单帧，8 MiB–128 MiB 走分块，更大直接拒绝。
+    fn send_picked(&mut self, path: PathBuf) {
+        let meta = match std::fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) => {
+                self.status = format!("读取 {} 失败：{e}", path.display());
+                return;
+            }
+        };
+        if !meta.is_file() {
+            self.status = "请选择一个普通文件。".into();
+            return;
+        }
+        let size = meta.len();
+        if size <= board::FILE_LIMIT as u64 {
+            match Attachment::load(&path) {
+                Ok(file) => {
+                    self.action(BoardInput::File(file));
+                }
+                Err(e) => self.status = e.to_string(),
+            }
+        } else if size <= CHUNKED_LIMIT {
+            let name = path.file_name().map_or_else(
+                || path.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            if self.action(BoardInput::SendFile {
+                path: path.to_string_lossy().into_owned(),
+            }) {
+                self.status = format!("将分块发送：{name} · {size} 字节");
+            }
+        } else {
+            self.status = format!("文件 {size} 字节，超过 128 MiB 上限，暂不支持发送。");
+        }
+    }
     fn apply(&mut self, event: BoardEvent, ctx: &egui::Context) {
         match event {
             BoardEvent::DisplayToken(key) => {
@@ -398,9 +437,7 @@ impl BoardWindow {
         {
             self.room.file_task = None;
             match result {
-                Ok(files::Picked::Send(file)) => {
-                    self.action(BoardInput::File(file));
-                }
+                Ok(files::Picked::Send(path)) => self.send_picked(path),
                 Ok(files::Picked::Saved) => self.status = "文件已保存。".into(),
                 Ok(files::Picked::Cancel) => {}
                 Err(e) => self.status = e,

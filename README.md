@@ -8,7 +8,27 @@ Nyarl 是面向小群的端到端加密聊天软件。Windows 和 Android 用户
 2. **创建并邀请。** 打开桌面端 `nyarl-gui` 或安卓客户端，点「创建房间」，首次填写地址和校验码。为每位朋友单独复制一个邀请码，有效期十分钟。对方粘贴即可加入。
 3. **下次继续。** 关闭聊天后，从首页点「打开房间」恢复成员身份。上次聊天的内容会清空。对方离线时，中继暂存一份密文，等发送时的全部收件设备打开并确认，或满 24 小时后清理。已加入的成员在群主离线时也能互发消息。
 
+单条消息的文字上限为 4096 字节。附件不超过 8 MiB 时跟消息一起发出；8 MiB 到 128 MiB 的附件改为分块经中继暂存，对方离线也能在下次打开房间时取到；超过 128 MiB 的附件暂不支持。大文件传输中途取消目前只能在命令行用 `/cancel`，图形界面没有取消入口。
+
 普通成员可以看到每条消息的发言人，完整成员名单由群主管理。中继仍能看到连接地址、设备间的群组关系和投递时间。协议使用 MLS、混合密钥交换与设备签名，当前组合尚未经过独立安全审计。[群聊操作、部署和安全边界](nyarl/BOARD.md)
+
+## 构建 Android
+
+前置：Rust 目标 `aarch64-linux-android`（`rustup target add aarch64-linux-android`）、Android SDK（`build-tools;35.0.0`、`platforms;android-35`、`platform-tools`）、NDK `28.2.13676358` 和 JDK。
+
+在 `nyarl/` 目录执行：
+
+```text
+python android/build.py --sdk <SDK 路径> --ndk <NDK 路径>
+```
+
+产物是 `target/android/Nyarl-Room-arm64.apk`，4,436,514 字节（约 4.2 MiB），arm64-v8a，含 `libnyarl.so`。安装到设备：
+
+```text
+<SDK>/platform-tools/adb install -r target/android/Nyarl-Room-arm64.apk
+```
+
+Android 侧附件仍走 ≤8 MiB 的单帧路径；8–128 MiB 分块与 >128 MiB 的拉取通道只在桌面端可用。
 
 ## 从源码运行
 

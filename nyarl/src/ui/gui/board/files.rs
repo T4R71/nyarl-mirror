@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
 pub(super) enum Picked {
-    Send(Attachment),
+    /// 只带回路径，不读内容：大小与文件名由界面线程取一次元数据后决定走哪条通道
+    Send(PathBuf),
     Saved,
     Cancel,
 }
@@ -73,9 +74,7 @@ pub(super) fn start(ctx: egui::Context, save: Option<Attachment>, path: Option<P
                     .map_err(|e| format!("保存失败，请选择一个新文件名。{e}"))?;
                 Ok(Picked::Saved)
             } else {
-                Attachment::load(&path)
-                    .map(Picked::Send)
-                    .map_err(|e| e.to_string())
+                Ok(Picked::Send(path))
             }
         })();
         let _ = tx.send(result);

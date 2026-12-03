@@ -2,7 +2,11 @@
 //! an independently shuffled eight-leaf MLS tree whose credentials are throwaway aliases.
 mod cipher;
 mod client;
+mod file;
+mod incoming;
 mod local;
+mod outgoing;
+pub(super) mod pipe;
 #[cfg(not(target_os = "android"))]
 pub(super) mod server;
 
@@ -173,8 +177,9 @@ enum Reply {
 }
 /// 单帧读取分块大小：只发首部不发明文时，占用内存随实际到达的字节增长，不按声明长度预分配。
 const READ_CHUNK: usize = 64 * 1024;
-/// 全局在途字节预算：并发读帧的声明长度合计不超过 32 MiB，防止 64 条连接各按 16 MiB 白占内存。
-const INFLIGHT_BYTES: usize = 32 * 1024 * 1024;
+/// 全局在途字节预算：并发读帧的声明长度合计不超过 64 MiB，防止 64 条连接各按 16 MiB 白占内存。
+/// 128 MiB 大文件按 4 MiB 片进入，32 MiB 只够 8 路并发，放宽到 64 MiB。
+const INFLIGHT_BYTES: usize = 64 * 1024 * 1024;
 static INFLIGHT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(INFLIGHT_BYTES);
 async fn read_json<T: DeserializeOwned>(s: &mut (impl AsyncRead + Unpin)) -> Result<T> {
     let n = s.read_u32().await? as usize;

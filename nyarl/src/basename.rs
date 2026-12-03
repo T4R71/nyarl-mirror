@@ -36,7 +36,7 @@ pub(crate) fn sanitize_download_basename(name: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
-// 归一化（NFKC）本次不做：仓内没有 unicode-normalization 一类依赖（Cargo.toml 只有 unicode-width），
+// 归一化（NFKC）本次不做：仓内没有 unicode-normalization 一类依赖（Cargo.toml 无直接依赖，unicode-width 仅经 codespan-reporting 传递引入），
 // 引入新依赖需改 Cargo.toml/Cargo.lock，超出本片范围；且 NFKC 会把全角/兼容字符改写成另一个文件名，
 // 与本函数“清洗即校验、输出等于输入”（durable/cipher.rs:351、relay/file.rs:301 等调用点）的约定冲突。
 // 本条只拦方向欺骗这个实际攻击面。

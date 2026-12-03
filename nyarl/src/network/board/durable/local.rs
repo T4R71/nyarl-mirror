@@ -21,7 +21,8 @@ pub(crate) fn configure(path: PathBuf, key: [u8; 32]) -> Result<()> {
         .set((path, Zeroizing::new(key)))
         .map_err(|_| "房间存储已初始化".into())
 }
-fn root() -> Result<PathBuf> {
+/// 房间根目录；incoming/ 也挂在它下面（设计 §3.1）。
+pub(super) fn root() -> Result<PathBuf> {
     #[cfg(target_os = "android")]
     {
         Ok(ANDROID.get().ok_or("房间存储尚未解锁")?.0.clone())

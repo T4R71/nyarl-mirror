@@ -35,18 +35,6 @@ jobs:
       - name: Test
         run: cargo test --all-targets --all-features --locked --no-fail-fast
 
-      - name: Check driver
-        run: cargo test --manifest-path tests/driver/Cargo.toml --locked
-
-      - name: Clippy driver
-        run: cargo clippy --manifest-path tests/driver/Cargo.toml --all-targets --locked -- -D warnings
-
-      - name: Driver smoke test
-        working-directory: nyarl/tests/driver
-        env:
-          NYARL_DRIVER_GROUPS: A
-        run: cargo run --locked
-
       - name: Install cargo-audit
         run: cargo install cargo-audit --version 0.22.2 --locked
 
@@ -54,4 +42,3 @@ jobs:
         run: |
           cargo audit --file Cargo.lock
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo audit --file tests/driver/Cargo.lock

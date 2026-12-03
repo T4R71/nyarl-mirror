@@ -6,8 +6,10 @@ use super::{
 };
 use crate::network::board::group::handoff as ctl;
 use crate::network::tls::FingerprintSet;
+use super::super::terminal::{Notice, TransferState};
 use std::{
     collections::{BTreeMap, VecDeque},
+    path::Path,
     sync::Arc,
 };
 use tokio::sync::mpsc;
@@ -275,6 +277,8 @@ struct Chat<'a, F: FnMut(Ev)> {
     last_file: Option<Attachment>,
     /// 缺房间密钥时暂存的用户消息，拿到 op 1 后重试一次（设计 §4.4）
     waiting: Option<Input>,
+    /// 大文件接收目录；打不开时大文件帧一律不确认，会话照常
+    incoming: Option<incoming::Incoming>,
 }
 impl<F: FnMut(Ev)> Chat<'_, F> {
     async fn ack(&mut self) -> Result<()> {
@@ -357,6 +361,30 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
                     };
                     if payload.control() {
                         return self.control(key, payload).await;
+                    }
+                    if payload.name == file::SENTINEL {
+                        // 大文件分块：不进 UI、不落历史，收到即确认（设计 §3.2）
+                        let step = match self.incoming.as_mut() {
+                            Some(inc) => inc.receive(&payload.author, &payload.data[..], now()),
+                            None => incoming::Step {
+                                ack: false,
+                                notices: vec![Notice::Problem("大文件接收目录不可用".into())],
+                            },
+                        };
+                        for notice in step.notices {
+                            self.announce(notice);
+                        }
+                        // 帧已经解开：无论收没收下都要推进本机读状态，否则后续帧解不开
+                        if let Some(epoch) = self.d.epoch.as_mut() {
+                            epoch.commit_read(payload.snapshot);
+                        }
+                        if step.ack {
+                            self.d.ack = Some(key);
+                        } else {
+                            // 不确认但要跳过，否则同一条投递会被反复取到
+                            self.skip = Some(key);
+                        }
+                        return Ok(());
                     }
                     if payload.name.is_empty() {
                         (self.emit)(Ev::Message {
@@ -536,7 +564,7 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
         }
         Ok(())
     }
-    async fn input(&mut self, action: Input) -> Result<bool> {
+    async fn input(&mut self, action: Input, inbox: &mut mpsc::Receiver<Input>) -> Result<bool> {
         let action = match action {
             Input::Displayed(key) => {
                 if self.shown.as_ref().is_some_and(|p| p.key == key) {
@@ -556,6 +584,16 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
             Input::Terminal(s) if s == "/invite" => Input::Invite,
             Input::Terminal(s) if s.starts_with("/file ") => {
                 Input::File(Attachment::load(std::path::Path::new(s[6..].trim()))?)
+            }
+            Input::Terminal(s) if s.starts_with("/send ") => Input::SendFile {
+                path: s[6..].trim().to_owned(),
+            },
+            Input::Terminal(s) if s.starts_with("/incoming") => {
+                match self.incoming.as_ref() {
+                    Some(_) => (self.emit)(Ev::Info("大文件接收目录已就绪".into())),
+                    None => (self.emit)(Ev::Info("大文件接收目录不可用".into())),
+                }
+                return Ok(true);
             }
             Input::Terminal(s) if s.starts_with("/save ") => {
                 self.last_file
@@ -577,7 +615,7 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
                 return Ok(true);
             }
             Input::Terminal(s) if s.starts_with('/') => {
-                (self.emit)(Ev::Info("/invite /file 路径 /save 新路径 /members /kick 设备 /quit 关闭 /leave 退出群组".into()));
+                (self.emit)(Ev::Info("/invite /file 路径(≤8MiB) /send 大文件路径(≤128MiB) /save 新路径 /incoming /members /kick 设备 /quit 关闭 /leave 退出群组".into()));
                 return Ok(true);
             }
             Input::Terminal(s) => Input::Say(s),
@@ -651,10 +689,81 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
                 }
                 (self.emit)(Ev::Info("已提交投递".into()));
             }
+            Input::SendFile { path } => {
+                // 房间内串行，一次一个传输：发送期间主循环不做 Next（设计 §2.6）
+                let mut deferred = std::mem::take(&mut self.deferred);
+                outgoing::send(self, Path::new(&path), file::new_xfer(), inbox, &mut deferred).await;
+                self.deferred = deferred;
+            }
             _ => {}
         }
         Ok(true)
     }
+    /// 传输通知 → 界面事件
+    fn announce(&mut self, notice: Notice) {
+        let event = match notice {
+            Notice::Transfer {
+                xfer_id,
+                name,
+                done,
+                total,
+                state,
+            } => Ev::Info(transfer_text(&xfer_id, &name, done, total, &state)),
+            Notice::Ready {
+                author,
+                name,
+                path,
+                size,
+            } => {
+                let who = author
+                    .as_deref()
+                    .map_or_else(|| "对方".to_owned(), |id| id.chars().take(12).collect());
+                Ev::Info(format!(
+                    "{who} 发来的文件 {name} · {size} 字节\n已存到 {}",
+                    path.display()
+                ))
+            }
+            Notice::Problem(text) => Ev::Problem(text),
+        };
+        (self.emit)(event);
+    }
+}
+
+impl<F: FnMut(Ev)> outgoing::Transport for Chat<'_, F> {
+    fn epoch(&self) -> u64 {
+        self.d.n()
+    }
+    async fn post_frame(&mut self, frame: &[u8]) -> Result<()> {
+        self.commit(file::SENTINEL, frame).await
+    }
+    fn notice(&mut self, notice: Notice) {
+        self.announce(notice);
+    }
+}
+
+/// 进度文案：一条一行；发送期间本机暂停接收（设计 §5.5）。末尾的传输号给用户指认是哪一份
+fn transfer_text(xfer: &[u8; 16], name: &str, done: u64, total: u64, state: &TransferState) -> String {
+    let percent = if total == 0 {
+        100
+    } else {
+        done.saturating_mul(100) / total
+    };
+    let line = match state {
+        TransferState::Hashing => format!("{name}：正在计算校验清单（{done}/{total} 字节）"),
+        TransferState::Queued => format!("{name}：排队等待发送 · {total} 字节"),
+        TransferState::Sending => {
+            format!("{name}：已发送 {percent}%（{done}/{total} 字节），发送期间暂停接收")
+        }
+        TransferState::Awaiting => format!("{name}：全部片已投递，等待对方收全"),
+        TransferState::Receiving => format!("{name}：已接收 {percent}%（{done}/{total} 字节）"),
+        TransferState::Complete => format!("{name}：传输完成"),
+        TransferState::Incomplete => format!("{name}：未收全（{done}/{total} 字节），等待补发"),
+        TransferState::Cancelled => {
+            format!("{name}：已停止发送；已投的片留在中继，等过期或对方确认释放")
+        }
+        TransferState::Denied(text) => format!("{name}：传输中止——{text}"),
+    };
+    format!("{line} · 传输 {}", hex::encode(&xfer[..4]))
 }
 pub(in crate::network::board) async fn session(
     args: &[String],
@@ -715,6 +824,13 @@ pub(in crate::network::board) async fn session(
     } else {
         emit(Ev::Info("正在加入房间…".into()))
     }
+    let incoming = match incoming::Incoming::open() {
+        Ok(inc) => Some(inc),
+        Err(e) => {
+            emit(Ev::Problem(format!("大文件接收目录不可用：{e}")));
+            None
+        }
+    };
     let mut c = Chat {
         d,
         store,
@@ -724,11 +840,21 @@ pub(in crate::network::board) async fn session(
         deferred: VecDeque::new(),
         last_file: None,
         waiting: None,
+        incoming,
     };
     // 房主在会话开始时补发一次本代的 op 1（幂等，设计 §4.4）
     c.announce_room_key().await;
     let mut backoff = 1;
     loop {
+        // 太久没有新片的传输报「未收全」，数据保留等补发（设计 §3.2）
+        let stale = c
+            .incoming
+            .as_mut()
+            .map(|inc| inc.sweep(now()))
+            .unwrap_or_default();
+        for notice in stale {
+            c.announce(notice);
+        }
         let e = if c.d.ack.is_some() {
             Event::Ack(c.ack().await)
         } else if c.shown.is_some() {
@@ -744,7 +870,7 @@ pub(in crate::network::board) async fn session(
         };
         match e {
             Event::Input(None) => return Ok(()),
-            Event::Input(Some(a)) => match c.input(a).await {
+            Event::Input(Some(a)) => match c.input(a, &mut input).await {
                 Ok(true) => {}
                 Ok(false) => return Ok(()),
                 Err(e) => {
