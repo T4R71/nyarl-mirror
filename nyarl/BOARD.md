@@ -48,6 +48,18 @@ nyarl group open ROOM_ID
 
 安卓客户端支持 Android 9 及以上 arm64，使用前台直连。构建需要仓库指定的 Rust 工具链、Android arm64 目标、Python、JDK、Android SDK Platform 35、Build Tools 35.0.0 和 NDK 28.2.13676358。产物是 arm64-v8a 的 `target/android/Nyarl-Room-arm64.apk`（含 `libnyarl.so`，4,436,514 字节）。附件能力以桌面端为准：≤8 MiB 直传、8–128 MiB 分块经中继、>128 MiB 暂不支持；Android 客户端目前只支持 ≤8 MiB 的附件。
 
+### adb 调试通道
+
+加 `--debug` 会在同一个 `python android/build.py` 里多出一个可调试包 `target/android/Nyarl-Room-arm64-debug.apk`（清单注入 `android:debuggable="true"`），默认产物仍是发布包，两者互不覆盖。安装 `adb -s <序列号> install -r target/android/Nyarl-Room-arm64-debug.apk`，打开界面后用广播驱动（`{"op":"create"|"join"|"invite"|"say"|"offer"|"pull"|"drop"|"leave"|"quit"|"rooms"}`，建房时 `pin` 填中继打印的 TLS 指纹，建房后需再发 `invite` 才拿到邀请码）：
+
+```text
+adb shell am broadcast -a org.nyarl.room.DEBUG --es cmd '{"op":"create","address":"192.168.1.165:19092","pin":"<TLS 指纹>"}'
+adb shell am broadcast -a org.nyarl.room.DEBUG --es cmd '{"op":"say","text":"hi"}'
+adb logcat -s NyarlEvent:V
+```
+
+每个 `Bridge.Sink` 事件与每条命令结果都以 `EV {json}` 打到 logcat 的 `NyarlEvent`，命令错误另打 `NyarlDebug`。只有 debuggable 构建响应广播（receiver 先查 `FLAG_DEBUGGABLE`，发布包不响应）；应用目标 SDK 35，清单里的 receiver 收不到隐式广播，界面在前台时另注册了一份运行时 receiver，界面关闭后可用 `-p org.nyarl.room` 定向投递。`offer` 的路径要在应用能读到的位置，实测 `/sdcard/Android/data/org.nyarl.room/files/` 不可读（应用无外部存储权限），私有目录 `/data/user/0/org.nyarl.room/files/` 可用。
+
 ```text
 rustup target add aarch64-linux-android
 python android/build.py --sdk <SDK目录>

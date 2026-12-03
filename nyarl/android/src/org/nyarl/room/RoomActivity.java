@@ -9,6 +9,7 @@ import android.net.Uri;
 import android.os.*;
 import android.provider.OpenableColumns;
 import android.text.InputFilter;
+import android.util.Log;
 import android.view.*;
 import android.view.inputmethod.EditorInfo;
 import android.widget.*;
@@ -18,6 +19,8 @@ import java.util.*;
 import java.util.concurrent.*;
 
 public final class RoomActivity extends Activity {
+    static volatile RoomActivity CURRENT;
+    private BroadcastReceiver debugReceiver;
     private static final int INK=0xff172e29, GREEN=0xff155e50, MUTED=0xff526b64, PAPER=0xfff6f8f5, WHITE=0xffffffff, LINE=0xffd9e3dd;
     private static final int FILE_LIMIT=8*1024*1024, OPEN_FILE=10, SAVE_FILE=11;
     private static final long SEED_LIMIT=8L*1024*1024*1024;
@@ -58,6 +61,12 @@ public final class RoomActivity extends Activity {
     }
     @Override public void onCreate(Bundle state) {
         super.onCreate(null);
+        CURRENT=this;
+        // 应用目标 SDK 35，清单里的 receiver 收不到隐式广播；界面在时另注册一份，adb 的 -a 广播就能到达。
+        debugReceiver=new DebugBridge();
+        IntentFilter debugFilter=new IntentFilter("org.nyarl.room.DEBUG");
+        if(Build.VERSION.SDK_INT>=33)registerReceiver(debugReceiver,debugFilter,Context.RECEIVER_EXPORTED);
+        else registerReceiver(debugReceiver,debugFilter);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         getWindow().setStatusBarColor(PAPER); getWindow().setNavigationBarColor(PAPER);
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
@@ -142,16 +151,20 @@ public final class RoomActivity extends Activity {
         new AlertDialog.Builder(this).setTitle("创建房间").setView(form).setNegativeButton("取消",null)
             .setPositiveButton("创建",(d,w)->{address=host.getText().toString().trim();pin=key.getText().toString().trim();start("create",address,pin);}).show();
     }
-    private void start(String mode,String value,String key){
-        long id=Bridge.open();if(id==0){hint("上一次连接正在结束，请稍后再试");return;}
+    private boolean start(String mode,String value,String key){
+        long id=Bridge.open();if(id==0){hint("上一次连接正在结束，请稍后再试");return false;}
         session=id;owner=mode.equals("create");joined=false;chat();
         new Thread(()->{
-            String failure=Bridge.run(id,mode,value,key,(json,bytes)->runOnUiThread(()->{
-                if(session!=id)return;
-                try {apply(new JSONArray(json),bytes);} catch(JSONException e){leave("收到的房间信息无效");}
-            }));
+            String failure=Bridge.run(id,mode,value,key,(json,bytes)->{
+                Log.i("NyarlEvent","EV "+json);
+                runOnUiThread(()->{
+                    if(session!=id)return;
+                    try {apply(new JSONArray(json),bytes);} catch(JSONException e){leave("收到的房间信息无效");}
+                });
+            });
             runOnUiThread(()->{if(session==id)leave(failure==null||failure.isEmpty()?"会话已结束":failure);});
         },"room-connection").start();
+        return true;
     }
     private void chat(){
         layout();LinearLayout bar=new LinearLayout(this);bar.setGravity(Gravity.CENTER_VERTICAL);root.addView(bar);
@@ -395,7 +408,7 @@ public final class RoomActivity extends Activity {
         }));
     }
     @Override public void onWindowFocusChanged(boolean focus){super.onWindowFocusChanged(focus);if(focus)checkDisplay();else {displayGeneration++;checkingDisplay=false;}}
-    @Override protected void onResume(){super.onResume();resumed=true;checkDisplay();}
+    @Override protected void onResume(){super.onResume();CURRENT=this;resumed=true;checkDisplay();}
     @Override protected void onPause(){resumed=false;displayGeneration++;checkingDisplay=false;super.onPause();}
     private void confirmLeave(){
         AlertDialog.Builder b=new AlertDialog.Builder(this).setTitle("关闭聊天？")
@@ -416,5 +429,10 @@ public final class RoomActivity extends Activity {
     private void leave(String why){reset();home(why);}
     @Override public void onBackPressed(){if(session!=0)confirmLeave();else super.onBackPressed();}
     @Override protected void onSaveInstanceState(Bundle b){/* Session and drafts live in memory only. */}
-    @Override protected void onDestroy(){reset();files.shutdownNow();super.onDestroy();}
+    // adb 调试入口：DebugBridge 调用，发布包里不可达。
+    boolean debugCreate(String host,String key){address=host;pin=key;return start("create",address,pin);}
+    boolean debugJoin(String invite){return start("join",invite,"");}
+    boolean debugSend(int kind,String text){return send(kind,text,null);}
+    void debugQuit(){leave("聊天已关闭");}
+    @Override protected void onDestroy(){if(CURRENT==this)CURRENT=null;if(debugReceiver!=null)unregisterReceiver(debugReceiver);reset();files.shutdownNow();super.onDestroy();}
 }

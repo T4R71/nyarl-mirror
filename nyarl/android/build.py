@@ -28,6 +28,7 @@ def main():
     parser.add_argument("--ndk", default=os.getenv("ANDROID_NDK_HOME"))
     parser.add_argument("--test-apk", action="store_true", help="Also build the device interoperability test")
     parser.add_argument("--parallel-install", action="store_true", help="Build a separately installed LAN test app without interrupting the normal app")
+    parser.add_argument("--debug", action="store_true", help="Also build a debuggable APK for the adb debug channel (Nyarl-Room-arm64-debug.apk)")
     args = parser.parse_args()
     if not args.sdk:
         parser.error("set ANDROID_HOME or pass --sdk")
@@ -110,6 +111,11 @@ def main():
                 .replace('org.nyarl.room.interop"', 'org.nyarl.room.lan.interop"')
                 .replace('android:targetPackage="org.nyarl.room"', 'android:targetPackage="org.nyarl.room.lan"'),encoding="utf8")
         main_jar = package("Nyarl-Room-arm64"+suffix,manifest,APP/"src",app=True)
+        if args.debug:
+            debug_manifest = stage/"app-manifest-debug.xml"
+            debug_manifest.write_text(manifest.read_text(encoding="utf8")
+                .replace("<application ","<application android:debuggable=\"true\" ",1),encoding="utf8")
+            package("Nyarl-Room-arm64"+suffix+"-debug",debug_manifest,APP/"src",app=True)
         if args.test_apk:
             package("Room-Interop-Test"+suffix,test_manifest,APP/"test/src",classpath=main_jar)
 

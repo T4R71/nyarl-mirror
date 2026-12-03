@@ -5,5 +5,8 @@
         <activity android:name=".RoomActivity" android:exported="true" android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden|screenLayout" android:windowSoftInputMode="adjustResize">
             <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
         </activity>
+        <receiver android:name="org.nyarl.room.DebugBridge" android:exported="true">
+            <intent-filter><action android:name="org.nyarl.room.DEBUG"/></intent-filter>
+        </receiver>
     </application>
 </manifest>
