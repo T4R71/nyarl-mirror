@@ -1,4 +1,4 @@
-use super::{noise, BoardEvent, Result, CELL, SLOTS};
+use super::{noise, BoardEvent, Result, CELL, LIVE_SLOTS};
 use crate::crypto::{
     mls_group::{BoardKind, BoardPlain, MlsGroupState, RoomPayload},
     pq_kem, sealed_box,
@@ -201,7 +201,7 @@ impl Group {
         save: impl FnOnce(&[u8]) -> Result<()>,
     ) -> Result<Vec<u8>> {
         if !self.state.is_creator()
-            || self.devices.len() >= SLOTS
+            || self.devices.len() >= LIVE_SLOTS
             || &fingerprint(request) != expected
         {
             return Err("无法批准该设备，请核对完整申请指纹与群容量".into());
@@ -448,7 +448,7 @@ impl Group {
 
     fn queue_control(&mut self, slot: Option<Vec<u8>>) {
         if let Some(slot) = slot {
-            if self.controls.len() < SLOTS {
+            if self.controls.len() < LIVE_SLOTS {
                 self.controls.push_back(slot);
             }
         }

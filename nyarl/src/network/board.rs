@@ -33,7 +33,7 @@ mod terminal;
 pub(crate) use group::MAX_TEXT;
 #[cfg(not(target_os = "android"))]
 pub use terminal::run_client;
-pub(crate) use terminal::{run_session, BoardEvent, BoardInput};
+pub(crate) use terminal::{run_session, BoardEvent, BoardInput, WaitEntry};
 
 use crate::network::{
     endpoint::{parse_host_port, AsyncStream},
@@ -62,7 +62,23 @@ use durable::pipe::relay::{Limits as PipeLimits, Registry as PipeRegistry};
 use tokio::sync::{broadcast, Semaphore};
 
 const CELL: usize = 32768;
-const SLOTS: usize = 8;
+/// 持久群（NYB3）的成员上限，也就是每次轮换建出的 MLS 树叶子数。
+///
+/// 产品口径 8–32 人（`scratch/next/product-decisions.md`）。树按上限建满、叶子打乱，
+/// 因此树规模不随真实人数变化，旁观者推不出群里有几个人；代价是每代快照与每人一份的
+/// 轮换包都按 32 片算（实测数字见 `durable/capacity.rs`）。
+///
+/// 不能再往上调的两个硬约束：`durable/server/state.rs` 的等待位图是 `u32`（32 位，
+/// 一位一位成员），以及轮换命令要装进单帧 `MAX_WIRE` 的预算。
+pub(crate) const MAX_MEMBERS: usize = 32;
+/// 旧版临时群（NYB1/NYB2，命令行 `create-live` / `join-live-code`）的成员上限。
+///
+/// 与持久群无关，也不随产品容量上调：这条通道一次成员变更要把每位成员的 ML-KEM 封装
+/// 塞进同一个 32 KiB 的 cell，30 份封装（约 48 KiB）装不下；它已不由 GUI 创建，
+/// 只剩显式的旧命令入口（见 `BOARD.md`「旧版临时群」）。
+pub(crate) const LIVE_SLOTS: usize = 8;
+/// 中继同时接受的 live 发布连接数（NYB2 广播通道）。与房间人数无关，是连接级配额。
+const LIVE_PUBLISH_SLOTS: usize = 8;
 #[cfg(not(target_os = "android"))]
 const PUBLICATION_GAP: Duration = Duration::from_millis(125);
 const LIMIT: Duration = Duration::from_secs(30);
@@ -159,7 +175,7 @@ async fn serve_on(
     // 管道连接单列池，避免大文件把 128 个 accept 许可全吃掉。
     let capacity = Arc::new(Semaphore::new(128));
     let pipe_capacity = Arc::new(Semaphore::new(64));
-    let live_capacity = Arc::new(Semaphore::new(SLOTS));
+    let live_capacity = Arc::new(Semaphore::new(LIVE_PUBLISH_SLOTS));
     // NYB4 的配对表与记账全进程一份，随事件循环活到底。
     let registry = Arc::new(PipeRegistry::new(PipeLimits::default()));
     let mut cleanup = tokio::time::interval(Duration::from_secs(15));
@@ -536,7 +552,7 @@ mod tests {
         ));
         let relay = RelayEndpoint::parse(&address).unwrap();
         let mut silent = Vec::new();
-        for _ in 0..SLOTS + 2 {
+        for _ in 0..LIVE_PUBLISH_SLOTS + 2 {
             silent.push(relay.connect(pins).await.unwrap());
         }
         let mut publisher = relay.connect(pins).await.unwrap();
@@ -569,7 +585,7 @@ mod tests {
         ));
         let relay = RelayEndpoint::parse(&address).unwrap();
         let mut publishers = Vec::new();
-        for _ in 0..SLOTS {
+        for _ in 0..LIVE_PUBLISH_SLOTS {
             let mut stream = relay.connect(pins).await.unwrap();
             let cell = noise(CELL);
             write_frame(&mut stream, &cell).await.unwrap();

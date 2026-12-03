@@ -94,12 +94,7 @@ pub(super) fn touch(room: &mut Room, who: &Id) {
     }
 }
 
-/// 状态落盘之后推进 `owner_seen` 的节流水位（`owner_flush` 不序列化，只决定下一轮是否要写盘）。
-pub(super) fn flushed(hub: &Hub, room: &Id, seen: u64) {
-    if let Some(stored) = hub.rooms.lock().get_mut(room) {
-        stored.room.owner_flush = stored.room.owner_flush.max(seen);
-    }
-}
+/// 状态落盘之后推进 `owner_seen` 的节流水位。
 
 /// 写入一份墓碑：`atomic` 保证读者看到的永远是完整文件。
 pub(super) fn write(root: &Path, tomb: &Tombstone) -> Result<()> {
@@ -163,11 +158,19 @@ pub(super) fn stale(tombs: &mut BTreeMap<Id, Tombstone>, t: u64) -> Vec<Id> {
     gone
 }
 
-/// 删掉一个房间的整份目录：`state` 与所有内容寻址的 blob。目录已经不在也算成功（幂等）。
+/// 删掉一个房间的整份目录：`state.json`、日志卷、迁移保留下来的 `state.v6`、以及所有内容寻址
+/// 的 blob。目录已经不在也算成功（幂等）。
+///
+/// 解散/回收是「数据必须销毁」的路径，所以连迁移留下的 `state.v6` 一起删——裁定 §4 的「只改名
+/// 不删」是迁移期与日常运行的降级保障，不是销毁时也留一份。
 pub(super) fn erase(dir: &Path) -> Result<()> {
-    let _ = fs::remove_file(dir.join("state"));
     if dir.is_dir() {
-        clean_files(dir, &BTreeSet::new())?;
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file() {
+                fs::remove_file(entry.path())?;
+            }
+        }
     }
     let _ = fs::remove_dir(dir);
     Ok(())

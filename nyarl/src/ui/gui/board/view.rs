@@ -1,3 +1,4 @@
+use super::approval::{JoinPhase, AWAITING};
 use super::{BoardWindow, Page};
 use egui::{vec2, Align, Button, Color32 as C, Frame, Layout, Margin, Rect, RichText, Stroke, Ui};
 use std::time::Instant;
@@ -5,11 +6,11 @@ use std::time::Instant;
 pub(super) const INK: C = C::from_rgb(37, 39, 55);
 pub(super) const MUTED: C = C::from_rgb(92, 96, 118);
 pub(super) const PAPER: C = C::from_rgb(247, 247, 252);
-const EDGE: C = C::from_rgb(222, 222, 235);
+pub(super) const EDGE: C = C::from_rgb(222, 222, 235);
 const ACCENT: C = C::from_rgb(86, 73, 182);
-const SOFT: C = C::from_rgb(234, 230, 253);
+pub(super) const SOFT: C = C::from_rgb(234, 230, 253);
 const DARK: C = C::from_rgb(41, 40, 67);
-const WHITE: C = C::WHITE;
+pub(super) const WHITE: C = C::WHITE;
 /// 加入页的定性：信封只是编码，谁都能自造一个自洽的邀请码，没有可核验的签名。
 const INVITE_WARNING: &str = "邀请码可以被伪造，只加入你信任的人发来的邀请码。";
 
@@ -99,12 +100,22 @@ impl BoardWindow {
         ui.visuals_mut().clone_from(&egui::Visuals::light());
         ui.visuals_mut().override_text_color = Some(INK);
         ui.spacing_mut().item_spacing = vec2(8., 8.);
+        // 加入申请的两条终局页面先于首页判断：会话结束时 session 已经是 None，
+        // 但用户要看到「房主未批准」或「房间已解散」，不能直接回落地页。
+        if self.join == JoinPhase::Rejected {
+            self.rejected_page(ui);
+            return;
+        }
+        if self.join == JoinPhase::Dissolved {
+            self.dissolved_page(ui);
+            return;
+        }
         let ready = self.room.connected && !self.room.pending;
         let wide = ready && ui.available_width() >= 750.;
         if wide {
             self.rail(ui);
         }
-        if self.session.is_none() {
+        if self.session.is_none() && self.room.dissolved.is_none() {
             self.landing(ui);
             return;
         }
@@ -177,7 +188,9 @@ impl BoardWindow {
         egui::CentralPanel::default()
             .frame(surface(PAPER, 20, 14))
             .show(ui, |ui| {
-                if !self.room.connected {
+                if self.join == JoinPhase::Awaiting || self.room.pending {
+                    self.pending(ui);
+                } else if !self.room.connected {
                     ui.vertical_centered(|ui| {
                         ui.add_space(46.);
                         ui.spinner();
@@ -186,9 +199,11 @@ impl BoardWindow {
                             self.leave();
                         }
                     });
-                } else if self.room.pending {
-                    self.pending(ui);
                 } else if chat {
+                    if let Some(notice) = self.room.dissolved.clone() {
+                        self.dissolved_banner(ui, &notice);
+                    }
+                    self.approvals(ui);
                     self.conversation(ui);
                 } else {
                     egui::ScrollArea::vertical().show(ui, |ui| self.people(ui));
@@ -435,29 +450,33 @@ impl BoardWindow {
                         }
                     });
                 }
-                ui.horizontal(|ui| {
-                    if button(ui, "文件", false, self.room.file_task.is_none(), 50.) {
-                        self.pick(ui.ctx().clone(), None);
-                    }
-                    let field_width = (ui.available_width() - 83.).max(45.);
-                    let field = ui.add_sized(
-                        [field_width, 40.],
-                        egui::TextEdit::singleline(&mut self.room.draft)
-                            .font(egui::FontId::proportional(15.))
-                            .align(egui::Align2::LEFT_CENTER)
-                            .frame(
-                                surface(PAPER, 12, 6)
-                                    .corner_radius(11)
-                                    .stroke(Stroke::new(1., EDGE)),
-                            )
-                            .hint_text("写消息…"),
-                    );
-                    let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let clicked = button(ui, "发送", true, !self.room.draft.trim().is_empty(), 72.);
-                    if enter || clicked {
-                        self.send();
-                        field.request_focus();
-                    }
+                ui.add_enabled_ui(self.room.dissolved.is_none(), |ui| {
+                    ui.horizontal(|ui| {
+                        if button(ui, "文件", false, self.room.file_task.is_none(), 50.) {
+                            self.pick(ui.ctx().clone(), None);
+                        }
+                        let field_width = (ui.available_width() - 83.).max(45.);
+                        let field = ui.add_sized(
+                            [field_width, 40.],
+                            egui::TextEdit::singleline(&mut self.room.draft)
+                                .font(egui::FontId::proportional(15.))
+                                .align(egui::Align2::LEFT_CENTER)
+                                .frame(
+                                    surface(PAPER, 12, 6)
+                                        .corner_radius(11)
+                                        .stroke(Stroke::new(1., EDGE)),
+                                )
+                                .hint_text("写消息…"),
+                        );
+                        let enter =
+                            field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let clicked =
+                            button(ui, "发送", true, !self.room.draft.trim().is_empty(), 72.);
+                        if enter || clicked {
+                            self.send();
+                            field.request_focus();
+                        }
+                    });
                 });
             });
     }
@@ -481,6 +500,7 @@ impl BoardWindow {
                 );
                 if self.room.members.len() == 1
                     && self.room.owner
+                    && self.room.dissolved.is_none()
                     && button(ui, "复制邀请码", false, !self.room.issuing, 120.)
                 {
                     self.issue();
@@ -583,13 +603,25 @@ impl BoardWindow {
         }
     }
     fn pending(&mut self, ui: &mut Ui) {
+        let awaiting = self.join == JoinPhase::Awaiting;
         ui.vertical_centered(|ui| {
             ui.add_space(36.);
             mark(ui, 54., false);
             ui.spinner();
-            ui.label(label("正在用邀请码加入房间…", 19., INK));
-            if ui.link("取消加入").clicked() {
-                self.leave();
+            if awaiting {
+                ui.label(label(AWAITING, 19., INK).strong());
+                if !self.status.is_empty() {
+                    ui.label(label(&self.status, 12., MUTED));
+                }
+                // 取消只关掉本机会话；中继上的申请随邀请码到期作废（协议没有撤回入口）。
+                if button(ui, "取消", false, true, 96.) {
+                    self.leave();
+                }
+            } else {
+                ui.label(label("正在用邀请码加入房间…", 19., INK));
+                if ui.link("取消加入").clicked() {
+                    self.leave();
+                }
             }
         });
     }
@@ -683,7 +715,8 @@ impl BoardWindow {
                         ui,
                         "复制邀请码",
                         true,
-                        !self.room.issuing && self.room.members.len() < 8,
+                        !self.room.issuing
+                            && self.room.members.len() < crate::network::board::MAX_MEMBERS,
                         130.,
                     ) {
                         self.issue();
@@ -705,6 +738,9 @@ impl BoardWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::network::board::{BoardInput, WaitEntry};
+    use std::sync::mpsc::sync_channel;
+    use tokio::sync::{mpsc, oneshot};
 
     /// 收一帧里画出来的全部文本（含嵌套图元），用来断言某句话真的上了界面。
     fn painted(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
@@ -788,6 +824,142 @@ mod tests {
         assert!(
             !texts.iter().any(|text| text == INVITE_WARNING),
             "首页不该出现伪造提示，画出的文本是 {texts:?}"
+        );
+    }
+
+    fn live_session() -> (super::super::Session, mpsc::Receiver<BoardInput>) {
+        let (input, rx) = mpsc::channel(8);
+        let (cancel, _stop) = oneshot::channel();
+        (
+            super::super::Session {
+                input,
+                cancel,
+                output: sync_channel(1).1,
+            },
+            rx,
+        )
+    }
+
+    fn waiting(who: &str) -> WaitEntry {
+        WaitEntry {
+            who: who.into(),
+            short: who[..8].into(),
+            claimed_at: 1_700_000_000,
+            expires_at: 1_700_003_600,
+            old: false,
+        }
+    }
+
+    /// 房主侧：短码、申请时间、等待时长，以及两个按钮都真的画出来。
+    #[test]
+    fn owner_pending_rows_paint_code_time_wait_and_both_buttons() {
+        let (session, _rx) = live_session();
+        let mut view = BoardWindow {
+            session: Some(session),
+            ..BoardWindow::default()
+        };
+        view.room.connected = true;
+        view.room.persistent = true;
+        view.room.owner = true;
+        view.room.page = Page::Chat;
+        view.room.waiting = vec![waiting(&"a".repeat(64))];
+        let texts = frame_texts(&mut view);
+        for needle in ["待批申请", "aaaaaaaa", "批准", "拒绝"] {
+            assert!(
+                texts.iter().any(|text| text == needle),
+                "没有画出「{needle}」，画出的文本是 {texts:?}"
+            );
+        }
+        assert!(
+            texts.iter().any(|text| text.contains("申请于")),
+            "没有申请时间，画出的文本是 {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("已等待")),
+            "没有等待时长，画出的文本是 {texts:?}"
+        );
+    }
+
+    /// 没有申请时不占空间：标题都不出现。
+    #[test]
+    fn empty_pending_queue_paints_no_block() {
+        let (session, _rx) = live_session();
+        let mut view = BoardWindow {
+            session: Some(session),
+            ..BoardWindow::default()
+        };
+        view.room.connected = true;
+        view.room.persistent = true;
+        view.room.owner = true;
+        view.room.page = Page::Chat;
+        let texts = frame_texts(&mut view);
+        assert!(
+            !texts.iter().any(|text| text == "待批申请"),
+            "空队列不该画区块，画出的文本是 {texts:?}"
+        );
+    }
+
+    /// 加入方：提交后显示等待文案与「取消」。
+    #[test]
+    fn awaiting_join_paints_the_submitted_copy_and_cancel() {
+        let (session, _rx) = live_session();
+        let mut view = BoardWindow {
+            session: Some(session),
+            join: JoinPhase::Awaiting,
+            ..BoardWindow::default()
+        };
+        let texts = frame_texts(&mut view);
+        assert!(
+            texts.iter().any(|text| text == AWAITING),
+            "没有画出等待文案，画出的文本是 {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "取消"),
+            "没有画出取消按钮，画出的文本是 {texts:?}"
+        );
+    }
+
+    /// 被拒/超时：显示重新索取邀请码的整句。
+    #[test]
+    fn rejected_join_paints_the_retry_sentence() {
+        let mut view = BoardWindow {
+            join: JoinPhase::Rejected,
+            ..BoardWindow::default()
+        };
+        let texts = frame_texts(&mut view);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "房主未批准，请重新索取邀请码"),
+            "没有画出被拒文案，画出的文本是 {texts:?}"
+        );
+    }
+
+    /// 解散：横幅显示需求原文，且不再回落地页。
+    #[test]
+    fn dissolved_room_paints_the_banner_instead_of_the_landing_page() {
+        let mut view = BoardWindow::default();
+        view.room.connected = true;
+        view.room.persistent = true;
+        view.room.owner = true;
+        view.room.dissolved = Some(super::super::approval::Dissolved {
+            title: "房间已解散：房主长期未上线".into(),
+            detail: "（本机副本已删除）".into(),
+        });
+        let texts = frame_texts(&mut view);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "房间已解散：房主长期未上线"),
+            "没有画出解散文案，画出的文本是 {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "（本机副本已删除）"),
+            "没有画出本机清除说明，画出的文本是 {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text == "创建房间"),
+            "解散后不该回落地页，画出的文本是 {texts:?}"
         );
     }
 }

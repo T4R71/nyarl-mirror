@@ -8,7 +8,26 @@
 //! 3. 预算：单房 [`B_CONTROL`]，全局 control 不超过 `total / 4`（[`over_cap`]）。
 
 use super::*;
-use crate::network::board::SLOTS;
+use crate::network::board::MAX_MEMBERS;
+
+/// 队列字节：普通投递与 control 包都算。
+fn queue_bytes(r: &Room) -> u64 {
+    r.queue.iter().map(|i| i.bytes as u64).sum()
+}
+
+/// 待批 claim 占的字节：申请正文也吃磁盘，不能不计入用量。
+pub(super) fn claim_bytes(r: &Room) -> u64 {
+    r.tickets
+        .values()
+        .filter_map(|k| k.claim.as_ref())
+        .map(|(_, request)| request.len() as u64)
+        .sum()
+}
+
+/// 整房用量：队列 + 待批 claim。全局配额与单房上限都按这个数记。
+pub(super) fn room_bytes(r: &Room) -> u64 {
+    queue_bytes(r) + claim_bytes(r)
+}
 
 /// control 包（每次轮换给每位成员各一条的成员更新包）的寿命宽限：密钥侧的窗口是
 /// `retention + CONTROL_GRACE`。只作用在密钥侧，不延长任何消息的可读窗口；代价是前向保密
@@ -23,28 +42,32 @@ pub(super) fn catchup_ttl(retention: u64) -> u64 {
     retention.saturating_add(CONTROL_GRACE)
 }
 
-/// 一个成员最多保留多少代待发的 control 包：超出时从最老的那端按代淘汰。按实测单包 216 KiB
-/// （见 [`PACKET_BYTES`]），64 代 × 8 人会到 108 MiB，超出单房预算份额（`MAX_ROOM_BYTES / 8`
-/// = 64 MiB），所以按裁定 §2 取 32：32 代 × 8 人 ≈ 54 MiB，单房预算还留得下。单房 control
-/// 条数因此钉在 `32 × SLOTS`。
+/// 一个成员最多保留多少代待发的 control 包：超出时从最老的那端按代淘汰。这个数是「每人
+/// 最多几代」的硬界；真正先撞上的通常是下面的字节预算（`B_CONTROL`），32 人房里只装得下
+/// 约 8 代（见 [`PACKET_BYTES`] 的算术）。
 pub(super) const MAX_CATCHUP_GENERATIONS: usize = 32;
 
 /// 预算淘汰的保守下限：年龄不到 10 分钟的组不因预算被丢，免得把「正上线、还没来得及拉」的
 /// 成员当代连同该代消息一起摘掉（设计 §4.1）。
 const EVICT_MIN_AGE: u64 = 600;
 
-/// 预算公式里的单包字节 `P`（设计 §4.3）：第 0 步实测——2 人房 186–189 KiB，8 人组最大
-/// 216,368 B（`Epoch.mls` 随人数涨），取 224 KiB 留余量。传输硬顶（2 MiB）是异常，不算进
-/// 容量。
-const PACKET_BYTES: u64 = 224 * 1024;
+/// 预算公式里的单包字节 `P`：第 0 步实测 2 人房 186–189 KiB、8 人组最大 216,368 B；
+/// 32 人房一轮实测 470,619–506,360 B（`durable/capacity.rs` 打印，树按上限建满，包体随
+/// 人数按树规模涨）。取 512 KiB 覆盖 32 人并留一点余量；传输硬顶（2 MiB）是异常，不算进容量。
+const PACKET_BYTES: u64 = 512 * 1024;
 
-/// 单房 control 字节预算 `B_control`：`min(MAX_ROOM_BYTES / 8, 32 × SLOTS × P)`，且不低于
-/// 「至少放得下 8 代」的 `8 × SLOTS × P`——低于它就等于正常换钥也要触发淘汰。
-/// 按 8 人、224 KiB 代入 = 56 MiB（份额 64 MiB 之内）。
+/// 单房 control 字节预算 `B_control`：`min(MAX_ROOM_BYTES / 8, 32 × MAX_MEMBERS × P)`，
+/// 且不低于「至少放得下 8 代」的 `8 × MAX_MEMBERS × P`——低于它就等于正常换钥也要触发淘汰。
+///
+/// 代入 32 人、512 KiB：窗口 32 代 = 512 MiB、份额 `MAX_ROOM_BYTES / 8` = 64 MiB、下限
+/// 8 代 = 128 MiB，取 `min(512, 64) = 64` 又被打到下限，最终 **128 MiB**。也就是说满员房
+/// 的补读窗口由字节预算决定，约 `128 MiB / (32 × 480 KiB) ≈ 8` 代，而不是 32 代。
+/// 这是「一个成员变更给每位成员各留一份包」的必然结果：包体随树规模涨，人数翻了 4 倍，
+/// 控制面就翻了 16 倍。要更大的窗口只能改包体（协议改动），不能只调这个常数。
 pub(super) const B_CONTROL: u64 = {
-    let window = MAX_CATCHUP_GENERATIONS as u64 * SLOTS as u64 * PACKET_BYTES;
+    let window = MAX_CATCHUP_GENERATIONS as u64 * MAX_MEMBERS as u64 * PACKET_BYTES;
     let share = MAX_ROOM_BYTES as u64 / 8;
-    let floor = 8 * SLOTS as u64 * PACKET_BYTES;
+    let floor = 8 * MAX_MEMBERS as u64 * PACKET_BYTES;
     let budget = if window < share { window } else { share };
     if budget < floor {
         floor

@@ -1,7 +1,9 @@
 use super::*;
 
+mod capacity;
 mod catchup;
 mod dissolve;
+mod journal;
 mod pending;
 
 fn request(room: &str, who: &str, cmd: Command) -> Request {
@@ -205,6 +207,7 @@ fn create_quota_limits_one_creator_to_eight_rooms() {
                     room,
                     signal: watch::channel(0).0,
                     io: Arc::new(Mutex::new(())),
+                    journal: Journal::memory(),
                 },
             );
         }
@@ -576,14 +579,14 @@ fn the_retention_sweep_is_idempotent_across_a_restart() {
     hub.sweep().unwrap();
     let at = root.join(&room);
     let first = listing(&at);
-    let state = fs::read(at.join("state")).unwrap();
+    let state = fs::read(at.join(state::META)).unwrap();
     assert!(!at.join(&old).exists() && at.join(&fresh).exists());
     drop(hub);
     // 重启：装载末尾自带一轮 sweep，到期的那条不能复活，也不能多删。
     let hub = Hub::open(root.clone()).unwrap();
     assert_eq!(listing(&at), first, "重启后的 sweep 不该再删任何东西");
     assert_eq!(
-        fs::read(at.join("state")).unwrap(),
+        fs::read(at.join(state::META)).unwrap(),
         state,
         "状态文件也不该被改写"
     );

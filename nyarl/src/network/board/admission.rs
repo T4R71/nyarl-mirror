@@ -1,7 +1,7 @@
 //! A bearer invite authorizes one device. Only the owner retains unredeemed tickets.
 use super::{
     group::{fingerprint, Group},
-    RelayEndpoint, Result, CELL, SLOTS,
+    RelayEndpoint, Result, CELL, LIVE_SLOTS,
 };
 use crate::{crypto::sealed_box, network::tls::FingerprintSet};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -155,11 +155,11 @@ impl Admission {
         }
     }
     pub fn issue(&mut self, group: &Group, address: &str, pin: &str) -> Result<String> {
-        if !group.is_owner() || group.members().len() >= SLOTS {
+        if !group.is_owner() || group.members().len() >= LIVE_SLOTS {
             return Err("群已满或没有邀请权限".into());
         }
         self.expire(group);
-        if self.tickets.len() >= SLOTS * 2 {
+        if self.tickets.len() >= LIVE_SLOTS * 2 {
             return Err("待使用的邀请码过多，请稍后再试".into());
         }
         let secret: Secret = Zeroizing::new(rand::random());
@@ -318,7 +318,7 @@ mod tests {
         let mut owner = Group::new(None).unwrap();
         let mut host = Admission::default();
         let mut peers: Vec<Group> = Vec::new();
-        for _ in 1..SLOTS {
+        for _ in 1..LIVE_SLOTS {
             let (mut peer, mut join) = invited(&owner, &mut host);
             let request = join.request(&peer).unwrap().unwrap();
             assert!(host.receive(&mut owner, &request).unwrap());

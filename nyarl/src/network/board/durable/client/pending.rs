@@ -4,6 +4,7 @@
 //! 批准与拒绝都按申请设备（1 起的序号或指纹前缀）定位；失败只报一行，不结束房主会话。
 
 use super::*;
+use crate::network::board::WaitEntry;
 
 impl<F: FnMut(Ev)> Chat<'_, F> {
     /// 房主的待批列表：每行带申请设备 `who`、指纹短码 `short`、申请与到期时刻，
@@ -15,31 +16,21 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
         }
     }
 
-    /// `/pending`：序号、指纹短码、已等待多久、还剩多久。
+    /// `/pending`：把一份全量列表交给界面。CLI 的逐行文案由 `BoardEvent::cli_text`
+    /// 从同一份数据生成（GUI 与终端不再各拼一套，序号总与界面里的行一致）。
     pub(super) async fn list_pending(&mut self) -> Result<()> {
         let items = self.waiting().await?;
-        if items.is_empty() {
-            (self.emit)(Ev::Info("没有待批的加入申请".into()));
-            return Ok(());
-        }
-        let now = now();
-        for (i, item) in items.iter().enumerate() {
-            let waited = now.saturating_sub(item.claimed_at);
-            let left = item.expires_at.saturating_sub(now);
-            let old = if item.old {
-                "（旧版邀请码）"
-            } else {
-                ""
-            };
-            (self.emit)(Ev::Info(format!(
-                "{}) {} 已等待 {waited} 秒 · 剩 {left} 秒{old}",
-                i + 1,
-                item.short
-            )));
-        }
-        (self.emit)(Ev::Info(
-            "批准 /approve 序号 · 拒绝 /reject 序号（拒绝即作废那张邀请码）".into(),
-        ));
+        let view = items
+            .iter()
+            .map(|item| WaitEntry {
+                who: item.who.clone(),
+                short: item.short.clone(),
+                claimed_at: item.claimed_at,
+                expires_at: item.expires_at,
+                old: item.old,
+            })
+            .collect();
+        (self.emit)(Ev::Pending(view));
         Ok(())
     }
 

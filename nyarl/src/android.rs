@@ -112,6 +112,8 @@ fn dispatch(env: &mut JNIEnv, sink: &JObject, event: BoardEvent) -> jni::errors:
             device, members, ..
         } => json!(["connected", device, members]),
         Members(ids) => json!(["members", ids]),
+        // 待批列表只有桌面房主界面有入口；Android 侧没有这个页面，收下不发。
+        Pending(_) => return Ok(()),
         Sync(ids) => json!(["sync", ids]),
         Invite(code) => json!(["invite", code]),
         Message { author, text } => json!(["message", author, text]),

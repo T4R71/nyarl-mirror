@@ -150,6 +150,40 @@ pub(super) struct Epoch {
     #[serde(default)]
     seen: VecDeque<Id>,
 }
+/// 快照里的一代（state.json 的 epoch）：mls 挪到 epoch-<seq>.bin，seen 换成摘要环。
+///
+/// 这不是 Epoch 的线上形状（Update 包里那份一字不动）：只用于本机快照，所以敢把七万多
+/// 字符的 base64 换成原始字节、把 64 条十六进制 id 换成 32 字节摘要。
+#[derive(Serialize, Deserialize)]
+pub(super) struct SavedEpoch {
+    n: u64,
+    slot: Id,
+    route: [u8; 32],
+    sk: [u8; 32],
+    cert: Signatures,
+    /// 最近读过的消息摘要：base64，每条 32 字节，旧的在前，最多 SEEN_KEEP 条
+    seen: String,
+}
+/// 摘要环 → base64：n × 32 字节（n ≤ SEEN_KEEP）。空环是空串，满环 2048 字节。
+fn ring_encode(ids: &VecDeque<Id>) -> Result<String> {
+    let mut out = Vec::with_capacity(SEEN_KEEP * 32);
+    for id in ids {
+        let raw = hex::decode(id)?;
+        if raw.len() != 32 {
+            return Err("消息标识长度不符".into());
+        }
+        out.extend_from_slice(&raw);
+    }
+    Ok(enc(&out))
+}
+/// base64 → 摘要环；不是 32 的倍数、或条数超过 SEEN_KEEP，都算坏数据。
+fn ring_decode(s: &str) -> Result<VecDeque<Id>> {
+    let raw = dec(s)?;
+    if !raw.len().is_multiple_of(32) || raw.len() / 32 > SEEN_KEEP {
+        return Err("快照里的消息摘要环长度不符".into());
+    }
+    Ok(raw.chunks(32).map(hex::encode).collect())
+}
 #[derive(Serialize, Deserialize)]
 struct Update {
     owner: Public,
@@ -201,10 +235,11 @@ pub(super) fn rotate_inheriting(
     let owner = keys.public();
     let room = owner.room()?;
     let mut ids: Vec<Option<Id>> = members.keys().cloned().map(Some).collect();
-    if ids.is_empty() || ids.len() > super::super::SLOTS {
-        return Err("群已满".into());
+    // 名册最多 `MAX_MEMBERS` 人；树按同一上限建满，叶子下标与真实人数无关。
+    if ids.is_empty() || ids.len() > super::super::MAX_MEMBERS {
+        return Err(full_message().into());
     }
-    ids.resize(super::super::SLOTS, None);
+    ids.resize(super::super::MAX_MEMBERS, None);
     ids.shuffle(&mut rand::rng());
     let slots: Vec<_> = ids.iter().map(|_| hex::encode(nonce())).collect();
     let mut creator = MlsGroupState::create(nonce().to_vec(), &slots[0], 0, true)?;
@@ -381,6 +416,51 @@ impl Epoch {
             &dec(&self.mls)?,
         )?)
     }
+    /// 拆成「元数据 + 原始字节」：字节就是 serialize_encrypted 的输出，不 base64、不 JSON。
+    pub(super) fn split(&self) -> Result<(SavedEpoch, Vec<u8>)> {
+        Ok((
+            SavedEpoch {
+                n: self.n,
+                slot: self.slot.clone(),
+                route: self.route,
+                sk: self.sk,
+                cert: self.cert.clone(),
+                seen: ring_encode(&self.seen)?,
+            },
+            dec(&self.mls)?,
+        ))
+    }
+    /// 从元数据与原始字节装回一代。只还原形状、不解密：载入时由 verify 统一验。
+    pub(super) fn join(meta: SavedEpoch, blob: &[u8]) -> Result<Self> {
+        Ok(Self {
+            n: meta.n,
+            slot: meta.slot,
+            route: meta.route,
+            sk: meta.sk,
+            cert: meta.cert,
+            mls: enc(blob),
+            seen: ring_decode(&meta.seen)?,
+        })
+    }
+    /// 本代能不能解开：sk 解不开这份字节（截断、换钥、写坏）就在这里报错。
+    pub(super) fn verify(&self) -> Result<()> {
+        self.state()?;
+        Ok(())
+    }
+    /// 本次发送要占用的代内计数：Send 记录写它，崩溃后按它重放推进（设计 §2.3、§3.4）。
+    pub(super) fn encrypt_counter(&self) -> Result<u32> {
+        Ok(self.state()?.encrypt_counter)
+    }
+    /// 把一条消息 id 记进 seen（重放 Recv 记录用）：已经在环里就不重复记。
+    pub(super) fn remember(&mut self, key: &str) {
+        if self.seen(key) {
+            return;
+        }
+        if self.seen.len() >= SEEN_KEEP {
+            self.seen.pop_front();
+        }
+        self.seen.push_back(key.to_owned());
+    }
     /// 发一条用户内容：内层 PQ 信封 + MLS 外层（设计 §2）
     pub fn post(&mut self, keys: &Keys, room: &str, name: &str, data: &[u8]) -> Result<String> {
         self.post_with(keys, room, name, data, BoardKind::User)
@@ -506,10 +586,7 @@ impl Epoch {
     /// 推进本代读取位置，并把这条消息的 id 记进 `seen`——两者随下一次整份落盘一起生效
     fn advance(&mut self, m: &MlsGroupState, key: &str) -> Result<()> {
         self.mls = enc(m.serialize_encrypted(&self.sk)?);
-        if self.seen.len() >= SEEN_KEEP {
-            self.seen.pop_front();
-        }
-        self.seen.push_back(key.to_owned());
+        self.remember(key);
         Ok(())
     }
     /// 这条消息 id 是否已经读过并推进过（重投时据此去重）
@@ -579,7 +656,8 @@ mod tests {
                 install(&room, &who, 1, &packet, initial[&who], None).unwrap();
             assert_eq!(authority.ed, owner.public().ed);
             let aliases = state.state().unwrap().member_peer_ids();
-            assert_eq!(aliases.len(), 8);
+            // 树按成员上限建满、叶子打乱：3 人房也有 `MAX_MEMBERS` 个叶子，旁观者推不出人数。
+            assert_eq!(aliases.len(), super::super::super::MAX_MEMBERS);
             assert!(aliases.iter().all(|id| !members.contains_key(id)));
             states.insert(who, state);
         }

@@ -1,7 +1,9 @@
+use super::client::Split;
 use super::*;
 #[cfg(not(windows))]
 use crate::crypto::sealed_box;
 use std::{
+    cell::Cell,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -34,22 +36,46 @@ pub(super) fn root() -> Result<PathBuf> {
         Ok(crate::brand::data_root().join("rooms-v6"))
     }
 }
-pub fn saved_rooms() -> Vec<String> {
-    let Ok(dir) = root() else { return vec![] };
-    let Ok(entries) = fs::read_dir(dir) else {
-        return vec![];
-    };
-    let mut ids: Vec<_> = entries
-        .flatten()
-        .filter_map(|e| {
-            e.file_name()
-                .to_str()?
-                .strip_suffix(".room")
-                .filter(|s| valid_id(s))
-                .map(str::to_owned)
+/// 新布局的房间根：每个房间一个目录（`state.json` + `epoch-<seq>.bin` + 日志，设计 §3.1）。
+pub(super) fn split_root() -> Result<PathBuf> {
+    Ok(crate::brand::data_root().join("rooms-v7"))
+}
+
+/// 新布局里一个房间有没有快照：`state-<seq>.json` 任意一份都算（代数由交接决定）。
+fn has_split_state(dir: &Path, id: &str) -> bool {
+    fs::read_dir(dir.join(id)).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with("state-") && name.ends_with(".json")
         })
-        .collect();
+    })
+}
+
+/// 这台机器上加过的房间：两种布局都算（旧 `.room` 与新目录并存，见设计 §5.1）。
+pub fn saved_rooms() -> Vec<String> {
+    let mut ids = Vec::new();
+    if let Ok(dir) = root() {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            ids.extend(entries.flatten().filter_map(|e| {
+                e.file_name()
+                    .to_str()?
+                    .strip_suffix(".room")
+                    .filter(|s| valid_id(s))
+                    .map(str::to_owned)
+            }));
+        }
+    }
+    if let Ok(dir) = split_root() {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            ids.extend(entries.flatten().filter_map(|e| {
+                let name = e.file_name();
+                let id = name.to_str()?;
+                (valid_id(id) && has_split_state(&dir, id)).then(|| id.to_owned())
+            }));
+        }
+    }
     ids.sort();
+    ids.dedup();
     ids
 }
 /// 房间根目录：缺失就建，并把权限收成 0700。
@@ -145,7 +171,10 @@ fn device_key_path(dir: &Path) -> Result<PathBuf> {
     Ok(old)
 }
 
-fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+/// 整文件原子写：临时文件 → `sync_all` → 改名 →（Unix）目录 sync。
+///
+/// 日志建卷也走它（`client::journal::Log::create`）：新卷的文件头是快照交接的提交点之一。
+pub(super) fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().ok_or("无效目录")?;
     let prefix = format!(
         ".{}.pending-",
@@ -165,7 +194,7 @@ fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 #[cfg(windows)]
-fn protect(input: &[u8], encrypt: bool) -> Result<Zeroizing<Vec<u8>>> {
+pub(super) fn protect(input: &[u8], encrypt: bool) -> Result<Zeroizing<Vec<u8>>> {
     use windows_sys::Win32::{
         Foundation::LocalFree,
         Security::Cryptography::{
@@ -231,7 +260,7 @@ fn platform_key() -> Result<Zeroizing<[u8; 32]>> {
     }
 }
 #[cfg(not(windows))]
-fn protect(input: &[u8], encrypt: bool) -> Result<Zeroizing<Vec<u8>>> {
+pub(super) fn protect(input: &[u8], encrypt: bool) -> Result<Zeroizing<Vec<u8>>> {
     let k = platform_key()?;
     Ok(Zeroizing::new(if encrypt {
         sealed_box::seal(&k, input)
@@ -239,9 +268,26 @@ fn protect(input: &[u8], encrypt: bool) -> Result<Zeroizing<Vec<u8>>> {
         sealed_box::open(&k, input)?
     }))
 }
+/// 状态文件的大小上限：解封之后整份解析，超过一页就不必再试了。
+pub(super) const MAX_STATE: u64 = 32 * 1024 * 1024;
+
+/// 一个房间在盘上的句柄（独占锁 + 载入 / 落盘）。
+///
+/// 两种布局并存（设计 §5.1）：`rooms-v6` 的整份 `.room` 是旧布局；新布局走
+/// `rooms-v7/<id>/`（`state-<seq>.json` + `epoch-<e>.bin` + `journal-<seq>.log`，见
+/// `client/layout.rs`）。旧房间在 `open` 时迁到新布局；迁不动就退回旧路径照读照写。
 pub(super) struct Store {
-    path: PathBuf,
+    /// 旧布局的整份文件：`<rooms-v6>/<id>.room`
+    legacy: PathBuf,
+    /// 这份句柄的布局根：旧布局是 `rooms-v6`，新布局是 `rooms-v7`（`.lock`、`.wipe` 同根）
+    root: PathBuf,
+    /// 新布局的房间目录：`<布局根>/<id>`
+    room: PathBuf,
+    /// 新布局；旧布局（含迁移失败后的回落）是 None
+    split: Option<Split>,
     _lock: fs::File,
+    /// 迁移失败的提示：会话启动时报一次（文案里带旧文件路径）
+    note: Cell<Option<String>>,
 }
 impl Store {
     pub fn open(id: &str) -> Result<Self> {
@@ -250,6 +296,8 @@ impl Store {
         }
         let dir = root()?;
         ensure_room_dir(&dir)?;
+        let v7 = split_root()?;
+        ensure_room_dir(&v7)?;
         let lock = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -283,14 +331,66 @@ impl Store {
                 fs::remove_file(entry.path())?;
             }
         }
+        Self::assemble(dir, v7, lock, id)
+    }
+
+    /// 定布局：新目录里有快照就走新的；只有旧 `.room` 就先迁一次（迁不动退回旧路径）。
+    fn assemble(dir: PathBuf, v7: PathBuf, lock: fs::File, id: &str) -> Result<Self> {
+        let legacy = dir.join(format!("{id}.room"));
+        let room = v7.join(id);
+        let mut note = None;
+        let split = if Split::new(room.clone()).exists() {
+            // 上一次迁移已经落位，只差旧文件改名：顺手收尾（失败了不影响开房间）
+            let _ = client::migrate::retire(&legacy);
+            true
+        } else if legacy.exists() {
+            match client::migrate::run(&legacy, &v7, id) {
+                Ok(()) => true,
+                Err(error) => {
+                    note = Some(error.to_string());
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        if split {
+            ensure_room_dir(&room)?;
+        }
         Ok(Self {
-            path: dir.join(format!("{id}.room")),
+            root: if split { v7 } else { dir },
+            legacy,
+            room: room.clone(),
+            split: split.then(|| Split::new(room)),
             _lock: lock,
+            note: Cell::new(note),
         })
     }
-    pub fn exists(&self) -> bool {
-        self.path.exists()
+
+    /// 迁移失败的提示（带旧文件路径）；会话启动时报一次。
+    pub(super) fn take_note(&self) -> Option<String> {
+        self.note.take()
     }
+
+    pub fn exists(&self) -> bool {
+        match &self.split {
+            Some(split) => split.exists(),
+            None => self.legacy.exists(),
+        }
+    }
+
+    /// 这个房间的文件所在目录：`.room` / 房间目录、`.lock`、`.parts/` 都在它下面。
+    /// 解散时的本机清除按它定位（`Store::at` 的测试目录同样成立）。
+    pub(super) fn dir(&self) -> &Path {
+        &self.root
+    }
+
+    /// 测试用：房间目录（新布局的 `state-<seq>.json` 就在这里）。
+    #[cfg(test)]
+    pub(super) fn room_dir(&self) -> &Path {
+        &self.room
+    }
+
     /// 测试用：把房间状态指到给定目录，好让同一进程里的两个客户端各拿一份
     /// （真实路径由全局数据根决定，两边会落到同一个文件上）。
     #[cfg(test)]
@@ -302,31 +402,141 @@ impl Store {
             .create(true)
             .truncate(false)
             .open(dir.join(format!("{id}.lock")))?;
-        Ok(Self {
-            path: dir.join(format!("{id}.room")),
-            _lock: lock,
+        Self::assemble(dir.to_path_buf(), dir.to_path_buf(), lock, id)
+    }
+
+    /// 新布局里某一代的本代凭据：`<房间目录>/epoch-<seq>.bin`
+    #[cfg(test)]
+    pub(super) fn epoch_path(&self, seq: u64) -> PathBuf {
+        self.room.join(format!("epoch-{seq}.bin"))
+    }
+
+    /// 整份落盘（一次快照）。旧布局一个文件；新布局交接一份快照（见 `client::writer`）。
+    ///
+    /// 落盘失败一律报 [`StorageFailure`]：调用方据此结束会话，不留下盘上盘下不一致。
+    pub fn save(&self, state: &client::Disk) -> Result<()> {
+        let done = match &self.split {
+            Some(split) => split.save(state),
+            None => self.save_legacy(state),
+        };
+        done.map_err(|e| {
+            if e.is::<StorageFailure>() {
+                e
+            } else {
+                Box::new(StorageFailure(e.to_string())) as Error
+            }
         })
     }
-    pub fn save(&self, state: &client::Disk) -> Result<()> {
+
+    fn save_legacy(&self, state: &client::Disk) -> Result<()> {
         let bytes = protect(&Zeroizing::new(json(state)?), true)?;
-        #[cfg(test)]
-        super::stats::saved(bytes.len());
-        atomic(&self.path, &bytes).map_err(|e| Box::new(StorageFailure(e.to_string())) as Error)
+        atomic(&self.legacy, &bytes)
     }
+
     pub fn load(&self) -> Result<client::Disk> {
-        if fs::metadata(&self.path)?.len() > 32 * 1024 * 1024 {
+        match &self.split {
+            Some(split) => split.load(),
+            None => self.load_legacy(),
+        }
+    }
+
+    fn load_legacy(&self) -> Result<client::Disk> {
+        if fs::metadata(&self.legacy)?.len() > MAX_STATE {
             return Err("房间资料过大".into());
         }
-        parse(&protect(&fs::read(&self.path)?, false)?)
+        parse(&protect(&fs::read(&self.legacy)?, false)?)
     }
+
     pub fn forget(&self) -> Result<()> {
-        fs::remove_file(&self.path)?;
+        if let Some(split) = &self.split {
+            split.forget()?;
+        }
+        remove(&self.legacy, false)?;
+        remove(&self.room, true)?;
         Ok(())
+    }
+
+    /// 发一条用户内容 / 控制帧之前：把这次发送占用的代内计数写进日志并 `sync_data`。
+    ///
+    /// 旧布局没有日志，照旧整份落盘：它本来就只能在整份写里推进代次。
+    pub(super) fn reserve_send(
+        &self,
+        state: &client::Disk,
+        epoch: u64,
+        counter: u32,
+    ) -> Result<()> {
+        match &self.split {
+            Some(split) => split.reserve_send(state, epoch, counter),
+            None => self.save(state),
+        }
+    }
+
+    /// 投递已解出：新布局把这条消息记进日志（`Recv`，不即时 sync），旧布局整份落盘。
+    pub(super) fn record_delivery(
+        &self,
+        state: &client::Disk,
+        epoch: u64,
+        id: [u8; 32],
+    ) -> Result<()> {
+        match &self.split {
+            Some(split) => split.record_delivery(epoch, id),
+            None => self.save(state),
+        }
+    }
+
+    /// 回执之前：新布局把攒下的追加 `sync` 掉（先持久后确认），到点顺带压一次；
+    /// 旧布局把待确认位整份落盘。
+    pub(super) fn persist_ack(&self, state: &client::Disk) -> Result<()> {
+        match &self.split {
+            Some(split) => split.persist_ack(state),
+            None => self.save(state),
+        }
+    }
+
+    /// 测试用：旧布局（整份 `.room`）会写多少字节——新布局每份快照的对照基线。
+    #[cfg(test)]
+    pub(super) fn whole_len(&self, state: &client::Disk) -> Result<usize> {
+        Ok(protect(&Zeroizing::new(json(state)?), true)?.len())
+    }
+
+    /// 测试用：按旧布局把整份状态写到 `<根>/<id>.room`（造「升级前就有」的房间）。
+    #[cfg(test)]
+    pub(super) fn plant_legacy(&self, state: &client::Disk) -> Result<()> {
+        atomic(&self.legacy, &protect(&Zeroizing::new(json(state)?), true)?)
+    }
+
+    /// 测试用：立刻排一次元数据压缩（不等落完），用来把两次交接排在一起。
+    #[cfg(test)]
+    pub(super) fn compact_now(&self, state: &client::Disk) -> Result<()> {
+        match &self.split {
+            Some(split) => split.compact_now(state),
+            None => self.save(state),
+        }
+    }
+
+    /// 测试用：载入时挑中的快照代数。
+    #[cfg(test)]
+    pub(super) fn picked(&self) -> u64 {
+        self.split.as_ref().map_or(0, |split| split.picked())
+    }
+}
+
+/// 删文件或目录，「本来就不在」也算成功（退出房间、解散重试都是幂等的）。
+fn remove(path: &Path, dir: bool) -> Result<()> {
+    let result = if dir {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    };
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
     }
 }
 
 #[derive(Debug)]
-pub(super) struct StorageFailure(String);
+pub(super) struct StorageFailure(pub(super) String);
 impl std::fmt::Display for StorageFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "房间保存失败：{}", self.0)

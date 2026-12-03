@@ -1,7 +1,10 @@
-//! 增量落盘日志（第 3 步：只有字节层，还没接进 client/server）。
+//! 增量落盘日志的字节层：文件头、帧格式、CRC 与截断规则。
 //!
 //! 依据 `scratch/next/incremental-persist.md` §3.2–§3.5。这里只定文件头、记录布局、CRC 与
 //! 截断规则；读写文件、fsync 与压缩交接留给接线的那一步。
+//!
+//! 客户端与中继共用这一层：记录表由 [`Table`] 给（客户端是 [`Record`]，中继是
+//! `server::journal::Record`），文件头、[`frame`] 与 [`walk`] 只有一份。
 //!
 //! 记录里 `len` 在前、文件头 21 B 是本轮工单定的；设计文档 §3.2 写的是 `kind/len/crc/payload`
 //! 与 16 B 头（多一个 flags），字段语义相同、字节序不同——以本文件为准。
@@ -36,8 +39,9 @@
 //! - `Recv`：投递成功、真正解出之后写。`id` 是消息的 32 字节指纹（要 64 位十六进制时现场
 //!   `hex::encode`）；`leaf`/`mls_gen`/`counter`/`pq_gen` 是接收侧标量，只用于恢复后统计
 //!   「单发送者跳过量」，不参与解密。
-//! - `Commit`：压缩交接写进新日志的标记，`upto_seq`/`upto_len` 指明它接着哪一卷的哪个偏移
-//!   （§3.5 第 3 步）。
+//! - `Commit`：压缩交接写进新日志的标记（§3.5 第 3 步）。`upto_seq`/`upto_len` 是写下它时
+//!   旧卷的位置，只用于事后诊断；恢复只认「这卷日志里有没有 Commit」——没有就说明那次交接
+//!   崩在半路，这份快照整份不认（见 `client/layout.rs` 的挑选规则）。
 //!
 //! # 坏记录一律截断
 //!
@@ -179,7 +183,7 @@ impl Record {
 
     /// `kind` 与 payload 长度都定死，对不上就是坏记录。调用方先按 `payload_len` 挡一道，
     /// 这里再挡一道，好让这个函数单独拿出来也不会越界。
-    fn decode(kind: u8, payload: &[u8]) -> Option<Self> {
+    fn from_bytes(kind: u8, payload: &[u8]) -> Option<Self> {
         match (kind, payload.len()) {
             (KIND_SEND, SEND_LEN) => Some(Record::Send {
                 epoch: u64_at(payload, 0),
@@ -243,14 +247,32 @@ impl std::error::Error for Error {}
 ///
 /// 返回的就是该追加到日志末尾的那一段（`Send` 21 B、`Recv` 61 B、`Commit` 17 B）。
 pub fn append(record: &Record) -> Vec<u8> {
-    let payload = record.payload();
+    frame(record.kind(), &record.payload())
+}
+
+/// 按通用帧格式编一条记录：`[len:u32][kind:1][payload][crc32:u32]`。
+///
+/// 客户端与中继的记录表不同，帧格式只有这一份：`len` 只数 payload，`crc32` 覆盖它之前的
+/// `len` + `kind` + payload。
+pub(super) fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + RECORD_OVERHEAD);
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    out.push(record.kind());
-    out.extend_from_slice(&payload);
+    out.push(kind);
+    out.extend_from_slice(payload);
     let crc = crc32(&out);
     out.extend_from_slice(&crc.to_le_bytes());
     out
+}
+
+/// 一张记录表：`kind` 的定长 payload 长度与解码。
+///
+/// 两种记录表（客户端 [`Record`]、中继 `server::journal::Record`）都用定长 payload：长度对不上
+/// 就是坏记录，一律按 [`walk`] 的规则截断。
+pub(super) trait Table: Sized {
+    /// `kind` 的定长 payload 长度；未知 kind 返回 `None`（调用方据此截断）。
+    fn len(kind: u8) -> Option<usize>;
+    /// 解一条结构上合法的记录：`walk` 已经按 [`Table::len`] 校验过长度。
+    fn decode(kind: u8, payload: &[u8]) -> Option<Self>;
 }
 
 /// 扫一整卷日志（文件头 + 记录流），返回记录与截断位置。
@@ -262,6 +284,28 @@ pub fn append(record: &Record) -> Vec<u8> {
 /// - 文件头不对（长度不够、魔数/版本不符、`base_seq`/`epoch` 与 `expect` 不符）：返回错误，
 ///   调用方回落到快照，这卷日志一条都不用信。
 pub fn scan(bytes: &[u8], expect: Expect) -> Result<(Vec<Record>, Option<usize>), Error> {
+    walk::<Record>(bytes, expect, MAX_PAYLOAD)
+}
+
+impl Table for Record {
+    fn len(kind: u8) -> Option<usize> {
+        payload_len(kind)
+    }
+
+    fn decode(kind: u8, payload: &[u8]) -> Option<Self> {
+        Record::from_bytes(kind, payload)
+    }
+}
+
+/// 扫一整卷日志（文件头 + 记录流），记录表由调用方给；语义同 [`scan`]。
+///
+/// `max` 是这条日志允许的最大 payload 长度（客户端 64、中继 74）：`len` 超过它的记录按坏记录
+/// 截断，不拿着一个写坏的 `len` 去等一段永远到不了的 payload。
+pub(super) fn walk<T: Table>(
+    bytes: &[u8],
+    expect: Expect,
+    max: usize,
+) -> Result<(Vec<T>, Option<usize>), Error> {
     let header = Header::decode(bytes)?;
     if header.base_seq != expect.base_seq {
         return Err(Error::BaseSeq {
@@ -278,7 +322,7 @@ pub fn scan(bytes: &[u8], expect: Expect) -> Result<(Vec<Record>, Option<usize>)
     let mut records = Vec::new();
     let mut at = HEADER_LEN;
     while at < bytes.len() {
-        match read_record(bytes, at) {
+        match read_record::<T>(bytes, at, max) {
             Some((record, len)) => {
                 records.push(record);
                 at += len;
@@ -290,16 +334,16 @@ pub fn scan(bytes: &[u8], expect: Expect) -> Result<(Vec<Record>, Option<usize>)
 }
 
 /// 读 `at` 处的一条记录。`None` 表示这里的字节不成一条可信的记录（调用方截断到 `at`）。
-fn read_record(bytes: &[u8], at: usize) -> Option<(Record, usize)> {
+fn read_record<T: Table>(bytes: &[u8], at: usize, max: usize) -> Option<(T, usize)> {
     if bytes.len() - at < RECORD_OVERHEAD {
         return None;
     }
     let len = u32_at(bytes, at) as usize;
-    if len > MAX_PAYLOAD {
+    if len > max {
         return None;
     }
     let kind = bytes[at + 4];
-    if payload_len(kind) != Some(len) {
+    if T::len(kind) != Some(len) {
         return None;
     }
     let body = at + 5 + len;
@@ -309,7 +353,7 @@ fn read_record(bytes: &[u8], at: usize) -> Option<(Record, usize)> {
     if crc32(&bytes[at..body]) != u32_at(bytes, body) {
         return None;
     }
-    Record::decode(kind, &bytes[at + 5..body]).map(|record| (record, len + RECORD_OVERHEAD))
+    T::decode(kind, &bytes[at + 5..body]).map(|record| (record, len + RECORD_OVERHEAD))
 }
 
 /// 各 kind 的定长 payload；未知 kind 返回 `None`。

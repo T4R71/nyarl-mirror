@@ -1,11 +1,12 @@
 //! Live group window. Session data lives only in this window's memory.
+mod approval;
 mod clip;
 mod files;
 mod pulls;
 mod view;
 
 use crate::network::board::{self, BoardEvent, BoardInput};
-use board::Attachment;
+use board::{Attachment, WaitEntry};
 use pulls::CardView;
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
@@ -81,6 +82,12 @@ struct Room {
     draft: String,
     page: Page,
     cards: Vec<CardView>,
+    /// 房主的待批申请；空列表时界面不占空间。
+    waiting: Vec<WaitEntry>,
+    /// 上次向中继要待批列表的时刻：房主会话每 5 秒刷新一次。
+    pending_at: Option<Instant>,
+    /// 房间已解散时的提示；`None` 表示房间仍在。
+    dissolved: Option<approval::Dissolved>,
     /// 本机 /offer 过的 cid：只有这些卡片显示「撤销」。
     offered: HashSet<String>,
     /// 发出 /offer 但还没被 Card 事件认领的文件：事件不带作者，只能按 (名字, 大小) 认领一次。
@@ -130,6 +137,8 @@ pub(super) struct BoardWindow {
     saved: Vec<String>,
     forget_id: Option<String>,
     code: String,
+    /// 加入方的申请阶段：决定「正在连接」页显示等待、被拒还是已解散。
+    join: approval::JoinPhase,
 }
 
 impl BoardWindow {
@@ -181,6 +190,7 @@ impl BoardWindow {
         let (cancel, stop) = oneshot::channel();
         let bridge = self.bridge.trim().to_owned();
         self.room = Room::default();
+        self.join = approval::JoinPhase::Idle;
         self.status.clear();
         self.session = Some(Session {
             input,
@@ -217,6 +227,10 @@ impl BoardWindow {
     }
 
     fn send(&mut self) {
+        if self.room.dissolved.is_some() {
+            self.status = "房间已解散，无法发送。".into();
+            return;
+        }
         if self.room.draft.trim().is_empty() {
             return;
         }
@@ -237,6 +251,7 @@ impl BoardWindow {
 
     fn reset(&mut self, status: &str) {
         self.room = Room::default();
+        self.join = approval::JoinPhase::Idle;
         self.saved = board::saved_rooms();
         self.session = None;
         self.code.clear();
@@ -277,6 +292,10 @@ impl BoardWindow {
         }
     }
     fn issue(&mut self) {
+        if self.room.dissolved.is_some() {
+            self.status = "房间已解散，无法邀请。".into();
+            return;
+        }
         if !self.room.issuing && self.action(BoardInput::Invite) {
             self.room.issuing = true;
             self.status = "正在生成邀请码…".into();
@@ -295,6 +314,10 @@ impl BoardWindow {
     }
     /// 选中的路径只在这里读一次元数据：≤8 MiB 单帧、8–128 MiB 分块、128 MiB–64 GiB 做种子，更大拒绝。
     fn send_picked(&mut self, path: PathBuf) {
+        if self.room.dissolved.is_some() {
+            self.status = "房间已解散，无法发送。".into();
+            return;
+        }
         let meta = match std::fs::metadata(&path) {
             Ok(meta) => meta,
             Err(e) => {
@@ -360,10 +383,15 @@ impl BoardWindow {
                 self.room.connected = true;
                 self.room.pending = false;
                 self.room.owner = members.is_some();
+                // 批准之后就是正常房间：等待页必须让位给聊天。
+                self.join = approval::JoinPhase::Idle;
                 self.room.device = device;
                 if let Some(ids) = members {
                     self.room.roster(ids);
                     self.room.unconfirmed.clear();
+                }
+                if self.room.owner {
+                    self.request_pending();
                 }
                 if self.room.owner {
                     let root = crate::brand::data_root();
@@ -388,6 +416,7 @@ impl BoardWindow {
                 self.room.owner = !self.room.pending;
                 self.room.device = device;
                 self.room.roster(members);
+                self.join = approval::JoinPhase::Idle;
                 if self.room.owner {
                     let root = crate::brand::data_root();
                     if let Ok(mut t) = tempfile::NamedTempFile::new_in(&root) {
@@ -413,6 +442,7 @@ impl BoardWindow {
                 self.room.roster(ids);
                 self.room.pending = !self.room.members.iter().any(|m| m.id == self.room.device);
             }
+            BoardEvent::Pending(items) => self.approval_list(items),
             BoardEvent::Sync(ids) => self.room.unconfirmed = ids,
             BoardEvent::Submitted { digest, total } => {
                 if let Some(msg) = self.room.messages.back_mut().filter(|m| m.author.is_none()) {
@@ -471,7 +501,7 @@ impl BoardWindow {
                 self.status =
                     format!("房间空间不足，改为直传：{name} · {size} 字节（对方下载时需本机在线）");
             }
-            BoardEvent::Info(s) => self.status = s,
+            BoardEvent::Info(s) => self.info(s),
         }
     }
     fn poll(&mut self, ctx: &egui::Context) {
@@ -493,11 +523,12 @@ impl BoardWindow {
             match session.output.try_recv() {
                 Ok(Output::Event(e)) => self.apply(e, ctx),
                 Err(TryRecvError::Empty) => break,
-                Ok(Output::End(Ok(()))) => self.reset("本次群聊已结束。"),
-                Ok(Output::End(Err(e))) => self.reset(&format!("会话已结束。{e}")),
-                _ => self.reset("连接已断开。请检查网络，再创建或加入群聊。"),
+                Ok(Output::End(Ok(()))) => self.finished(None),
+                Ok(Output::End(Err(e))) => self.finished(Some(e)),
+                _ => self.finished(Some("连接已断开。请检查网络，再创建或加入群聊。".into())),
             }
         }
+        self.request_pending_tick(ctx);
         self.sweep(ctx);
     }
 

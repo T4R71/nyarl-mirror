@@ -16,9 +16,15 @@ use tokio::sync::{watch, Notify};
 
 mod catchup;
 mod dissolve;
+mod journal;
 mod pending;
+mod state;
 
-#[derive(Clone, Serialize, Deserialize)]
+use catchup::{claim_bytes, room_bytes};
+use journal::Journal;
+use state::{atomic, clean_files, SeenRing};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Ticket {
     until: u64,
     claim: Option<(Id, String)>,
@@ -29,7 +35,7 @@ struct Ticket {
     #[serde(default)]
     old: bool,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Item {
     key: Id,
     epoch: u64,
@@ -63,7 +69,8 @@ struct Room {
     #[serde(default)]
     seq: u64,
     queue: Vec<Item>,
-    seen: BTreeMap<Id, u64>,
+    /// 内容去重：8192 条定长环（裁定 §3）。满了覆盖最老的一条，不再随每条消息重写整房状态。
+    seen: SeenRing,
     /// H6b：最后一次有意义活动（建房、入群、轮换、投递、确认、成员变更）的秒级时间戳。
     /// 老状态文件没有这个字段，读入时按「现在」算：升级后的首次 sweep 不会顺手删掉既有房间，
     /// 而是从那一刻起重新计 1 小时静置。
@@ -102,7 +109,6 @@ impl Room {
         // 3–5. control 包只按 (成员, 代次) 整组走：先摘该成员在该代的等待位，再删包。
         self.evict_control(t, retention, catchup::B_CONTROL);
         self.queue.retain(|i| !i.waiting.is_empty() && i.until > t);
-        self.seen.retain(|_, v| *v > t);
     }
     fn active(&self, who: &str) -> bool {
         self.members.contains(who) && !self.departed.contains(who)
@@ -110,45 +116,13 @@ impl Room {
 }
 /// 老版本普通投递的保留时长（秒）：只在反推老状态文件的出生时刻时用（见 [`Item::born`]）。
 const DAY: u64 = 86400;
-const WRITE_PREFIX: &str = ".room-write-";
-fn atomic(path: &Path, data: &[u8]) -> Result<()> {
-    let dir = path.parent().ok_or("缺少目录")?;
-    fs::create_dir_all(dir)?;
-    let mut f = tempfile::Builder::new()
-        .prefix(WRITE_PREFIX)
-        .tempfile_in(dir)?;
-    crate::file_permissions::restrict_to_owner(f.path())?;
-    f.write_all(data)?;
-    f.as_file().sync_all()?;
-    f.persist(path)?;
-    #[cfg(unix)]
-    fs::File::open(dir)?.sync_all()?;
-    #[cfg(test)]
-    stats::relay_wrote(data.len());
-    Ok(())
-}
-fn clean_files(dir: &Path, keep: &BTreeSet<&str>) -> Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with(WRITE_PREFIX)
-            || name.starts_with(".tmp")
-            || valid_id(&name) && !keep.contains(name.as_ref())
-        {
-            fs::remove_file(entry.path())?;
-        }
-    }
-    Ok(())
-}
 struct Stored {
     room: Room,
     signal: watch::Sender<u64>,
     /// 同一房间的写入串行锁：内存变更与落盘都在它之内，全局锁不参与 IO（M25）。
     io: Arc<Mutex<()>>,
+    /// 本房的追加日志句柄：热路径（`Post`/`Ack`）只往它后面追加记录。
+    journal: Arc<Mutex<Journal>>,
 }
 /// 全局磁盘配额缺省值；实际值从 <root>/quota.json 的 {"total_bytes": N} 读（设计 §5.2）。
 const DEFAULT_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
@@ -248,21 +222,6 @@ fn retention_secs(value: Option<&serde_json::Value>, path: &Path) -> u64 {
 const WAITERS_SOFT_MAX: usize = 60;
 /// H13：一次驱逐降到该数，约留 8 个空闲许可。正常用户远达不到。
 const WAITERS_EVICT_TO: usize = 56;
-fn queue_bytes(r: &Room) -> u64 {
-    r.queue.iter().map(|i| i.bytes as u64).sum()
-}
-/// 待批 claim 占的字节：申请正文也吃磁盘，不能不计入用量。
-fn claim_bytes(r: &Room) -> u64 {
-    r.tickets
-        .values()
-        .filter_map(|k| k.claim.as_ref())
-        .map(|(_, request)| request.len() as u64)
-        .sum()
-}
-/// 整房用量：队列 + 待批 claim。全局配额与单房上限都按这个数记。
-fn room_bytes(r: &Room) -> u64 {
-    queue_bytes(r) + claim_bytes(r)
-}
 /// H6b：空置多久才算可回收。邀请票据、投递票据的期限都在分钟级（600 s 与 DAY），1 小时
 /// 远大于前者，所以「连续 1 小时无活动」的房间只可能是用完就丢的空壳或彻底放弃的群。
 const RECYCLE_IDLE: u64 = 3600;
@@ -298,6 +257,8 @@ pub(in crate::network::board) struct Hub {
     swept: AtomicU64,
     /// 所有房间队列字节数之和（含 control），只在持有 rooms 锁时更新（M26）。
     used: AtomicU64,
+    /// 装载时状态坏掉（迁移失败、日志缺失、版本更高）的房间号：不装载、不重建，只报错。
+    broken: BTreeSet<Id>,
     /// 其中 control 条目的字节之和：控制面单独一本账（设计 §4.3）。
     used_control: AtomicU64,
     _lock: fs::File,
@@ -325,42 +286,64 @@ impl Hub {
         // 先装载墓碑（顺带清过期/超限），再扫房间目录：有墓碑的房间目录是「墓碑写了、目录没删」
         // 的崩溃残留，直接清掉，别让它带着旧的 `owner_seen` 复活。
         let tombs = dissolve::adopt(&root);
+        // 配额先读：日志重放要用保留期把 `until` 现算出来。
+        let (total, retention, grace) = quota(&root);
         let mut rooms = BTreeMap::new();
+        let mut broken = BTreeSet::new();
         for entry in fs::read_dir(&root)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().to_string();
             if !valid_id(&name) {
                 continue;
             }
+            let dir = entry.path();
             if tombs.contains_key(&name) {
-                dissolve::erase(&entry.path())?;
+                dissolve::erase(&dir)?;
                 continue;
             }
-            let meta = entry.path().join("state");
-            if !meta.exists() {
-                clean_files(&entry.path(), &BTreeSet::new())?;
+            let has_meta = dir.join(state::META).exists();
+            let has_legacy = dir.join(state::LEGACY).exists();
+            if !has_meta && !has_legacy {
+                clean_files(&dir, &BTreeSet::new())?;
                 continue;
             }
-            let mut room: Room = parse(&fs::read(meta)?)?;
-            // `owner_flush` 不序列化：装载时取盘上的 `owner_seen`，重启后首轮 sweep 不必重写。
-            room.owner_flush = room.owner_seen;
-            // 老版本把 control 包的期限写成「1 天后」：装载末尾那轮 sweep 按 `created +
-            // CATCHUP_TTL` 只放宽不收窄，升级既不提前删包，也不继续按天留着。
-            rooms.insert(
-                name,
-                Stored {
-                    room,
-                    signal: watch::channel(0).0,
-                    io: Arc::new(Mutex::new(())),
-                },
-            );
+            // v7 直读；只有 v6 的整房 `state` 才走迁移。两种失败都只报错、不动原有文件。
+            let loaded = if has_meta {
+                state::load(&dir, retention)
+            } else {
+                match fs::read(dir.join(state::LEGACY)) {
+                    Ok(bytes) => state::migrate(&dir, &bytes, retention),
+                    Err(e) => Err(Error::from(format!(
+                        "读取 {} 失败：{e}",
+                        dir.join(state::LEGACY).display()
+                    ))),
+                }
+            };
+            match loaded {
+                Ok((room, journal)) => {
+                    rooms.insert(
+                        name,
+                        Stored {
+                            room,
+                            signal: watch::channel(0).0,
+                            io: Arc::new(Mutex::new(())),
+                            journal: Arc::new(Mutex::new(journal)),
+                        },
+                    );
+                }
+                Err(e) => {
+                    // 不装载、不删除、不重建：客人看到的是「状态损坏」，不是「房间不存在」——
+                    // 后者会让建房路径拿新状态盖掉还能救的数据（§5.2.2）。
+                    eprintln!("房间 {name} 的状态无法装载（{e}），原文件保持不动");
+                    broken.insert(name);
+                }
+            }
         }
         let used = rooms.values().map(|s: &Stored| room_bytes(&s.room)).sum();
         let control = rooms
             .values()
             .map(|s: &Stored| catchup::figures(&s.room).1)
             .sum();
-        let (total, retention, grace) = quota(&root);
         let hub = Arc::new(Self {
             root,
             total,
@@ -374,9 +357,21 @@ impl Hub {
             _lock: lock,
             waiters: Mutex::new(BTreeMap::new()),
             next_waiter: AtomicU64::new(0),
+            broken,
         });
         hub.sweep()?;
         Ok(hub)
+    }
+    /// 房间的状态文件坏了（迁移失败、日志缺失、版本更高）：拒绝服务而不是当它不存在。
+    ///
+    /// 返回的错误文案让运维看得见「文件还在哪」，也让建房路径不能拿一份新状态盖掉它。
+    fn damaged(&self, room: &Id) -> Option<Error> {
+        self.broken.contains(room).then(|| {
+            Error::from(format!(
+                "房间状态损坏，需要人工处理（{}）",
+                self.root.join(room).display()
+            ))
+        })
     }
     /// 全房间字节记账：总量与 control 子账一起更新，只在持有 rooms 锁时调用。
     fn account(&self, before: (u64, u64), after: (u64, u64)) {
@@ -425,38 +420,29 @@ impl Hub {
     }
     pub fn sweep(&self) -> Result<()> {
         // 锁内只做过期剪除、回收判定与记账，写盘与文件清理在锁外按房间串行进行（M25）。
-        let mut jobs: Vec<(Id, watch::Sender<u64>, Arc<Mutex<()>>, bool)> = Vec::new();
+        let mut jobs: Vec<(
+            Id,
+            watch::Sender<u64>,
+            Arc<Mutex<()>>,
+            Arc<Mutex<Journal>>,
+            Option<BTreeSet<(Id, u64)>>,
+        )> = Vec::new();
         let mut doomed: Vec<(Id, Arc<Mutex<()>>, &'static str)> = Vec::new();
+        let t = now();
         {
             let mut all = self.rooms.lock();
-            let t = now();
-            // H6b：启动时（Hub::open 末尾的第一次 sweep）与周期性 sweep 走同一条判定。
+            // H6b：启动时（`Hub::open` 末尾的第一次 sweep）与周期性 sweep 走同一条判定。
             let swept = dissolve::sweep(self, &mut all, t);
             // 全局控制面超 `total / 4`：跳房间按最老优先整组摘（设计 §4.3），控制面先让步。
             let over = catchup::over_cap(all.iter().map(|(id, s)| (id, &s.room)), self.total / 4);
-            for (id, stored) in all.iter_mut() {
-                let mut next = stored.room.clone();
-                next.prune(t, self.retention);
-                if let Some(gone) = over.get(id) {
-                    next.evict_groups(gone);
-                }
-                // 保留期改过（`until` 被现算成新值）也算脏：否则内存里留着旧到期时间，落盘的
-                // state 与重启后读回来的不是同一份。
-                let dirty = next.queue.len() != stored.room.queue.len()
-                    || next.tickets.len() != stored.room.tickets.len()
-                    || next.seen.len() != stored.room.seen.len()
-                    || next
-                        .queue
-                        .iter()
-                        .zip(&stored.room.queue)
-                        .any(|(a, b)| a.key != b.key || a.until != b.until)
-                    // 房主的 `owner_seen` 刷新过且离上次落盘满 1 小时，也算脏。
-                    || next.owner_seen.saturating_sub(next.owner_flush) >= OWNER_SEEN_FLUSH;
-                if dirty {
-                    self.account(catchup::figures(&stored.room), catchup::figures(&next));
-                    stored.room = next;
-                }
-                jobs.push((id.clone(), stored.signal.clone(), stored.io.clone(), dirty));
+            for (id, stored) in all.iter() {
+                jobs.push((
+                    id.clone(),
+                    stored.signal.clone(),
+                    stored.io.clone(),
+                    stored.journal.clone(),
+                    over.get(id).cloned(),
+                ));
             }
             doomed.extend(swept);
         }
@@ -466,26 +452,61 @@ impl Hub {
             self.retire(&id)?;
             eprintln!("已销毁房间（reason={reason}）：{id}");
         }
-        for (id, signal, io, dirty) in jobs {
+        // 每间房：本房串行锁内「剪枝 → 算增量 → 落盘 → 换内存 → 清无关 blob」。剪枝与落盘在
+        // 同一把本房锁内，所以日志里记录的顺序就是内存变化的顺序。
+        for (id, signal, io, journal, evict) in jobs {
             let dir = self.root.join(&id);
             let _io = io.lock();
-            let (state, keep, seen) = {
-                let all = self.rooms.lock();
-                let Some(stored) = all.get(&id) else { continue };
+            let (plan, removed, keep, dirty) = {
+                let mut all = self.rooms.lock();
+                let Some(stored) = all.get_mut(&id) else {
+                    continue;
+                };
+                let before = stored.room.clone();
+                // 保留期改过（`until` 被现算成新值）也算脏：否则内存里留着旧到期时间，落盘的
+                // `state.json` 与重启后读回来的不是同一份。
+                stored.room.prune(t, self.retention);
+                if let Some(gone) = &evict {
+                    stored.room.evict_groups(gone);
+                }
+                let dirty = stored.room.queue.len() != before.queue.len()
+                    || stored.room.tickets.len() != before.tickets.len()
+                    || stored
+                        .room
+                        .queue
+                        .iter()
+                        .zip(&before.queue)
+                        .any(|(a, b)| a.key != b.key || a.until != b.until)
+                    // 房主的 `owner_seen` 刷新过且离上次落盘满 1 小时，也算脏。
+                    || state::flush_due(&stored.room);
+                if dirty {
+                    self.account(catchup::figures(&before), catchup::figures(&stored.room));
+                }
+                let removed: Vec<Id> = before
+                    .queue
+                    .iter()
+                    .filter(|i| !stored.room.queue.iter().any(|n| n.key == i.key))
+                    .map(|i| i.key.clone())
+                    .collect();
                 let keep: BTreeSet<Id> = stored.room.queue.iter().map(|i| i.key.clone()).collect();
-                (
-                    if dirty {
-                        Some(json(&stored.room)?)
-                    } else {
-                        None
-                    },
-                    keep,
-                    stored.room.owner_seen,
-                )
+                let plan = dirty.then(|| {
+                    state::plan(
+                        &before,
+                        &stored.room,
+                        self.retention,
+                        true,
+                        journal.lock().needs_compaction(),
+                    )
+                });
+                (plan, removed, keep, dirty)
             };
-            if let Some(state) = state {
-                atomic(&dir.join("state"), &state)?;
-                dissolve::flushed(self, &id, seen);
+            if let Some(plan) = plan {
+                if state::apply_plan(&dir, &journal, plan, &[], &removed)?.meta {
+                    let mut all = self.rooms.lock();
+                    if let Some(stored) = all.get_mut(&id) {
+                        stored.room.owner_flush = stored.room.owner_seen;
+                    }
+                }
             }
             if dir.is_dir() {
                 let keep: BTreeSet<&str> = keep.iter().map(|k| k.as_str()).collect();
@@ -508,7 +529,10 @@ impl Hub {
         let (picked, rx) = {
             let mut all = self.rooms.lock();
             let Some(stored) = all.get_mut(&q.room) else {
-                // 房间不在：有墓碑回 `Dissolved`，没有就是真不存在（地址或房间号打错）。
+                // 房间不在：有墓碑回 `Dissolved`，状态坏掉就报「损坏」，都没有才是真不存在。
+                if let Some(e) = self.damaged(&q.room) {
+                    return Err(e);
+                }
                 return match self.buried(&q.room) {
                     Some(reply) => Ok((Some(reply), None)),
                     None => Err("房间不存在".into()),
@@ -609,12 +633,16 @@ impl Hub {
             if let Some(reply) = self.buried(&q.room) {
                 return Ok(reply);
             }
+            // 状态文件损坏的房间不重建：重建会拿空状态盖掉还能救的数据。
+            if let Some(e) = self.damaged(&q.room) {
+                return Err(e);
+            }
             // 创建也走「先取本房串行锁、再登记」的顺序，避免空快照覆盖并发写入（M25）。
             let io = Arc::new(Mutex::new(()));
             let mut recycled = None;
             {
                 let _io = io.lock();
-                let r = {
+                {
                     let mut all = self.rooms.lock();
                     if all.contains_key(&q.room) {
                         return Ok(Reply::Ok);
@@ -655,18 +683,19 @@ impl Hub {
                         owner_seen: t,
                         owner_flush: t,
                     };
+                    // 日志卷与 `state.json` 在这里就地建好（建房是冷路径，且登记房间之前必须拿到
+                    // 日志句柄）。失败时内存一行不改。
+                    let journal = state::create(&dir, &r)?;
                     all.insert(
                         q.room.clone(),
                         Stored {
-                            room: r.clone(),
+                            room: r,
                             signal: watch::channel(0).0,
                             io: io.clone(),
+                            journal: Arc::new(Mutex::new(journal)),
                         },
                     );
-                    r
-                };
-                // 锁外落盘：全局锁内只做内存登记。
-                atomic(&dir.join("state"), &json(&r)?)?;
+                }
             }
             if let Some((victim, victim_io)) = recycled {
                 // 回收的空置房间在它自己的串行锁内销毁，不阻塞其它房间。
@@ -680,7 +709,10 @@ impl Hub {
         let io = {
             let all = self.rooms.lock();
             let Some(stored) = all.get(&q.room) else {
-                // 有墓碑就是「已解散/已回收」；没有才是真不存在（地址或房间号打错）。
+                // 有墓碑就是「已解散/已回收」；状态坏掉报「损坏」；都没有才是真不存在。
+                if let Some(e) = self.damaged(&q.room) {
+                    return Err(e);
+                }
                 return match self.buried(&q.room) {
                     Some(reply) => Ok(reply),
                     None => Err("房间不存在".into()),
@@ -761,13 +793,13 @@ impl Hub {
                     return Err("群成员已变更，请重新发送".into());
                 }
                 let key = id(blob.as_bytes());
-                if r.seen.contains_key(&key) {
+                let digest = fingerprint(blob.as_bytes());
+                // 三层去重（裁定 §3）：`seen` 环（8192 条定长环）、队列里还排着的、以及这两层
+                // 都不覆盖但还在盘上的 blob——最后一种由内容寻址的文件名自已管，这里只看前两层。
+                if r.seen.contains(&digest) || r.queue.iter().any(|i| i.key == key) {
                     return Ok(Reply::Ok);
                 }
-                if r.seen.len() >= 65536 {
-                    return Err("房间投递过多，请稍后重试".into());
-                }
-                r.seen.insert(key, t + DAY);
+                r.seen.push(digest);
                 let waiting: BTreeSet<Id> = r
                     .members
                     .iter()
@@ -853,9 +885,6 @@ impl Hub {
             });
         }
         r.prune(t, self.retention);
-        // 这次落盘就带着最新的 `owner_seen`：节流水位跟着推进，下一轮 sweep 不必再写一遍。
-        r.owner_flush = r.owner_seen;
-        let state = json(&r)?;
         let removed: Vec<Id> = stored
             .room
             .queue
@@ -863,15 +892,21 @@ impl Hub {
             .filter(|i| !r.queue.iter().any(|n| n.key == i.key))
             .map(|i| i.key.clone())
             .collect();
+        // 落盘计划在锁内算（纯 CPU），写盘在锁外：热路径（`Post`/`Ack`）只追加记录，元数据变化
+        // （名册、票据、代次、`seen` 环）才换卷。
+        let plan = state::plan(
+            &stored.room,
+            &r,
+            self.retention,
+            false,
+            stored.journal.lock().needs_compaction(),
+        );
+        let journal = stored.journal.clone();
         // 内存先不动：落盘成功才换入（写盘失败时内存保持旧状态：人没进群、票也没核销）。
         drop(all);
-        // 落盘在全局锁外：先写内容寻址的 blob，再写引用它们的 state。
-        for (key, blob) in &blobs {
-            atomic(&dir.join(key), blob)?;
-        }
-        atomic(&dir.join("state"), &state)?;
-        for key in &removed {
-            let _ = fs::remove_file(dir.join(key));
+        // 落盘在全局锁外：先写内容寻址的 blob，再追加日志（必要时换卷）。
+        if state::apply_plan(&dir, &journal, plan, &blobs, &removed)?.meta {
+            r.owner_flush = r.owner_seen;
         }
         let mut all = self.rooms.lock();
         // `io` 是房间在本进程里的身份：写盘期间房间被回收或重建的，这份状态不属于它。

@@ -41,7 +41,7 @@ fn owner_seen_refreshes_for_the_owner_and_flushes_hourly() {
     // 建房时写的就是那一刻；拨回 1000 秒（< 1 小时），刷新与节流才都看得见。
     let old = now() - 1000;
     age_owner(&hub, &room, old, old);
-    let before = fs::read(at.join("state")).unwrap();
+    let before = fs::read(at.join(state::META)).unwrap();
     let (_reply, _changed) = hub
         .peek(&request(&room, &public.ed, Command::Next))
         .unwrap();
@@ -50,7 +50,7 @@ fn owner_seen_refreshes_for_the_owner_and_flushes_hourly() {
     assert_eq!(flush, old, "1 小时内不推进落盘水位");
     hub.sweep().unwrap();
     assert_eq!(
-        fs::read(at.join("state")).unwrap(),
+        fs::read(at.join(state::META)).unwrap(),
         before,
         "离上次落盘不到 1 小时，sweep 不该写盘"
     );
@@ -70,7 +70,7 @@ fn owner_seen_refreshes_for_the_owner_and_flushes_hourly() {
     hub.sweep().unwrap();
     let (seen, flush) = owner_seen(&hub, &room);
     assert_eq!(flush, seen, "写盘后落盘水位跟上 owner_seen");
-    let written: Room = parse(&fs::read(at.join("state")).unwrap()).unwrap();
+    let written: state::Meta = parse(&fs::read(at.join(state::META)).unwrap()).unwrap();
     assert_eq!(written.owner_seen, seen, "落盘的 owner_seen 必须是最新值");
     drop(hub);
     let hub = Hub::open(dir.path().to_path_buf()).unwrap();

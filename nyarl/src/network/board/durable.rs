@@ -1,5 +1,7 @@
 //! Persistent room protocol. The directory belongs to the owner. Each new roster gets
 //! an independently shuffled eight-leaf MLS tree whose credentials are throwaway aliases.
+#[cfg(test)]
+mod capacity;
 mod cipher;
 mod client;
 mod file;
@@ -36,7 +38,13 @@ pub(super) fn address_for_room(id: &str) -> Result<String> {
 pub(super) const MAGIC: &[u8; 4] = b"NYB3";
 /// 拉取通道的控制面帧标记（与 pipe 的 NYB4 同域，不进用户可见文本）。
 pub(super) const PULL_TAG: &[u8] = b"\xffNYB4/ctl\0";
-const MAX_WIRE: usize = 17 * 1024 * 1024;
+/// 单个 NYB3 帧（JSON 长度前缀 + 正文）的上限。
+///
+/// 17 MiB 是 8 人时代的数字；32 人一次轮换的请求实测 15,176,061 B（32 份包，合计
+/// 15,173,366 B，见 `durable/capacity.rs`），对 17 MiB 只剩 15% 余量——包体随成员凭据
+/// 波动就能把轮换顶出上限，房主会卡在「成员变更发不出去」。取 32 MiB 留 2.1 倍余量；
+/// 再往上要同时看 `INFLIGHT_BYTES`（64 MiB 的全局在途预算，32 MiB 的帧最多两路并发）。
+const MAX_WIRE: usize = 32 * 1024 * 1024;
 type Id = String;
 fn now() -> u64 {
     SystemTime::now()
@@ -99,6 +107,14 @@ fn ticket_ttl(ttl_secs: u32) -> (u32, bool) {
     } else {
         (ttl_secs.clamp(MIN_TTL, MAX_TTL), false)
     }
+}
+/// 每房未使用邀请码的上限：满员一房要 31 张码才够一次发完，取成员上限（32）留一张余量。
+/// 中继与房主本地各记一份名单，两边取同一个数才不会「房主这边签得出、中继那边收不下」。
+pub(super) const MAX_TICKETS: usize = super::MAX_MEMBERS;
+
+/// 群满的拒绝文案：数字取自 `MAX_MEMBERS`，中继、客户端与测试共用一句，不会和常量漂开。
+pub(super) fn full_message() -> String {
+    format!("群已满（{} 台设备）", super::MAX_MEMBERS)
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Invitation {

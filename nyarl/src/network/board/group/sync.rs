@@ -1,7 +1,8 @@
 //! Live peers report their own view and can repeat an authenticated transition.
 //! Chat encryption and the send path never depend on these reports.
 use super::{
-    cell, fields, fingerprint, member_auth, pack, BoardEvent, Group, MlsGroupState, Result, SLOTS,
+    cell, fields, fingerprint, member_auth, pack, BoardEvent, Group, MlsGroupState, Result,
+    LIVE_SLOTS,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -86,7 +87,7 @@ impl SyncState {
     }
     pub(super) fn observe_pending(&mut self, slot: &[u8]) {
         // A Welcome can arrive after the matching encrypted commit.
-        if self.recent.len() == SLOTS * 3 {
+        if self.recent.len() == LIVE_SLOTS * 3 {
             self.recent.pop_front();
         }
         self.recent.push_back(slot.to_vec());
@@ -307,7 +308,7 @@ impl Group {
         };
         let seq = u64::from_be_bytes(seq.try_into()?);
         let nonce: [u8; 32] = nonce.try_into()?;
-        if echoes.len() > (SLOTS - 1) * 64
+        if echoes.len() > (LIVE_SLOTS - 1) * 64
             || echoes.len() % 64 != 0
             || receipts.len() > RECEIPTS * 32
             || receipts.len() % 32 != 0

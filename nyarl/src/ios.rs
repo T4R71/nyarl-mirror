@@ -1,0 +1,464 @@
+//! iOS 骨架：把同一个 live-room 实现（`network::board`）导出成 C ABI，能力面对齐
+//! `src/android.rs`（open / run / close / send / configure / rooms / forgetLocal）。
+//!
+//! 本文件只在 `target_os = "ios"` 下编译（声明见 `lib.rs`），Windows 与 Android 构建不参与。
+//! **未在 iOS 上编译或链接过**：构建机没有 macOS 与 Xcode，`aarch64-apple-ios` 从未被
+//! `cargo build`，也没有把 staticlib 链进过真实 .app。ABI 兼容性、`getrandom` 对
+//! Security.framework 的依赖、后台与 Keychain 行为都待有 macOS 的机器复核（见 `ios/README.md`）。
+//!
+//! 事件经 C 回调送出：`meta` 是 UTF-8 JSON 标签数组（标签表与 `android.rs::dispatch` 同构，
+//! 两处要同时改），`data` 只在收到附件时带字节。回调在 `nyarl_run` 的调用线程上同步触发。
+use crate::{
+    basename::sanitize_download_basename,
+    network::board::{self, Attachment, BoardEvent, BoardInput},
+};
+use parking_lot::Mutex;
+use serde_json::{json, Value};
+use std::{
+    ffi::{c_char, c_void, CStr, CString},
+    panic::{catch_unwind, AssertUnwindSafe},
+    path::Path,
+    sync::{
+        atomic::{AtomicI64, Ordering},
+        Arc,
+    },
+};
+use tokio::sync::{mpsc, oneshot};
+use zeroize::Zeroizing;
+
+// ---- 错误码与文案：对外只认这一处。Swift 侧用 `nyarl_error_text` 取文案，不要复制字符串。----
+
+/// 成功。
+pub const NYARL_OK: i32 = 0;
+/// 参数无效：空串、非 UTF-8、超出长度上限，或 `kind` / `mode` 不认识。
+pub const NYARL_ERR_INVALID: i32 = -1;
+/// 会话不存在或已经结束（`nyarl_close` 之后，或 `nyarl_run` 已返回）。
+pub const NYARL_ERR_NO_SESSION: i32 = -2;
+/// 队列满或已有会话在跑：这一条没有受理，可以重试。
+pub const NYARL_ERR_BUSY: i32 = -3;
+/// 内部错误：边界上的 panic 被 `guard` 收起。
+pub const NYARL_ERR_INTERNAL: i32 = -4;
+/// 该能力在 iOS 骨架里尚未接线（房间密钥注入 / Keychain），见 `ios/README.md`。
+pub const NYARL_ERR_UNSUPPORTED: i32 = -5;
+/// 调用本身合法，后端没有成功（例如本地记录删不掉）。
+pub const NYARL_ERR_FAILED: i32 = -6;
+
+const TEXT_OK: &CStr = c"ok";
+const TEXT_INVALID: &CStr = c"参数无效";
+const TEXT_NO_SESSION: &CStr = c"会话已结束";
+const TEXT_BUSY: &CStr = c"上一次连接正在结束";
+const TEXT_INTERNAL: &CStr = c"内部错误";
+const TEXT_UNSUPPORTED: &CStr = c"iOS 骨架尚未接线这项能力";
+const TEXT_FAILED: &CStr = c"操作未成功";
+const TEXT_UNKNOWN: &CStr = c"未知错误码";
+const TEXT_BAD_MODE: &CStr = c"无效的房间操作";
+
+/// 错误码对应的文案（静态存储，**不要释放**）。未知码返回「未知错误码」。
+#[no_mangle]
+pub extern "C" fn nyarl_error_text(code: i32) -> *const c_char {
+    let text = match code {
+        NYARL_OK => TEXT_OK,
+        NYARL_ERR_INVALID => TEXT_INVALID,
+        NYARL_ERR_NO_SESSION => TEXT_NO_SESSION,
+        NYARL_ERR_BUSY => TEXT_BUSY,
+        NYARL_ERR_INTERNAL => TEXT_INTERNAL,
+        NYARL_ERR_UNSUPPORTED => TEXT_UNSUPPORTED,
+        NYARL_ERR_FAILED => TEXT_FAILED,
+        _ => TEXT_UNKNOWN,
+    };
+    text.as_ptr()
+}
+
+/// CStr 常量转 Rust 字符串（只在错误路径上分配）。
+fn ctext(text: &'static CStr) -> String {
+    text.to_string_lossy().into_owned()
+}
+
+// ---- 会话状态：与 `android.rs` 同构，一个进程一个前台房间 ----
+
+type Job = (mpsc::Receiver<BoardInput>, oneshot::Receiver<()>);
+
+struct Active {
+    id: i64,
+    input: mpsc::Sender<BoardInput>,
+    stop: oneshot::Sender<()>,
+    job: Option<Job>,
+}
+
+static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
+static SERIAL: AtomicI64 = AtomicI64::new(1);
+
+/// 事件回调。`meta`/`data` 只在本次调用内有效：回调返回后 Rust 侧立刻释放缓冲区，
+/// Swift 必须当场拷贝（`Data(bytes:count:)` / `String(decoding:as:)`）。
+/// `data` 只在「收到附件」时非空，其余事件传空指针。
+pub type EventSink = extern "C" fn(
+    ctx: *mut c_void,
+    meta: *const u8,
+    meta_len: usize,
+    data: *const u8,
+    data_len: usize,
+);
+
+/// 把 FFI 边界上的 panic 挡在这里：`extern "C"` 里的展开无处可落，会直接 abort 整个应用。
+/// panic 一律换成各导出函数既有的失败返回值，让调用失败可见（与 `android.rs::guard` 同一做法）。
+fn guard<T>(fail: T, body: impl FnOnce() -> T) -> T {
+    match catch_unwind(AssertUnwindSafe(body)) {
+        Ok(value) => value,
+        Err(_) => fail,
+    }
+}
+
+// ---- 导出函数 ----
+
+/// 建一个会话通道，返回正数会话号。对应 `Java_org_nyarl_room_Bridge_open`。
+///
+/// 已有未结束的会话返回 [`NYARL_ERR_BUSY`]；panic 兜底返回 [`NYARL_ERR_INTERNAL`]。
+#[no_mangle]
+pub extern "C" fn nyarl_open() -> i64 {
+    guard(i64::from(NYARL_ERR_INTERNAL), || {
+        let mut slot = ACTIVE.lock();
+        if slot.is_some() {
+            return i64::from(NYARL_ERR_BUSY);
+        }
+        let id = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let (input, rx) = mpsc::channel(8);
+        let (stop, cancel) = oneshot::channel();
+        *slot = Some(Active {
+            id,
+            input,
+            stop,
+            job: Some((rx, cancel)),
+        });
+        id
+    })
+}
+
+/// 结束会话：取消正在跑的 `nyarl_run`（握手没完成也算）。对应 `..._close`。
+///
+/// 没有这个会话时返回 [`NYARL_ERR_NO_SESSION`]。关闭之后、`nyarl_run` 返回之前，
+/// 可能还有一条事件到达；以 `nyarl_run` 返回为准。
+#[no_mangle]
+pub extern "C" fn nyarl_close(id: i64) -> i32 {
+    guard(NYARL_ERR_INTERNAL, || {
+        if close_session(id) {
+            NYARL_OK
+        } else {
+            NYARL_ERR_NO_SESSION
+        }
+    })
+}
+
+fn close_session(id: i64) -> bool {
+    let mut slot = ACTIVE.lock();
+    if slot.as_ref().is_some_and(|s| s.id == id) {
+        if let Some(s) = slot.take() {
+            let _ = s.stop.send(());
+        }
+        return true;
+    }
+    false
+}
+
+/// 跑一次房间会话（阻塞到结束）。对应 `Java_..._run`。
+///
+/// `mode` 只认 `"create"` / `"open"` / `"join"`，映射到 `run_session` 的
+/// `create <中继地址> <pin>` / `open <房间号>` / `join-code <邀请码>`。
+/// 成功返回空串；失败返回错误文案（UTF-8）。返回值由 **调用方** 用
+/// [`nyarl_string_free`] 释放；返回 NULL 表示文案都分配不出来（按失败处理）。
+///
+/// `sink` 为 NULL 时没有地方送事件：第一件事件就会结束会话，`nyarl_run` 随即返回。
+#[no_mangle]
+pub extern "C" fn nyarl_run(
+    id: i64,
+    mode: *const u8,
+    mode_len: usize,
+    value: *const u8,
+    value_len: usize,
+    pin: *const u8,
+    pin_len: usize,
+    ctx: *mut c_void,
+    sink: Option<EventSink>,
+) -> *mut c_char {
+    let result = guard(Err(ctext(TEXT_INTERNAL)), || -> Result<(), String> {
+        let (rx, cancel) = ACTIVE
+            .lock()
+            .as_mut()
+            .filter(|s| s.id == id)
+            .and_then(|s| s.job.take())
+            .ok_or_else(|| ctext(TEXT_NO_SESSION))?;
+        let mode = text_arg(mode, mode_len).ok_or_else(|| ctext(TEXT_INVALID))?;
+        let value = text_arg(value, value_len).ok_or_else(|| ctext(TEXT_INVALID))?;
+        let pin = text_arg(pin, pin_len).ok_or_else(|| ctext(TEXT_INVALID))?;
+        let args = match mode.as_str() {
+            "create" => vec!["create".to_string(), value, pin],
+            "open" => vec!["open".to_string(), value],
+            "join" => vec!["join-code".to_string(), value],
+            _ => return Err(ctext(TEXT_BAD_MODE)),
+        };
+        crate::network::secure::secure_init();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        rt.block_on(async {
+            tokio::select! {
+                result = board::run_session(args, rx, |e| {
+                    if !dispatch(ctx, sink, e) {
+                        // 事件送不出去就结束会话：与 android 侧「回调失败即 close」同一条路径。
+                        close_session(id);
+                    }
+                }) => result,
+                _ = cancel => Ok(()),
+            }
+        })
+    });
+    close_session(id);
+    to_c_string(result.err().unwrap_or_default())
+}
+
+/// 投递一条输入。`kind` 与 `android.rs::send` 是同一套编号：
+///
+/// | kind | 含义 | `text` | `data` |
+/// | --- | --- | --- | --- |
+/// | 0 | 发言 | 正文（非空，≤ `MAX_TEXT`） | 不用 |
+/// | 1 | 生成邀请码 | 不用 | 不用 |
+/// | 2 | 发附件 | 文件名 | 字节（≤ 8 MiB） |
+/// | 3 | 移除成员 | 设备标识 | 不用 |
+/// | 4 | 标记邀请码已展示 | 邀请码 | 不用 |
+/// | 5 | 忘记本机凭据 | 不用 | 不用 |
+/// | 6 | 种子直传 | 本机绝对路径 | 不用 |
+/// | 7 | `/pull` | 完整或 12 位以上前缀的 cid | 不用 |
+/// | 8 | `/drop` | 同 7 | 不用 |
+///
+/// 返回 [`NYARL_OK`] 表示已受理，其余见错误码。对应 `Java_..._send`。
+#[no_mangle]
+pub extern "C" fn nyarl_send(
+    id: i64,
+    kind: i32,
+    text: *const u8,
+    text_len: usize,
+    data: *const u8,
+    data_len: usize,
+) -> i32 {
+    guard(NYARL_ERR_INTERNAL, || {
+        let sender = ACTIVE
+            .lock()
+            .as_ref()
+            .filter(|s| s.id == id)
+            .map(|s| s.input.clone());
+        let Some(sender) = sender else {
+            return NYARL_ERR_NO_SESSION;
+        };
+        let Some(text) = text_arg(text, text_len) else {
+            return NYARL_ERR_INVALID;
+        };
+        let action = match kind {
+            0 if !text.trim().is_empty() && text.len() <= board::MAX_TEXT => BoardInput::Say(text),
+            1 => BoardInput::Invite,
+            2 => {
+                let Ok(name) = sanitize_download_basename(&text) else {
+                    return NYARL_ERR_INVALID;
+                };
+                // 空文件在 Swift 侧是 nil 指针 + 长度 0，和 Java 的空数组一样要能发出去。
+                if name.len() > 255 || data_len > board::FILE_LIMIT {
+                    return NYARL_ERR_INVALID;
+                }
+                let Some(bytes) = (unsafe { arg_bytes(data, data_len, board::FILE_LIMIT) }) else {
+                    return NYARL_ERR_INVALID;
+                };
+                let mut copy = Zeroizing::new(Vec::with_capacity(bytes.len()));
+                copy.extend_from_slice(bytes);
+                BoardInput::File(Attachment {
+                    name,
+                    data: Arc::new(copy),
+                })
+            }
+            3 => BoardInput::Remove(text),
+            4 => BoardInput::Displayed(text),
+            5 => BoardInput::Forget,
+            // 6/7/8 走拉取通道：后端入口只有 CLI 串（BoardInput::Terminal），与桌面 GUI 同一条路。
+            6 => {
+                // 路径由 Swift 侧落在 app 容器里；不存在或不是普通文件就不派发。
+                if !Path::new(&text).metadata().is_ok_and(|m| m.is_file()) {
+                    return NYARL_ERR_INVALID;
+                }
+                BoardInput::Terminal(format!("/offer {text}"))
+            }
+            7 if is_cid_arg(&text) => BoardInput::Terminal(format!("/pull {text}")),
+            8 if is_cid_arg(&text) => BoardInput::Terminal(format!("/drop {text}")),
+            _ => return NYARL_ERR_INVALID,
+        };
+        match sender.try_send(action) {
+            Ok(()) => NYARL_OK,
+            Err(_) => NYARL_ERR_BUSY,
+        }
+    })
+}
+
+/// 设数据根与房间密钥。对应 `Java_..._configure`，但 iOS 上密钥这条分支还没接线：
+///
+/// - `key_len == 0`：只设数据根（`brand::set_data_root`，进程内只生效一次），返回 [`NYARL_OK`]。
+///   房间根随之变成 `<dir>/rooms-v6` 与 `<dir>/rooms-v7`。
+/// - `key_len == 32`：返回 [`NYARL_ERR_UNSUPPORTED`]，**不读也不收**这 32 字节：
+///   现在没有 Keychain → 房间存储密钥的注入点，收下等于让人以为它生效了（README §4.2）。
+/// - 其它长度：返回 [`NYARL_ERR_INVALID`]。
+#[no_mangle]
+pub extern "C" fn nyarl_configure(
+    dir: *const u8,
+    dir_len: usize,
+    _key: *const u8,
+    key_len: usize,
+) -> i32 {
+    guard(NYARL_ERR_INTERNAL, || {
+        let Some(dir) = text_arg(dir, dir_len) else {
+            return NYARL_ERR_INVALID;
+        };
+        if dir.is_empty() || !matches!(key_len, 0 | 32) {
+            return NYARL_ERR_INVALID;
+        }
+        if key_len == 0 {
+            crate::brand::set_data_root(Path::new(&dir));
+            return NYARL_OK;
+        }
+        NYARL_ERR_UNSUPPORTED
+    })
+}
+
+/// 这台机器上保存过的房间号（UTF-8 JSON 字符串数组）。对应 `..._rooms`。
+/// 返回值由 **调用方** 用 [`nyarl_string_free`] 释放；失败（panic 兜底）返回 NULL。
+#[no_mangle]
+pub extern "C" fn nyarl_rooms() -> *mut c_char {
+    guard(std::ptr::null_mut(), || {
+        to_c_string(json!(board::saved_rooms()).to_string())
+    })
+}
+
+/// 只删本机对这个房间的凭据（不动群里的其它设备）。对应 `..._forgetLocal`。
+#[no_mangle]
+pub extern "C" fn nyarl_forget_local(room: *const u8, room_len: usize) -> i32 {
+    guard(NYARL_ERR_INTERNAL, || {
+        let Some(room) = text_arg(room, room_len) else {
+            return NYARL_ERR_INVALID;
+        };
+        match board::forget_local(&room) {
+            Ok(()) => NYARL_OK,
+            Err(_) => NYARL_ERR_FAILED,
+        }
+    })
+}
+
+/// 释放 `nyarl_run` / `nyarl_rooms` 交出的字符串。传 NULL 是空操作；同一个指针只能释放一次。
+#[no_mangle]
+pub extern "C" fn nyarl_string_free(ptr: *mut c_char) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: 指针只来自本模块的 `CString::into_raw`，调用方按契约只释放一次。
+    drop(unsafe { CString::from_raw(ptr) });
+}
+
+/// 事件 → (meta JSON, 附件字节)。标签表与 `android.rs::dispatch` 一一对应（两处同时改）。
+/// 返回 false 表示事件送不出去（`sink` 为 NULL）。
+fn dispatch(ctx: *mut c_void, sink: Option<EventSink>, event: BoardEvent) -> bool {
+    use BoardEvent::*;
+    let meta = match event {
+        RoomReady {
+            room,
+            device,
+            members,
+            ..
+        } => json!(["ready", device, members, room]),
+        DisplayToken(key) => json!(["display", key]),
+        Connected {
+            device, members, ..
+        } => json!(["connected", device, members]),
+        Members(ids) => json!(["members", ids]),
+        // 待批列表只有桌面房主界面有入口；iOS 骨架没有这个页面，收下不发。
+        Pending(_) => return true,
+        Sync(ids) => json!(["sync", ids]),
+        Invite(code) => json!(["invite", code]),
+        Message { author, text } => json!(["message", author, text]),
+        File { author, file } => {
+            let received = author.is_some();
+            let meta = json!(["file", author, file.name, file.data.len()]);
+            return notify(ctx, sink, meta, received.then_some(file.data.as_slice()));
+        }
+        Submitted { digest, total } => json!(["submitted", hex::encode(digest), total]),
+        Delivered { author, digests } => json!([
+            "delivered",
+            author,
+            digests.iter().map(hex::encode).collect::<Vec<_>>()
+        ]),
+        Card {
+            name,
+            size,
+            cid,
+            seeds,
+        } => json!(["card", name, size, cid, seeds]),
+        Pull {
+            name, done, total, ..
+        } => json!(["pull", name, done, total]),
+        PullDone {
+            name, path, size, ..
+        } => json!(["pulldone", name, path, size]),
+        PullFailed { reason } => json!(["pullfail", reason]),
+        // 分块上传被中继以空间不足拒掉后改走直传：接成一条提示，和 android 侧同一句话。
+        SeedFallback { name, size } => json!([
+            "notice",
+            format!("{name} · {size} 字节：房间空间不足，已改为直传")
+        ]),
+        Info(line) => json!(["notice", line]),
+        // 拒绝/失败走单独标签：界面靠它把「下载中…」复位成可重试；Info 只是提示。
+        Problem(line) => json!(["problem", line]),
+        Removed => json!(["removed"]),
+    };
+    notify(ctx, sink, meta, None)
+}
+
+fn notify(ctx: *mut c_void, sink: Option<EventSink>, meta: Value, data: Option<&[u8]>) -> bool {
+    let Some(sink) = sink else {
+        return false;
+    };
+    let json = meta.to_string();
+    let (data_ptr, data_len) = match data {
+        Some(bytes) => (bytes.as_ptr(), bytes.len()),
+        None => (std::ptr::null(), 0),
+    };
+    sink(ctx, json.as_ptr(), json.len(), data_ptr, data_len);
+    true
+}
+
+/// 文本参数上限：放得下 app 容器里的绝对路径、邀请码与 4096 字节正文。
+const MAX_ARG: usize = 8 * 1024;
+
+/// 拉取通道的 cid 参数：完整 64 位或至少 12 位前缀，只收小写十六进制（与后端 resolve 一致）。
+fn is_cid_arg(cid: &str) -> bool {
+    (12..=64).contains(&cid.len())
+        && cid
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// 读一段只读字节。
+///
+/// # Safety
+/// `ptr` 必须指向至少 `len` 字节的可读内存，且在返回的切片使用期间保持有效。
+unsafe fn arg_bytes<'a>(ptr: *const u8, len: usize, cap: usize) -> Option<&'a [u8]> {
+    if len > cap {
+        return None;
+    }
+    if ptr.is_null() {
+        return if len == 0 { Some(&[]) } else { None };
+    }
+    Some(std::slice::from_raw_parts(ptr, len))
+}
+
+fn text_arg(ptr: *const u8, len: usize) -> Option<String> {
+    let bytes = unsafe { arg_bytes(ptr, len, MAX_ARG)? };
+    std::str::from_utf8(bytes).ok().map(str::to_owned)
+}
+
+fn to_c_string(text: String) -> *mut c_char {
+    // C 字符串不能含 NUL：文案来自本进程，理论上没有；真撞上就交 NULL 让调用方按失败处理。
+    CString::new(text).map_or(std::ptr::null_mut(), CString::into_raw)
+}

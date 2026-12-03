@@ -4,14 +4,13 @@
 //! 申请时刻另记在 [`Ticket::claimed_at`]；批准与拒绝都按 `who` 定位，因为房主看到的就是指纹。
 //! 落盘与内存换入由 `change` 统一负责，这里只算新状态。
 
-use super::super::{ticket_ttl, OpenInvite, Waiting};
+use super::super::{full_message, ticket_ttl, OpenInvite, Waiting, MAX_TICKETS};
 use super::*;
-use crate::network::board::SLOTS;
+use crate::network::board::MAX_MEMBERS;
 
-/// 每房未使用（尚未被认领）的邀请码上限。
-const MAX_TICKETS: usize = 16;
 /// 每房待批申请上限：一张票只装一份 claim，所以它同时也是 claim 总数的上限。
-const MAX_PENDING: usize = 16;
+/// 与成员上限同值：31 个人一起申请时，多出来的那份不该被队列上限（旧值 16）挡回去。
+pub(super) const MAX_PENDING: usize = MAX_MEMBERS;
 /// 单份申请正文的上限（字节）：与 `Join` 的校验同一个数。
 const MAX_REQUEST: usize = 20_000;
 
@@ -76,8 +75,8 @@ pub(super) fn legacy(r: &Room, t: u64) -> Option<(Id, Id, String)> {
 
 /// 签一张票：时效由房主申报，中继按 [`ticket_ttl`] 钳制并落定 `until`（房主时钟不参与）。
 pub(super) fn issue(r: &mut Room, tag: &Id, ttl_secs: u32, t: u64) -> Result<()> {
-    if r.members.len() >= SLOTS {
-        return Err("群已满（8 台设备）".into());
+    if r.members.len() >= MAX_MEMBERS {
+        return Err(full_message().into());
     }
     if r.tickets.values().filter(|k| k.claim.is_none()).count() >= MAX_TICKETS {
         return Err("待使用的邀请码过多".into());
@@ -118,8 +117,8 @@ pub(super) fn join(
         return Err("申请过大".into());
     }
     // 满员直接拒，不让第 N+1 台设备先占住一份 claim、再在房主批准时失败。
-    if r.members.len() >= SLOTS {
-        return Err("群已满（8 台设备）".into());
+    if r.members.len() >= MAX_MEMBERS {
+        return Err(full_message().into());
     }
     if r.tickets.get(tag).is_none() {
         return Err(match before {
@@ -182,7 +181,7 @@ pub(super) fn rotate(
     remove: Option<Id>,
     packets: &[(Id, String)],
 ) -> Result<Vec<(String, BTreeSet<Id>, bool)>> {
-    if previous != r.epoch || packets.len() > SLOTS || add.is_some() && remove.is_some() {
+    if previous != r.epoch || packets.len() > MAX_MEMBERS || add.is_some() && remove.is_some() {
         return Err("成员状态已变化".into());
     }
     if let Some((tag, new)) = add {

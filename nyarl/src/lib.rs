@@ -22,6 +22,9 @@ pub mod transport_policy;
 // daemon, account database, Tor launcher, or windowing toolkit.
 #[cfg(target_os = "android")]
 mod android;
+// iOS 骨架：同一套 live-room 实现，导出 C ABI（Swift 壳经静态库调用）。
+#[cfg(target_os = "ios")]
+mod ios;
 #[cfg(target_os = "android")]
 mod auth {
     pub(crate) mod time;

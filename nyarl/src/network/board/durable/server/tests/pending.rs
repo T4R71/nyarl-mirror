@@ -4,7 +4,8 @@
 //! 列表内容、`Reply` 变体、内存里的票据与名册、磁盘上的文件。
 
 use super::*;
-use crate::network::board::SLOTS;
+use crate::network::board::durable::MAX_TICKETS;
+use crate::network::board::MAX_MEMBERS;
 
 /// 房主签一张票，`ttl_secs` 就是邀请码里申报的时效（0 = 旧客户端，不带这一项）。
 fn ticket(hub: &Hub, room: &str, owner: &str, tag: &str, ttl_secs: u32) -> Result<Reply> {
@@ -201,7 +202,7 @@ fn an_expired_code_is_refused_and_a_legacy_ticket_lasts_six_hundred_seconds() {
     );
 }
 
-/// 满员时 `Join` 直接拒：不让第 9 台设备先占住一份 claim，再在房主批准时失败。
+/// 满员时 `Join` 直接拒：不让第 MAX_MEMBERS + 1 台设备先占住一份 claim，再在房主批准时失败。
 #[test]
 fn a_full_room_refuses_join_before_it_takes_a_claim() {
     let (_dir, hub) = open();
@@ -211,17 +212,17 @@ fn a_full_room_refuses_join_before_it_takes_a_claim() {
     {
         let mut all = hub.rooms.lock();
         let members = &mut all.get_mut(&room).unwrap().room.members;
-        for i in 0..SLOTS - 1 {
+        for i in 0..MAX_MEMBERS - 1 {
             members.insert(format!("{:064x}", i + 1));
         }
-        assert_eq!(members.len(), SLOTS, "名册填到上限");
+        assert_eq!(members.len(), MAX_MEMBERS, "名册填到上限");
     }
     let joiner = cipher::Keys::new().public();
     let err = join(&hub, &room, &joiner.ed, &tag, "申请")
         .err()
         .expect("满员时不该收申请")
         .to_string();
-    assert_eq!(err, "群已满（8 台设备）");
+    assert_eq!(err, format!("群已满（{MAX_MEMBERS} 台设备）"));
     let all = hub.rooms.lock();
     assert!(
         all.get(&room)
@@ -551,23 +552,28 @@ fn claim_bytes_count_against_the_hub_quota() {
     );
 }
 
-/// 每房待批上限 16：第 17 条被拒；带 claim 的票不占“未用码”的名额，所以那时还能签新票。
+/// 每房待批上限 = 成员上限：第 MAX_MEMBERS + 1 条被拒（否则满员房凑不齐时会被自己的
+/// 队列上限挡回去）；带 claim 的票不占“未用码”的名额，所以那时还能签新票。
 #[test]
-fn pending_claims_are_capped_at_sixteen_per_room() {
+fn pending_claims_are_capped_at_the_room_capacity() {
     let (_dir, hub) = open();
     let (_owner, public, room) = create(&hub);
     let joiner = cipher::Keys::new().public();
-    for i in 0..16 {
+    for i in 0..MAX_MEMBERS {
         let tag = format!("{:064x}", i + 1);
         ticket(&hub, &room, &public.ed, &tag, DEFAULT_TTL).unwrap();
         join(&hub, &room, &joiner.ed, &tag, "申请").unwrap();
     }
-    assert_eq!(waiting(&hub, &room, &public.ed).len(), 16, "满 16 条待批");
+    assert_eq!(
+        waiting(&hub, &room, &public.ed).len(),
+        MAX_MEMBERS,
+        "待批条数 = 成员上限"
+    );
     let extra = "ff".repeat(32);
     ticket(&hub, &room, &public.ed, &extra, DEFAULT_TTL).unwrap();
     let err = join(&hub, &room, &joiner.ed, &extra, "申请")
         .err()
-        .expect("第 17 条待批要被拒")
+        .expect("第 MAX_MEMBERS + 1 条待批要被拒")
         .to_string();
     assert_eq!(err, "待批申请过多，请等房主处理后重试");
     let all = hub.rooms.lock();
@@ -583,14 +589,15 @@ fn pending_claims_are_capped_at_sixteen_per_room() {
         "被拒的申请不许占位"
     );
     drop(all);
-    // 未用码的名额单独算 16 张：`extra` 还空着，再签 15 张就满，之后报「待使用的邀请码过多」。
-    for i in 0..15 {
+    // 未用码的名额单独算 `MAX_TICKETS` 张：`extra` 还空着，再签 `MAX_TICKETS - 1` 张就满，
+    // 之后报「待使用的邀请码过多」。
+    for i in 0..MAX_TICKETS - 1 {
         let tag = format!("{:064x}", i + 0x100);
         ticket(&hub, &room, &public.ed, &tag, DEFAULT_TTL).unwrap();
     }
     let err = ticket(&hub, &room, &public.ed, &"ee".repeat(32), DEFAULT_TTL)
         .err()
-        .expect("第 17 张未用码要被拒")
+        .expect("第 MAX_TICKETS + 1 张未用码要被拒")
         .to_string();
     assert_eq!(err, "待使用的邀请码过多");
 }

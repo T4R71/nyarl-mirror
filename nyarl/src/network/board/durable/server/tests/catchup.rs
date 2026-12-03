@@ -288,6 +288,7 @@ fn the_global_control_share_degrades_control_before_normal_delivery() {
                     room: room(&[who, 'd'], queue),
                     signal: watch::channel(0).0,
                     io: Arc::new(Mutex::new(())),
+                    journal: Journal::memory(),
                 },
             );
         }
@@ -531,6 +532,7 @@ fn the_control_ledger_yields_before_the_total_quota_does() {
                 room,
                 signal: watch::channel(0).0,
                 io: Arc::new(Mutex::new(())),
+                journal: Journal::memory(),
             },
         );
         // 配额刚好用满：12 MiB control + 4 MiB 消息。

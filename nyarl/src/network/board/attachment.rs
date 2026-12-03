@@ -1,4 +1,4 @@
-use super::{group::Group, Result, SLOTS};
+use super::{group::Group, Result, LIVE_SLOTS};
 use crate::basename::sanitize_download_basename;
 use sha2::{Digest, Sha256};
 use std::{
@@ -123,7 +123,7 @@ impl Receiving {
             return Err("文件片段长度无效".into());
         }
         if offset == 0 {
-            if !self.0.contains_key(author) && self.0.len() >= SLOTS {
+            if !self.0.contains_key(author) && self.0.len() >= LIVE_SLOTS {
                 return Err("同时接收的文件过多".into());
             }
             self.0.insert(

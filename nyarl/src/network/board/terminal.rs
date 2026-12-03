@@ -37,6 +37,16 @@ pub(crate) enum BoardInput {
     },
 }
 
+/// 一条待批申请（界面用）：申请设备、指纹短码、申请与到期时刻（Unix 秒）。
+#[derive(Clone, Debug)]
+pub(crate) struct WaitEntry {
+    pub who: String,
+    pub short: String,
+    pub claimed_at: u64,
+    pub expires_at: u64,
+    pub old: bool,
+}
+
 pub(crate) enum BoardEvent {
     RoomReady {
         room: String,
@@ -60,6 +70,8 @@ pub(crate) enum BoardEvent {
         text: String,
     },
     Members(Vec<String>),
+    /// 房主的待批申请：每次全量，空列表表示没有（界面据此收起区块）。
+    Pending(Vec<WaitEntry>),
     Sync(Vec<String>),
     Submitted {
         digest: [u8; 32],
@@ -210,6 +222,7 @@ impl BoardEvent {
                 format!("{}  {text}", author.as_ref().map_or("我", |id| &id[..12]))
             }
             Self::Members(_) => "群成员已更新".into(),
+            Self::Pending(items) => pending_text(items),
             Self::Sync(ids) if ids.is_empty() => "当前没有待确认的成员".into(),
             Self::Sync(ids) => format!(
                 "{} 位成员近期未确认群名单，仍可发送（{}）",
@@ -264,6 +277,35 @@ impl BoardEvent {
             Self::Problem(message) => message.clone(),
         }))
     }
+}
+
+/// 待批列表的终端文案：与 GUI 用同一份 [`WaitEntry`]，行序就是 `/approve` 的序号。
+#[cfg(not(target_os = "android"))]
+fn pending_text(items: &[WaitEntry]) -> String {
+    if items.is_empty() {
+        return "没有待批的加入申请".to_owned();
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut text = String::new();
+    for (i, item) in items.iter().enumerate() {
+        let waited = now.saturating_sub(item.claimed_at);
+        let left = item.expires_at.saturating_sub(now);
+        let old = if item.old {
+            "（旧版邀请码）"
+        } else {
+            ""
+        };
+        text.push_str(&format!(
+            "{}) {} 已等待 {waited} 秒 · 剩 {left} 秒{old}\n",
+            i + 1,
+            item.short
+        ));
+    }
+    text.push_str("批准 /approve 序号 · 拒绝 /reject 序号（拒绝即作废那张邀请码）");
+    text
 }
 
 const USAGE: &str = "nyarl group create HOST:PORT TLS_PIN\nnyarl group join HOST:PORT TLS_PIN OWNER_FINGERPRINT\n.onion 地址可追加 --bridge-file PATH";
@@ -740,6 +782,32 @@ mod tests {
             author: Some("0123456789ab".into()),
             text: text.into(),
         }
+    }
+
+    #[test]
+    fn pending_cli_text_keeps_the_queue_lines_and_the_next_step() {
+        let items = vec![
+            WaitEntry {
+                who: "a".repeat(64),
+                short: "aaaaaaaa".into(),
+                claimed_at: 1_000,
+                expires_at: 2_000,
+                old: false,
+            },
+            WaitEntry {
+                who: "b".repeat(64),
+                short: "bbbbbbbb".into(),
+                claimed_at: 1_000,
+                expires_at: 2_000,
+                old: true,
+            },
+        ];
+        let text = pending_text(&items);
+        assert!(text.starts_with("1) aaaaaaaa 已等待 "), "{text}");
+        assert!(text.contains("2) bbbbbbbb"), "{text}");
+        assert!(text.contains("（旧版邀请码）"), "{text}");
+        assert!(text.ends_with("批准 /approve 序号 · 拒绝 /reject 序号（拒绝即作废那张邀请码）"));
+        assert_eq!(pending_text(&[]), "没有待批的加入申请");
     }
 
     #[test]

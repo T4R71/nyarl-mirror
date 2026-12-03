@@ -14,17 +14,20 @@ use std::{
     sync::Arc,
 };
 use tokio::sync::mpsc;
-use tokio::time::Instant;
 
 mod disk;
 mod gap;
+mod journal;
+mod layout;
+pub(in crate::network::board::durable) mod migrate;
 mod pending;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-use super::stats::{self, Phase};
-pub(in crate::network::board::durable) use disk::Disk;
+mod wipe;
+mod writer;
+pub(in crate::network::board::durable) use disk::{Disk, Saved};
 use gap::Lost;
+pub(in crate::network::board::durable) use layout::Split;
 
 /// 一次启动最多撤回几张上次留下的卡片：每一条都是一次中继往返，账上正常就一两张。
 const STALE_PER_START: usize = 16;
@@ -106,6 +109,16 @@ async fn accept(d: &Disk, c: Command) -> Result<()> {
         _ => Err("中继回复无效".into()),
     }
 }
+/// 建房 / 入群时的回复：房间已经不在了（解散或回收）就地清掉本机副本，会话带一条人话结束。
+///
+/// 其余回复照旧：`Ok` 往下走，别的都是协议错。
+fn gone(dir: &Path, id: &str, reply: Reply) -> Result<()> {
+    match reply {
+        Reply::Ok => Ok(()),
+        Reply::Dissolved { reason } => Err(wipe::ending(dir, id, &reason).into()),
+        _ => Err("中继回复无效".into()),
+    }
+}
 
 async fn commit_admin(d: &mut Disk, store: &Store) -> Result<()> {
     let cmd = d
@@ -171,15 +184,18 @@ struct Chat<'a, F: FnMut(Ev)> {
     pulls_inbox: mpsc::UnboundedReceiver<PullEvent>,
     /// L28：读不出来的那一段（只报一次，见 gap.rs）
     lost: Lost,
+    /// 房主本代 op 1 还欠着一次补发：装代之后置位，等这一段读完再发（见 announce_room_key）
+    room_key_pending: bool,
 }
 impl<F: FnMut(Ev)> Chat<'_, F> {
+    /// 回执：先持久后确认——日志里那条 `Recv` 落盘之后，才让中继把这条从队列里划掉。
+    ///
+    /// 待确认位本身只在内存（设计 §3.6）：崩了只是多一轮重投，重投由 `seen` 吃掉。
     async fn ack(&mut self) -> Result<()> {
         if let Some(key) = self.d.ack.clone() {
+            self.store.persist_ack(&self.d)?;
             accept(&self.d, Command::Ack { key }).await?;
             self.d.ack = None;
-            self.store.save(&self.d)?;
-            #[cfg(test)]
-            stats::bump(Phase::Ack);
         }
         Ok(())
     }
@@ -216,7 +232,9 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
                 blob,
             } => {
                 if key != id(blob.as_bytes()) {
-                    return Err("投递摘要无效".into());
+                    // C2：摘要不符只跳过这一条（下一轮 NextAfter 越过去），不结束会话
+                    self.mismatch(key);
+                    return Ok(());
                 }
                 if control {
                     // L28：已越过的代次直接确认、缺代的这一段降级；只有相邻代要装
@@ -234,7 +252,7 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
                     let installed = match installed {
                         Ok(installed) => installed,
                         // 相邻代却装不上（链密钥对不上、包已损坏）：这一代只有这一条副本，
-                        // 先不确认、退避重试几次（见 gap.rs 的 Retry），仍装不上才降级。
+                        // 先不确认、退避重试几次（见 gap.rs 的 Retry），用尽就停下来等重启。
                         Err(_) => {
                             self.lost.defer(key, epoch, blob);
                             return Ok(());
@@ -242,6 +260,10 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
                     };
                     self.adopt(key, installed).await?;
                 } else {
+                    if self.room_key_pending {
+                        // 这一段补读完了（第一条正常投递）：本代的 op 1 这时候才发得出去
+                        self.announce_room_key().await;
+                    }
                     let payload = match self.d.deliver(&self.store, epoch, &blob) {
                         Ok(Some(payload)) => payload,
                         // 崩溃前已读过、位置也落了盘：同一条重投直接确认掉，不再投一次
@@ -317,6 +339,9 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
                     (self.emit)(Ev::DisplayToken(key));
                 }
             }
+            // 房间被解散（房主长期未上线）或被回收：按 reason 决定删不删本机副本，
+            // 然后用一条人话结束会话（设计 §2.5）
+            Reply::Dissolved { reason } => return self.dissolved(&reason),
             Reply::Removed if self.d.joining.is_some() => {
                 // 等批准时收到 Removed：房主拒绝了申请，或那张码已过期 / 被作废。
                 // 会话到此结束；用户拿新房主的码重跑 join-code 会用新码重建申请（见 session）。
@@ -338,35 +363,10 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
         d.ack = Some(key);
         self.store.save(d)?;
         (self.emit)(d.ready());
-        // 成员变更之后房主补发一次本代的 op 1（幂等，设计 §4.4）
-        self.announce_room_key().await;
+        // 成员变更之后房主补发一次本代的 op 1（幂等，设计 §4.4）：补读期间先欠着，
+        // 等这一段读完再发（见 announce_room_key）
+        self.room_key_pending = true;
         Ok(())
-    }
-    /// 下一次装代重试到点的时刻：到点之前主循环不再向中继要下一条。
-    fn retry_due(&self) -> Option<Instant> {
-        self.lost.due()
-    }
-    /// 到点再装一次那一代：装上了照常往下走；仍装不上就再排一次退避，三次都用尽才按空洞
-    /// 处理（确认掉、只报一次「读不到」），免得一直堵着后面的消息。
-    async fn retry_install(&mut self) -> Result<()> {
-        let Some(retry) = self.lost.take() else {
-            return Ok(());
-        };
-        let installed = cipher::install(
-            &self.d.room,
-            &self.d.who,
-            retry.epoch,
-            &retry.blob,
-            self.d.chain,
-            self.d.joining.as_ref().map(|j| &j.keys),
-        );
-        match installed {
-            Ok(installed) => self.adopt(retry.key, installed).await,
-            Err(e) => match self.lost.failed(retry) {
-                Some(key) => self.hole(key, Some(e.to_string())),
-                None => Ok(()),
-            },
-        }
     }
     /// 把拉取通道的事件翻成界面文本：`BoardEvent` 加新变体会让 `src/ui/gui/board.rs` 的
     /// 穷尽 match 编译不过（该文件不在本次可改范围），所以走既有的 Info/Problem。
@@ -398,23 +398,6 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
             },
         };
         (self.emit)(ev);
-    }
-    /// 读不开的投递：缺房间密钥就请房主补发 op 1，否则按旧做法跳过并不确认（设计 §4.4）
-    async fn rejected(&mut self, epoch: u64, key: Id) -> Result<()> {
-        // L28：代次比本机新——这一段的成员更新包已经不在中继上了，这些消息永远解不开
-        if epoch > self.d.n() {
-            return self.hole(key, None);
-        }
-        self.skip = Some(key);
-        if self.d.epoch.as_ref().is_some_and(|e| !e.has_room_key()) {
-            (self.emit)(Ev::Problem("房间密钥未安装，已向房主请求重发。".into()));
-            let _ = self.request_room_key().await;
-        } else {
-            (self.emit)(Ev::Problem(
-                "有一条消息未通过校验，已跳过，未发送确认。".into(),
-            ));
-        }
-        Ok(())
     }
     /// 房间密钥控制帧：op 1 只认房主，op 2 只由房主响应（设计 §4.3）
     async fn control(&mut self, key: Id, payload: Payload) -> Result<()> {
@@ -517,19 +500,25 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
     }
 
     /// 房主补发本代的 op 1：同一把 key、新 nonce（绕开中继按内容去重，设计 §4.4）
+    ///
+    /// 这条 `Post` 必须与中继当前代同代，否则被拒成 `Denied`（`server.rs` 的
+    /// `epoch != r.epoch`）。补读会连着装上好几代，中间那几代的通告本来也送不出去（每发
+    /// 一次还要整份落一次盘），所以装代时只欠着，等这一段读完再发一次（设计 §5.2）。
     async fn announce_room_key(&mut self) {
-        if let Err(e) = self.publish_room_key().await {
-            (self.emit)(Ev::Problem(e.to_string()));
+        self.room_key_pending = false;
+        match self.publish_room_key().await {
+            Err(e) if !e.is::<Denied>() => (self.emit)(Ev::Problem(e.to_string())),
+            _ => {}
         }
     }
     async fn publish_room_key(&mut self) -> Result<()> {
-        let Some((epoch, blob)) = self.room_key_frame()? else {
+        let Some((epoch, counter, blob)) = self.room_key_frame()? else {
             return Ok(());
         };
-        self.publish(epoch, blob).await
+        self.publish(epoch, counter, blob).await
     }
-    /// 本代 op 1 的密文；不是房主或本代还没有房间密钥时返回 None
-    fn room_key_frame(&mut self) -> Result<Option<(u64, String)>> {
+    /// 本代 op 1 的密文与这次发送占用的代内计数；不是房主或本代还没有房间密钥时返回 None
+    fn room_key_frame(&mut self) -> Result<Option<(u64, u32, String)>> {
         let d = &mut self.d;
         let Some(members) = d.admin.as_ref().map(|a| &a.members) else {
             return Ok(None);
@@ -541,35 +530,39 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
             return Ok(None);
         };
         let frame = cipher::control_delivery(members, handoff.generation, &handoff.key)?;
+        let counter = epoch.encrypt_counter()?;
         let blob = epoch.post_control(&d.keys, &d.room, &frame)?;
-        Ok(Some((epoch.n, blob)))
+        Ok(Some((epoch.n, counter, blob)))
     }
     /// op 2：任何成员可发、body 空、不含秘密（设计 §4.3）
     async fn request_room_key(&mut self) -> Result<()> {
-        let (epoch, blob) = {
+        let (epoch, counter, blob) = {
             let d = &mut self.d;
             let state = d.epoch.as_mut().ok_or("尚未加入房间")?;
+            let counter = state.encrypt_counter()?;
             (
                 state.n,
+                counter,
                 state.post_control(&d.keys, &d.room, &ctl::request())?,
             )
         };
-        self.publish(epoch, blob).await
+        self.publish(epoch, counter, blob).await
     }
     /// 发一条用户内容：先落盘再入网，回复丢失时用同一密文重发一次
     async fn commit(&mut self, name: &str, data: &[u8]) -> Result<()> {
-        let (epoch, blob) = {
+        let (epoch, counter, blob) = {
             let d = &mut self.d;
             let state = d.epoch.as_mut().ok_or("尚未加入房间")?;
-            (state.n, state.post(&d.keys, &d.room, name, data)?)
+            // 这次发送要占用的代内计数：先算出来，日志里那条 Send 记录写的就是它
+            let counter = state.encrypt_counter()?;
+            (state.n, counter, state.post(&d.keys, &d.room, name, data)?)
         };
-        self.publish(epoch, blob).await
+        self.publish(epoch, counter, blob).await
     }
-    async fn publish(&mut self, epoch: u64, blob: String) -> Result<()> {
-        // Reserve the MLS sender generation on disk before its ciphertext can reach the relay.
-        self.store.save(&self.d)?;
-        #[cfg(test)]
-        stats::bump(Phase::Send);
+    async fn publish(&mut self, epoch: u64, counter: u32, blob: String) -> Result<()> {
+        // 发送代次先落盘：日志里一条 Send 记录 + sync_data（旧布局照旧整份落盘），
+        // 崩在中继收下之前也不会复用 generation + nonce（设计 §2.3、§3.4）。
+        self.store.reserve_send(&self.d, epoch, counter)?;
         let cmd = Command::Post { epoch, blob };
         if let Err(err) = accept(&self.d, cmd.clone()).await {
             if err.is::<Denied>() {
@@ -587,10 +580,8 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
             Input::Displayed(key) => {
                 if self.shown.as_ref() == Some(&key) {
                     self.shown = None;
+                    // 欠中继一次确认只记在内存：丢了重投一次，`seen` 会拦住重复展示（§3.6）
                     self.d.ack = Some(key);
-                    self.store.save(&self.d)?;
-                    #[cfg(test)]
-                    stats::bump(Phase::Display);
                 }
                 return Ok(true);
             }
@@ -698,7 +689,7 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
                 let tag = invite.tag();
                 let a = d.admin.as_mut().ok_or("只有群主能邀请")?;
                 a.tickets.retain(|_, (_, end)| *end > now());
-                if a.tickets.len() >= 16 {
+                if a.tickets.len() >= MAX_TICKETS {
                     return Err("待使用的邀请码过多".into());
                 }
                 let code = invite.encode()?;
@@ -803,6 +794,10 @@ pub(in crate::network::board) async fn session(
     mut input: mpsc::Receiver<Input>,
     mut emit: impl FnMut(Ev),
 ) -> Result<()> {
+    // 上个进程没删完的解散房间：启动时接着删（幂等，设计 §2.5）
+    for left in wipe::retry_pending() {
+        emit(Ev::Problem(left));
+    }
     let (mut d, store) = match args {
         [m, address, pin] if m == "create" => {
             let mut d = Disk::new(address, pin, None)?;
@@ -839,28 +834,30 @@ pub(in crate::network::board) async fn session(
         }
         _ => return Err("房间操作无效".into()),
     };
+    // 旧房间迁到新布局失败：旧文件照旧能开，这里报一句（错误里带着旧文件路径）
+    if let Some(note) = store.take_note() {
+        emit(Ev::Problem(note));
+    }
     if d.admin.as_ref().is_some_and(|a| !a.registered) {
-        accept(
+        let create = rpc(
             &d,
             Command::Create {
                 owner: d.keys.public(),
             },
         )
         .await?;
+        gone(store.dir(), &d.room, create)?;
         d.admin.as_mut().unwrap().registered = true;
         store.save(&d)?;
     }
     // 申请提交之后中继只把它记进待批队列：入群要等房主批准，不会自动放行（v7 票）。
     let mut submitted = false;
     if let Some(j) = &d.joining {
-        accept(
-            &d,
-            Command::Join {
-                tag: j.invite.tag(),
-                request: j.request.clone(),
-            },
-        )
-        .await?;
+        let join = Command::Join {
+            tag: j.invite.tag(),
+            request: j.request.clone(),
+        };
+        gone(store.dir(), &d.room, rpc(&d, join).await?)?;
         submitted = true;
     }
     if d.admin.as_ref().is_some_and(|a| a.txn.is_some()) {
@@ -900,6 +897,7 @@ pub(in crate::network::board) async fn session(
         pulls,
         pulls_inbox,
         lost: Lost::default(),
+        room_key_pending: false,
     };
     // 房主在会话开始时补发一次本代的 op 1（幂等，设计 §4.4）
     c.announce_room_key().await;
@@ -927,6 +925,9 @@ pub(in crate::network::board) async fn session(
         } else if let Some(at) = c.retry_due() {
             // 装代退避期间不再向中继要下一条：没确认的那一条还在队头，再要只会立刻重投
             tokio::select! {_=tokio::time::sleep_until(at)=>Event::Retry,a=input.recv()=>Event::Input(a),p=c.pulls_inbox.recv(),if pulls_open=>Event::Pull(p)}
+        } else if c.blocked() {
+            // C1：这一代装不上且不确认，停止消费——没确认的那一条留在队头等重启再试
+            tokio::select! {a=input.recv()=>Event::Input(a),p=c.pulls_inbox.recv(),if pulls_open=>Event::Pull(p)}
         } else {
             let next = c
                 .skip
