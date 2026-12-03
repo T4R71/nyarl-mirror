@@ -3,6 +3,8 @@ name: CI
 on:
   push:
   pull_request:
+  # 手动触发；packaging job 也在 tag push 时运行。
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -112,3 +114,88 @@ jobs:
       # 端到端用例（tests/*.rs）依赖本机端口与 TLS，这里不跑；只跑库内单测。
       - name: Test library
         run: cargo test --lib --all-features --locked
+
+  # 打包骨架。只在 tag push 或手动触发（workflow_dispatch）时运行，普通 push 与
+  # pull_request 不跑。与既有 job 一致：不启用缓存。
+  #
+  # Linux 只产出 .deb：AppImage 需要 appimagetool，发行版仓库里没有，CI 不下载
+  # 二进制作包。macOS 产出 Nyarl.app 与 zip；只有仓库里配了签名 secret 时才再跑
+  # 签名与公证。
+  #
+  # 未验证项（见 tools/release/README.md）：
+  # - upload-artifact 用的是 tag，不是仓库其余部分采用的 40 位 commit SHA；
+  #   未联网核实 SHA 前不要把它当成供应链固定。
+  # - 未在 GitHub 上实际跑过这个 job。
+  packaging:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux
+          - os: macos-latest
+            platform: macos
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: nyarl
+    # 公证凭据从 secret 读；缺失时对应步骤自行跳过，签名脚本缺参数会直接报错。
+    env:
+      NYARL_DEB_MAINTAINER: ${{ vars.NYARL_DEB_MAINTAINER }}
+      NYARL_MACOS_SIGNING_IDENTITY: ${{ secrets.NYARL_MACOS_SIGNING_IDENTITY }}
+      NYARL_APPLE_ID: ${{ secrets.NYARL_APPLE_ID }}
+      NYARL_APPLE_TEAM_ID: ${{ secrets.NYARL_APPLE_TEAM_ID }}
+      NYARL_APPLE_APP_PASSWORD: ${{ secrets.NYARL_APPLE_APP_PASSWORD }}
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@3cfd829add0beb9cf7406e52147d74ad3db19d01 # 1.96.0
+
+      # 编译 nyarl-gui 需要 X11 / wayland / fontconfig 开发包（与 linux job 同一份
+      # 清单），dpkg-dev 提供 dpkg-deb。
+      - name: Install Linux system dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            dpkg-dev
+
+      - name: Package .deb
+        if: matrix.platform == 'linux'
+        run: |
+          sh tools/release/linux/new-release-linux.sh \
+            --format deb \
+            --output-directory "$PWD/dist"
+
+      - name: Assemble Nyarl.app
+        if: matrix.platform == 'macos'
+        run: |
+          sh tools/release/macos/new-release-macos.sh \
+            --output-directory "$PWD/dist"
+
+      # 只在签名证书 secret 存在时运行；--app 取刚组装出的那一个 bundle。
+      # 用 ls -d 通配而不是 find -maxdepth：macOS 自带的 BSD find 没有 -maxdepth。
+      - name: Sign and notarize Nyarl.app
+        if: matrix.platform == 'macos' && env.NYARL_MACOS_SIGNING_IDENTITY != ''
+        run: |
+          app=$(ls -d dist/nyarl-*-macos-*/Nyarl.app | head -1)
+          test -n "$app"
+          sh tools/release/macos/sign-and-notarize-macos.sh --app "$app"
+
+      # path 相对仓库根，不受 defaults.run.working-directory 影响。
+      - name: Upload packaging artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nyarl-packaging-${{ matrix.platform }}
+          path: nyarl/dist/**
+          if-no-files-found: error

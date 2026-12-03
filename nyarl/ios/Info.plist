@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Info.plist 片段：只列本应用要覆盖的键，合并进 Xcode 生成的那份，不是完整 plist。
+  没有 UIApplicationSceneManifest：窗口由 AppDelegate 手工搭（见 NyarlApp/AppDelegate.swift）。
+-->
+<plist version="1.0">
+<dict>
+    <key>CFBundleDisplayName</key>
+    <string>Nyarl</string>
+    <key>UILaunchScreen</key>
+    <dict/>
+    <key>UISupportedInterfaceOrientations</key>
+    <array>
+        <string>UIInterfaceOrientationPortrait</string>
+    </array>
+    <key>UIApplicationSupportsMultipleScenes</key>
+    <false/>
+    <!--
+      刻意不声明 UIBackgroundModes，也不需要：房间连接是前台用的直连 TLS 长连接，
+      切到后台由系统挂起，回前台再重建会话。
+      后台模式只能在系统认可的理由下声明（音频、定位、VoIP、外部配件、蓝牙……）。
+      本应用没有这些功能，声明了既过不了审核，也会让人误以为退到后台还能收消息。
+      真要做「后台也能收」，得换成推送或 URLSession 后台任务，那是另一个产品决定，
+      见 README 的「后台与重连」。
+    -->
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>用于连接局域网内的房间中继。</string>
+</dict>
+</plist>

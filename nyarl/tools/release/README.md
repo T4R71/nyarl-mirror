@@ -232,6 +232,156 @@ nothing and replaces neither `Invoke-OfflineReleaseGate.ps1`, Authenticode signi
 COSE signature, nor `Test-SignedRelease.ps1`.
 
 
+## Linux: .deb and AppImage
+
+The Windows scripts in this directory are PowerShell. The Linux and macOS tooling is POSIX `sh`,
+so it lives in subdirectories of this one and keeps the same verb-noun naming:
+`linux/new-release-linux.sh`, `macos/new-release-macos.sh`, and
+`macos/sign-and-notarize-macos.sh`. Neither script downloads a tool: a missing `dpkg-deb`,
+`appimagetool`, `codesign`, or `notarytool` is an error, never a fetch.
+
+Build-time packages (Debian/Ubuntu names):
+
+| Package | Needed for |
+| --- | --- |
+| `cargo` 1.96.0 | `rust-toolchain.toml` pins the toolchain to 1.96.0 |
+| `dpkg-dev` | `dpkg-deb --root-owner-group --build` |
+| `gzip`, `coreutils`, `findutils`, `sed`, `awk`, `tar` | man pages, icon decode, checksums, staging |
+| `appimagetool` | only for `--format appimage` or `--format all`; it is not in the Ubuntu archive |
+
+The build also needs what compiling `nyarl-gui` needs, byte for byte the list the `linux` CI job
+installs: `libx11-dev`, `libxcursor-dev`, `libxrandr-dev`, `libxi-dev`, `libxkbcommon-dev`,
+`libwayland-dev`, `libfontconfig1-dev`.
+
+Runtime dependencies go into the control file as system package names, never as vendored or
+downloaded binaries:
+
+```
+libc6 (>= 2.31), libx11-6, libxkbcommon0, libxkbcommon-x11-0, libxcursor1, libxrandr2,
+libxi6, libwayland-client0, libfontconfig1, libfreetype6, libgl1, libegl1
+```
+
+```sh
+cd nyarl
+sh tools/release/linux/new-release-linux.sh --format deb
+sh tools/release/linux/new-release-linux.sh --format all --appimage-tool /path/to/appimagetool
+```
+
+The script runs `cargo build --release --locked --bins` (plus `--offline` when asked), stages the
+three binaries, and fills in the packaging files it cannot find in the tree: the desktop entry
+(`linux/desktop/nyarl.desktop`), the man pages (`linux/man/<name>.1`), and the icon
+(`assets/nyarl-256.png`, otherwise the committed `assets/nyarl-256.png.b64`). It then writes
+`SHA256SUMS` in `<hash>  <path>` form, sorted by path, and re-verifies it before reporting.
+
+| Artifact | Content |
+| --- | --- |
+| `dist/nyarl_<version>_<arch>.deb` | `/usr/bin/{nyarl,nyarl-gui,nyarl-relay}`, `/usr/share/applications/nyarl.desktop`, `/usr/share/icons/hicolor/256x256/apps/nyarl.png`, `/usr/share/man/man1/*.1.gz`, `/usr/share/doc/nyarl/copyright`, `DEBIAN/{control,md5sums}` |
+| `dist/nyarl-<version>-<appimage-arch>.AppImage` | `AppRun`, `nyarl.desktop`, `nyarl.png`, and the same `usr/` tree |
+| `dist/SHA256SUMS` | one line per artifact produced by this run |
+
+Options: `--format deb|appimage|all`, `--output-directory`, `--arch auto|amd64|arm64`,
+`--target`, `--maintainer` (or `NYARL_DEB_MAINTAINER`; when neither is set a placeholder is used
+and reported on stderr), `--appimage-tool` (or `NYARL_APPIMAGETOOL`), `--skip-build`, `--offline`,
+`--staging-directory`, `--keep-staging`. `SOURCE_DATE_EPOCH` clamps the staged file mtimes.
+
+Not verified on a Linux host, because none was available:
+
+- that `dpkg-deb` accepts the generated control/md5sums and that `dpkg -i`, `dpkg --verify`, and
+  `lintian` pass on a real Debian/Ubuntu machine;
+- that the dependency list is complete for every windowing backend, and that the generated
+  man pages render under `man`/`mandoc`;
+- that `appimagetool` (which was not installed) produces a runnable AppImage, that the bundled
+  runtime gets the `nyarl-gui` window up on X11 and on Wayland, and whether the glibc of the
+  build host is old enough for the intended distributions;
+- that a `.deb` built on a newer distribution installs on an older one;
+- that the desktop entry is accepted by a real desktop environment;
+- that `SOURCE_DATE_EPOCH` is enough for byte-identical reruns. The staged tree and every mtime
+  in it are identical between two runs, but the archive bytes come from `dpkg-deb`/`appimagetool`,
+  which did not run here.
+
+The packaging script itself was exercised on a host without `dpkg-deb`/`appimagetool` against
+stand-in tools, so staging, control, md5sums, man, icon, and checksum logic run; the tools that
+create the final archive did not run.
+
+## macOS: .app bundle, codesign, notarytool
+
+Two scripts, both POSIX `sh`: `macos/new-release-macos.sh` assembles `Nyarl.app`, and
+`macos/sign-and-notarize-macos.sh` signs, notarizes, and staples it. Assembly never touches a
+key and signing never rebuilds, so the bundle that is notarized is the bundle that was built.
+
+Requirements: macOS 11 or newer, Xcode command line tools (`codesign`, `ditto`, `sips`,
+`iconutil`, `lipo`, and `notarytool`/`stapler` through `xcrun`), and the pinned 1.96.0 toolchain.
+A universal bundle additionally needs both targets installed:
+
+```sh
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+```
+
+```sh
+cd nyarl
+sh tools/release/macos/new-release-macos.sh                    # host arch, unsigned
+sh tools/release/macos/new-release-macos.sh --arch universal   # both slices via lipo
+```
+
+The bundle layout is `Contents/Info.plist`, `Contents/PkgInfo`, `Contents/MacOS/{nyarl-gui,
+nyarl,nyarl-relay}`, and `Contents/Resources/nyarl.icns` (rendered from the shared icon source
+with `sips`/`iconutil`; the icns step is skipped with a warning when those tools are absent).
+`CFBundleExecutable` is `nyarl-gui`, `CFBundleIdentifier` comes from `--bundle-id` or
+`NYARL_BUNDLE_ID` (default `org.nyarl.Nyarl`, reported as a warning because it must be an
+identifier this project controls before notarization), and `LSMinimumSystemVersion` is `11.0`.
+
+Artifacts: `dist/nyarl-<version>-macos-<arch>/Nyarl.app`, the matching `.zip` for notarization,
+and `SHA256SUMS` covering the zip.
+
+Signing and notarization take every credential from the environment and fail with the missing
+variable named when one is absent:
+
+| Variable | Meaning |
+| --- | --- |
+| `NYARL_MACOS_SIGNING_IDENTITY` | required; certificate common name, e.g. `Developer ID Application: Name (TEAMID)` |
+| `NYARL_NOTARY_KEYCHAIN_PROFILE` | notarytool profile from `xcrun notarytool store-credentials` |
+| `NYARL_APPLE_ID`, `NYARL_APPLE_TEAM_ID`, `NYARL_APPLE_APP_PASSWORD` | alternative to the profile; all three are required together |
+| `NYARL_MACOS_ENTITLEMENTS`, `NYARL_MACOS_KEYCHAIN` | optional defaults for `--entitlements` and `--keychain` |
+
+The password is passed to notarytool as `@env:NYARL_APPLE_APP_PASSWORD`, so it never appears on a
+command line or in the script output. Steps, in order:
+
+1. sign `Contents/MacOS/*` with `--options runtime --timestamp` (helpers before the bundle);
+2. sign `Nyarl.app` the same way, optionally with `--entitlements`;
+3. `codesign --verify --deep --strict`;
+4. `ditto -c -k --keepParent --sequesterRsrc` into `<bundle>.zip`;
+5. `xcrun notarytool submit ... --wait --output-format json`, keeping the answer as
+   `notarization.json`; a status other than `Accepted` stops the script and prints the
+   `xcrun notarytool log` command to run;
+6. `xcrun stapler staple` plus `stapler validate`, `spctl --assess --type execute`, and a re-zip
+   so the distributed archive carries the stapled ticket; by default that archive replaces the
+   `dist/<release-name>.zip` written during assembly (`--output-directory` and `--zip-name` move
+   it elsewhere).
+
+```sh
+app=dist/nyarl-3.0.0-macos-arm64/Nyarl.app
+sh tools/release/macos/sign-and-notarize-macos.sh --app "$app"
+sh tools/release/macos/sign-and-notarize-macos.sh --app "$app" --sign-only   # certificate check only
+```
+
+Not verified on a macOS host or against Apple, because neither was available:
+
+- that `codesign` accepts the generated bundle and that `spctl`/Gatekeeper accept the stapled
+  result, and that a Developer ID certificate is present in the keychain used;
+- that notarytool accepts the submission, and how long the wait takes for a bundle this size;
+- that `sips`/`iconutil` produce an icns from the shared 256 px source, and that Finder and the
+  Dock render it, in particular the upscaled 512/1024 slots;
+- that the bundle launches `nyarl-gui` on macOS 11 through current releases, that it picks up the
+  platform data root from `NYARL_DATA_ROOT` or the default user data directory, and how the
+  hardened runtime interacts with the OpenGL/glow context that `eframe` creates;
+- whether the `LSMinimumSystemVersion` of 11.0 matches the oldest target the project supports;
+- that `--arch universal` produces a bundle both architectures can start;
+- that `ditto --sequesterRsrc` output is accepted by notarytool for this bundle.
+
+The assembly path (Info.plist keys, PkgInfo, bundle layout, permissions, zip, checksums, and the
+credential checks of the signing script) was exercised with stand-in binaries off macOS; the
+macOS-only tools did not run.
+
 ## Provenance
 
 The COSE-signed release manifest is the provenance record for a Nyarl release. It binds the source

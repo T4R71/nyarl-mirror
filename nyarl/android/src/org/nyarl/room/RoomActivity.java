@@ -22,7 +22,7 @@ public final class RoomActivity extends Activity {
     static volatile RoomActivity CURRENT;
     private BroadcastReceiver debugReceiver;
     private static final int INK=0xff172e29, GREEN=0xff155e50, MUTED=0xff526b64, PAPER=0xfff6f8f5, WHITE=0xffffffff, LINE=0xffd9e3dd;
-    private static final int FILE_LIMIT=8*1024*1024, OPEN_FILE=10, SAVE_FILE=11;
+    private static final int FILE_LIMIT=8*1024*1024, OPEN_FILE=10, SAVE_FILE=11, NOTIFY=12;
     private static final long SEED_LIMIT=64L*1024*1024*1024;
     /** 与后端 board::limits::too_big 同一句：数字与理由都要在界面上说清。 */
     private static final String TOO_BIG="单个文件最大 64 GiB：已到中继单次传输与卡片能表达的上限";
@@ -76,6 +76,7 @@ public final class RoomActivity extends Activity {
         address=settings.getString("address",""); pin=settings.getString("pin","");
         try { RoomStorage.initialize(this); }
         catch(Exception e){layout();root.addView(text("无法解锁已保存的房间，请检查设备存储后重新打开。",17,INK,false));return;}
+        askNotifications();
         home("");
     }
     private int dp(float n){return Math.round(getResources().getDisplayMetrics().density*n);}
@@ -156,6 +157,8 @@ public final class RoomActivity extends Activity {
     private boolean start(String mode,String value,String key){
         long id=Bridge.open();if(id==0){hint("上一次连接正在结束，请稍后再试");return false;}
         session=id;owner=mode.equals("create");joined=false;chat();
+        // 从这一刻起会话是活的：退到后台靠前台服务保命，离开或退出时在 reset() 里停掉。
+        RoomService.start(this);
         new Thread(()->{
             String failure=Bridge.run(id,mode,value,key,(json,bytes)->{
                 Log.i("NyarlEvent","EV "+json);
@@ -455,6 +458,7 @@ public final class RoomActivity extends Activity {
     }
     private void reset(){
         long id=session;session=0;if(id!=0)Bridge.close(id);
+        RoomService.stop(this);
         displayGeneration++;checkingDisplay=false;persistent=false;pendingDisplay=null;lastIncoming=null;participants=null;
         history.clear();members.clear();names.clear();lastOwn=null;saveBytes=null;fileRequest=0;
         heldBytes=0;nextMember=0;device="";joined=false;offered.clear();pendingOffers.clear();cards.clear();pulls.clear();
@@ -462,6 +466,12 @@ public final class RoomActivity extends Activity {
     }
     private void leave(String why){reset();home(why);}
     @Override public void onBackPressed(){if(session!=0)confirmLeave();else super.onBackPressed();}
+    /** Android 13 起常驻通知要 POST_NOTIFICATIONS；拒绝只影响通知可见性，前台服务照常运行。 */
+    private void askNotifications(){
+        if(Build.VERSION.SDK_INT<33||checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                ==android.content.pm.PackageManager.PERMISSION_GRANTED)return;
+        requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"},NOTIFY);
+    }
     @Override protected void onSaveInstanceState(Bundle b){/* Session and drafts live in memory only. */}
     // adb 调试入口：DebugBridge 调用，发布包里不可达。
     boolean debugCreate(String host,String key){address=host;pin=key;return start("create",address,pin);}

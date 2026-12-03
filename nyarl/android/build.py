@@ -1,4 +1,4 @@
-"""Build the arm64 LAN client with the Android SDK, NDK, JDK and Rust.
+"""Build the LAN client for one or more ABIs with the Android SDK, NDK, JDK and Rust.
 
 Release APKs are signed with the private key named by NYARL_ANDROID_KEYSTORE,
 NYARL_ANDROID_KEYSTORE_PASS and NYARL_ANDROID_KEY_ALIAS, or by the
@@ -8,6 +8,7 @@ NYARL_ANDROID_KEYS_DIR). The debug APK keeps using ~/.android/debug.keystore.
 The version comes from nyarl/Cargo.toml and is written into the manifest.
 """
 import argparse
+from collections import namedtuple
 import os
 from pathlib import Path
 import platform
@@ -22,8 +23,21 @@ OUT = ROOT / "target" / "android"
 KEYS_DIR = Path(os.getenv("NYARL_ANDROID_KEYS_DIR") or "I:/nyarl-keys")
 KEYS_PROPS = KEYS_DIR / "keystore.properties"
 WIN = os.name == "nt"
-ABI = "aarch64-linux-android"
 DEBUG_ALIAS = "androiddebugkey"
+PLATFORM = "android-35"
+BUILD_TOOLS = "35.0.0"
+DEFAULT_NDK = "28.2.13676358"
+
+# One entry per packaged ABI: rust target, NDK clang prefix (armv7 spells its triple armv7a) and
+# the tag in the APK name and in lib/<abi>/. The arm64 tag stays "arm64": the default build is
+# still target/android/Nyarl-Room-arm64.apk.
+Abi = namedtuple("Abi", "rust clang apk")
+ABIS = {
+    "arm64-v8a": Abi("aarch64-linux-android", "aarch64-linux-android", "arm64"),
+    "armeabi-v7a": Abi("armv7-linux-androideabi", "armv7a-linux-androideabi", "armv7"),
+    "x86_64": Abi("x86_64-linux-android", "x86_64-linux-android", "x86_64"),
+}
+DEFAULT_ABI = "arm64-v8a"
 
 
 def run(args, **kwargs):
@@ -123,13 +137,67 @@ def versioned_manifest(version, code):
     return text
 
 
+def installed_targets():
+    """Rust targets this toolchain can build: rustup's list, or the sysroot when rustup is absent."""
+    try:
+        listing = subprocess.run(["rustup", "target", "list", "--installed"], check=True,
+                                 capture_output=True, text=True).stdout
+        return {line.strip() for line in listing.splitlines() if line.strip()}
+    except (OSError, subprocess.CalledProcessError):
+        sysroot = subprocess.run(["rustc", "--print", "sysroot"], check=True,
+                                 capture_output=True, text=True).stdout.strip()
+        libs = Path(sysroot) / "lib" / "rustlib"
+        return {entry.name for entry in libs.iterdir() if entry.is_dir()} if libs.is_dir() else set()
+
+
+def select_abis(requested):
+    """Requested ABIs that this machine can build; the rest are skipped with the exact rustup command."""
+    names = [name for group in requested for name in group.split(",") if name.strip()]
+    if "all" in names:
+        names = list(ABIS)
+    unknown = [name for name in names if name not in ABIS]
+    if unknown:
+        die("unknown ABI: " + ", ".join(unknown) + " (choose from " + ", ".join(ABIS) + ", or all)")
+    wanted = list(dict.fromkeys(names)) or [DEFAULT_ABI]
+    installed = installed_targets()
+    chosen, skipped = [], []
+    for name in wanted:
+        chosen.append(name) if ABIS[name].rust in installed else skipped.append(name)
+    for name in skipped:
+        print(f"note: skipping {name}: rust target {ABIS[name].rust} is not installed "
+              f"(rustup target add {ABIS[name].rust})", flush=True)
+    if not chosen:
+        die("none of the requested ABIs can be built here: "
+            + ", ".join(ABIS[name].rust for name in skipped)
+            + " missing (an offline machine can only build installed targets)")
+    print("packaging " + ", ".join(chosen), flush=True)
+    return chosen
+
+
+def build_native(abi, llvm, env):
+    """cargo build for one ABI; returns the .so path. TMP/TEMP stay under the crate's target tree."""
+    entry = ABIS[abi]
+    key = entry.rust.replace("-", "_")
+    run(["cargo", "build", "--locked", "--release", "--lib", "--target", entry.rust],
+        env={**env,
+             f"CARGO_TARGET_{key.upper()}_LINKER": str(android_tool(llvm, entry.clang + "28-clang", "cmd")),
+             f"CC_{key}": str(android_tool(llvm, "clang")),
+             f"CFLAGS_{key}": f"--target={entry.clang}28",
+             f"AR_{key}": str(android_tool(llvm, "llvm-ar"))})
+    return ROOT / "target" / entry.rust / "release/libnyarl.so"
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--sdk", default=os.getenv("ANDROID_HOME") or os.getenv("ANDROID_SDK_ROOT"))
-    parser.add_argument("--ndk", default=os.getenv("ANDROID_NDK_HOME"))
+    parser.add_argument("--sdk", default=os.getenv("ANDROID_HOME") or os.getenv("ANDROID_SDK_ROOT"),
+                        help="Android SDK root; defaults to ANDROID_HOME or ANDROID_SDK_ROOT")
+    parser.add_argument("--ndk", default=os.getenv("ANDROID_NDK_HOME") or os.getenv("ANDROID_NDK_ROOT"),
+                        help=f"NDK root; defaults to ANDROID_NDK_HOME or ANDROID_NDK_ROOT, then <sdk>/ndk/{DEFAULT_NDK}")
+    parser.add_argument("--abi", nargs="+", default=[DEFAULT_ABI], metavar="ABI",
+                        help="ABIs to package: arm64-v8a, armeabi-v7a, x86_64, or all (default: arm64-v8a)")
     parser.add_argument("--test-apk", action="store_true", help="Also build the device interoperability test")
     parser.add_argument("--parallel-install", action="store_true", help="Build a separately installed LAN test app without interrupting the normal app")
-    parser.add_argument("--debug", action="store_true", help="Also build a debuggable APK for the adb debug channel (Nyarl-Room-arm64-debug.apk)")
+    parser.add_argument("--debug", action="store_true", help="Also build a debuggable APK per ABI for the adb debug channel")
     args = parser.parse_args()
     if not args.sdk:
         parser.error("set ANDROID_HOME or pass --sdk")
@@ -137,29 +205,34 @@ def main():
     version = crate_version()
     code = version_code(version)
     sdk = Path(args.sdk).resolve()
-    ndk = Path(args.ndk).resolve() if args.ndk else sdk / "ndk" / "28.2.13676358"
+    if not sdk.is_dir():
+        die(f"Android SDK not found: {sdk} (pass --sdk or set ANDROID_HOME)")
+    ndk = Path(args.ndk).resolve() if args.ndk else sdk / "ndk" / DEFAULT_NDK
+    if not ndk.is_dir():
+        die(f"Android NDK not found: {ndk} (pass --ndk or set ANDROID_NDK_HOME)")
     host = "windows-x86_64" if WIN else ("darwin-x86_64" if platform.system() == "Darwin" else "linux-x86_64")
     llvm = ndk / "toolchains/llvm/prebuilt" / host / "bin"
-    tools = sdk / "build-tools/35.0.0"
-    android = sdk / "platforms/android-35/android.jar"
+    if not llvm.is_dir():
+        die(f"NDK clang toolchain not found: {llvm} (NDK {ndk} has no {host} prebuilt)")
+    tools = sdk / "build-tools" / BUILD_TOOLS
+    if not tools.is_dir():
+        die(f"Android build-tools {BUILD_TOOLS} not found: {tools}")
+    android = sdk / "platforms" / PLATFORM / "android.jar"
+    if not android.is_file():
+        die(f"{android} not found: install SDK platform {PLATFORM}")
+    abis = select_abis(args.abi)
     OUT.mkdir(parents=True, exist_ok=True)
     native_tmp = OUT / "native-tmp"
     native_tmp.mkdir(exist_ok=True)
     env = dict(os.environ)
     env.update({k: str(native_tmp) for k in ("TMP", "TEMP", "TMPDIR")})
     env.update({
-        "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER": str(android_tool(llvm, ABI+"28-clang", "cmd")),
-        "CC_aarch64_linux_android": str(android_tool(llvm, "clang")),
-        "CFLAGS_aarch64_linux_android": "--target=aarch64-linux-android28",
-        "AR_aarch64_linux_android": str(android_tool(llvm, "llvm-ar")),
         "CARGO_PROFILE_RELEASE_LTO": "false",
         "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "16",
     })
-    run(["cargo", "build", "--locked", "--release", "--lib", "--target", ABI], env=env)
-    OUT.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=OUT) as tmp:
         stage = Path(tmp)
-        def package(label, manifest, src, keys, app=False, classpath=None):
+        def package(label, manifest, src, keys, abi=None, native=None, app=False, classpath=None):
             unit = stage / label
             classes = unit / "classes"
             classes.mkdir(parents=True)
@@ -184,8 +257,9 @@ def main():
             with zipfile.ZipFile(raw, "a") as apk:
                 apk.write(dex / "classes.dex", "classes.dex", zipfile.ZIP_DEFLATED)
                 if app:
-                    native = ROOT / "target" / ABI / "release/libnyarl.so"
-                    apk.write(native, "lib/arm64-v8a/libnyarl.so", zipfile.ZIP_STORED)
+                    if native is None or not native.is_file():
+                        die(f"native library for {abi} is missing: {native}")
+                    apk.write(native, f"lib/{abi}/libnyarl.so", zipfile.ZIP_STORED)
             aligned = unit / "aligned.apk"
             run([android_tool(tools, "zipalign"), "-P", "16", "-f", "4", raw, aligned])
             dest = OUT / (label + ".apk")
@@ -212,14 +286,19 @@ def main():
             test_manifest.write_text((APP/"test/AndroidManifest.xml").read_text(encoding="utf8")
                 .replace('org.nyarl.room.interop"', 'org.nyarl.room.lan.interop"')
                 .replace('android:targetPackage="org.nyarl.room"', 'android:targetPackage="org.nyarl.room.lan"'),encoding="utf8")
-        main_jar = package("Nyarl-Room-arm64"+suffix,manifest,APP/"src",release,app=True)
-        if args.debug:
-            debug_manifest = stage/"app-manifest-debug.xml"
-            debug_manifest.write_text(manifest.read_text(encoding="utf8")
-                .replace("<application ","<application android:debuggable=\"true\" ",1),encoding="utf8")
-            package("Nyarl-Room-arm64"+suffix+"-debug",debug_manifest,APP/"src",debug_signing(),app=True)
+        jars = []
+        for abi in abis:
+            print(f"building {abi} ({ABIS[abi].rust})", flush=True)
+            native = build_native(abi, llvm, env)
+            main_label = "Nyarl-Room-"+ABIS[abi].apk+suffix
+            jars.append(package(main_label, manifest, APP/"src", release, abi, native, app=True))
+            if args.debug:
+                debug_manifest = stage/("app-manifest-debug-"+abi+".xml")
+                debug_manifest.write_text(manifest.read_text(encoding="utf8")
+                    .replace("<application ","<application android:debuggable=\"true\" ",1),encoding="utf8")
+                package(main_label+"-debug",debug_manifest,APP/"src",debug_signing(),abi,native,app=True)
         if args.test_apk:
-            package("Room-Interop-Test"+suffix,test_manifest,APP/"test/src",release,classpath=main_jar)
+            package("Room-Interop-Test"+suffix,test_manifest,APP/"test/src",release,classpath=jars[0])
 
 
 if __name__ == "__main__":
