@@ -62,7 +62,7 @@ pub(super) fn atomic(path: &Path, data: &[u8]) -> Result<()> {
     #[cfg(unix)]
     fs::File::open(dir)?.sync_all()?;
     #[cfg(test)]
-    stats::relay_wrote(data.len());
+    stats::relay_wrote(path, data.len());
     Ok(())
 }
 

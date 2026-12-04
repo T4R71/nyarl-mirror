@@ -39,11 +39,8 @@ async fn settle<F: FnMut(Ev)>(
     }
 }
 
-// 全局统计锁须覆盖整个测试（含 await 点），缩短持有范围会让并发计数互相干扰
-#[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_message_costs_one_send_record_and_one_recv_record() {
-    let _guard = stats::exclusive();
     // 中继：本机回环 + 私有临时目录（Hub 会独占这个目录的锁）。
     let identity =
         Arc::new(TlsCertIdentity::generate_self_signed(vec!["localhost".into()]).unwrap());
@@ -259,11 +256,8 @@ async fn one_message_costs_one_send_record_and_one_recv_record() {
 /// 相邻代的成员更新包装不上时，它是这一代消息的唯一副本：第一次装失败不许确认，按
 /// 1 s / 4 s / 16 s 退避重试三次；三次都失败就停下来（C1）——不确认、不再往下取，只提示
 /// 一次「从第 N 代起读不到，需要重新邀请」。
-// 全局统计锁须覆盖整个测试（含 await 点），缩短持有范围会让并发计数互相干扰
-#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn a_control_frame_that_fails_to_install_stops_the_session_instead_of_acking() {
-    let _guard = stats::exclusive();
     let identity =
         Arc::new(TlsCertIdentity::generate_self_signed(vec!["localhost".into()]).unwrap());
     let pin = hex::encode(identity.fingerprint());
@@ -343,11 +337,8 @@ async fn a_control_frame_that_fails_to_install_stops_the_session_instead_of_acki
 
 /// 等批准时被中继回 `Removed`（房主拒绝，或那张码过期 / 作废）：会话带着「重新要码」的提示结束，
 /// 本地状态既不装代也不留下已入群的假象。
-// 全局统计锁须覆盖整个测试（含 await 点），缩短持有范围会让并发计数互相干扰
-#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn a_rejected_application_ends_the_wait_with_a_reason() {
-    let _guard = stats::exclusive();
     let pin = "41".repeat(32);
     let invite = Invitation::issue("11".repeat(32), "127.0.0.1:9".into(), pin.clone(), [7; 32]);
     let disk = Disk::new("127.0.0.1:9", &pin, Some(invite)).unwrap();
@@ -422,11 +413,8 @@ fn epoch_at(n: u64) -> Epoch {
 }
 
 /// 投递摘要不符（C2）：跳过这一条、报一次，会话照常继续（不确认，也不结束）。
-// 全局统计锁须覆盖整个测试（含 await 点），缩短持有范围会让并发计数互相干扰
-#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn a_mismatched_digest_is_skipped_instead_of_ending_the_session() {
-    let _guard = stats::exclusive();
     let pin = "41".repeat(32);
     let disk = Disk::new("127.0.0.1:9", &pin, None).unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -495,11 +483,8 @@ async fn a_mismatched_digest_is_skipped_instead_of_ending_the_session() {
 
 /// 旧代消息（C3）：本机已推进到第 3 代，第 2 代投来的消息按「过期」跳过并单独计数，
 /// 同一代只报一次；会话不结束、也不确认。
-// 全局统计锁须覆盖整个测试（含 await 点），缩短持有范围会让并发计数互相干扰
-#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn messages_of_older_generations_are_counted_and_reported_once() {
-    let _guard = stats::exclusive();
     let pin = "41".repeat(32);
     let mut disk = Disk::new("127.0.0.1:9", &pin, None).unwrap();
     disk.epoch = Some(epoch_at(3));
@@ -554,11 +539,8 @@ async fn messages_of_older_generations_are_counted_and_reported_once() {
 
 /// 房间被解散：`owner_absent` 删掉本机副本（密钥、代次状态、未完成下载）并给出人话；
 /// `recycled` 只提示，副本留在原地。两种都结束会话。
-// 全局统计锁须覆盖整个测试（含 await 点），缩短持有范围会让并发计数互相干扰
-#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn a_dissolved_room_is_erased_and_a_recycled_one_only_reported() {
-    let _guard = stats::exclusive();
     let pin = "41".repeat(32);
     let disk = Disk::new("127.0.0.1:9", &pin, None).unwrap();
     let room = disk.room.clone();
@@ -672,7 +654,6 @@ fn an_epoch_file_whose_digest_does_not_match_is_refused() {
 /// 内容没变的那份快照不重写本代凭据：元数据照旧整份写，大文件省下来。
 #[test]
 fn a_snapshot_that_does_not_touch_the_epoch_reuses_its_file() {
-    let _guard = stats::exclusive();
     let disk = fixture_disk();
     let dir = tempfile::tempdir().unwrap();
     let store = Store::at(dir.path(), &disk.room).unwrap();
@@ -710,7 +691,6 @@ fn a_snapshot_that_does_not_touch_the_epoch_reuses_its_file() {
 /// 旧布局的房间：`Store::at` 打开时迁到新布局，旧文件改名保留（设计 §5.1）。
 #[test]
 fn an_old_room_file_is_migrated_and_kept() {
-    let _guard = stats::exclusive();
     let pin = "41".repeat(32);
     let disk = Disk::new("127.0.0.1:9", &pin, None).unwrap();
     let room = disk.room.clone();
@@ -911,7 +891,6 @@ pub(super) fn boarded_pair() -> (Disk, Disk) {
 /// 下一次发送不会复用 generation + nonce（设计 §2.3）。
 #[test]
 fn a_send_record_left_by_a_crash_advances_the_ratchet_on_restart() {
-    let _guard = stats::exclusive();
     let (mut disk, _) = boarded_pair();
     let dir = tempfile::tempdir().unwrap();
     let store = Store::at(dir.path(), &disk.room).unwrap();
@@ -946,7 +925,6 @@ fn a_send_record_left_by_a_crash_advances_the_ratchet_on_restart() {
 /// 回执照旧发得出去——「先持久后确认」（设计 §3.4、§3.6）。
 #[test]
 fn a_recv_record_left_by_a_crash_is_swallowed_by_seen_after_restart() {
-    let _guard = stats::exclusive();
     let (mut owner, member) = boarded_pair();
     let dir = tempfile::tempdir().unwrap();
     let store = Store::at(dir.path(), &member.room).unwrap();

@@ -195,11 +195,13 @@ fn write(path: &Path, bytes: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::network::board::durable::client::{tests::boarded_pair, Store};
-    use crate::network::board::durable::stats;
 
-    /// 暂存/落位/失败回落的用例改的都是同一批全局钩子：一个个跑。
+    /// 暂存/落位/失败回落的用例改的都是同一批全局钩子（`DENY_STATE`）：一个个跑。
     fn guard() -> std::sync::MutexGuard<'static, ()> {
-        stats::exclusive()
+        static HOOKS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        HOOKS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// 一份两人房的现场存成旧 `.room`，迁移后照样能开、能发、能收。

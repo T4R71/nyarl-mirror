@@ -135,9 +135,16 @@ impl Writer {
             stop: None,
             next: None,
         };
+        // 写盘线程替发起线程记账：接手指令线程的那本账，`take` 才读得到它追加 / sync 的次数。
+        #[cfg(test)]
+        let ledger = super::super::stats::inherit();
         let thread = std::thread::Builder::new()
             .name("nyarl-room-writer".into())
-            .spawn(move || disk.run(&rx))?;
+            .spawn(move || {
+                #[cfg(test)]
+                super::super::stats::adopt(ledger);
+                disk.run(&rx)
+            })?;
         Ok(Self {
             tx,
             thread: Some(thread),
@@ -482,7 +489,15 @@ mod tests {
     use super::*;
     use crate::network::board::durable::client::{tests::boarded_pair, Store};
     use crate::network::board::durable::journal::{scan, Expect};
-    use crate::network::board::durable::stats;
+
+    /// 这三个用例改的是进程级故障注入钩子（慢盘、窗口崩溃），彼此之间一个个跑：
+    /// 一个用例注进去的崩溃会把另一个用例的交接打掉。
+    fn knobs() -> std::sync::MutexGuard<'static, ()> {
+        static KNOBS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        KNOBS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     /// 第 `i` 条消息的 32 字节指纹（每条都不同）。
     fn digest(i: u32) -> [u8; 32] {
@@ -532,7 +547,7 @@ mod tests {
     /// 重启后 `seen` 环正好是最后 64 条（重投会被吃掉），代数自洽（日志头/快照/凭据对得上）。
     #[test]
     fn a_slow_disk_keeps_every_delivery_across_handoffs() {
-        let _guard = stats::exclusive();
+        let _knobs = knobs();
         let (_, member) = boarded_pair();
         let room = member.room.clone();
         let dir = tempfile::tempdir().unwrap();
@@ -598,7 +613,7 @@ mod tests {
     /// 不许把会话打断（早先把通道里撞上的交接当错误，写盘线程会直接死掉）。
     #[test]
     fn a_second_handoff_waits_for_the_first_one() {
-        let _guard = stats::exclusive();
+        let _knobs = knobs();
         let (_, member) = boarded_pair();
         let room = member.room.clone();
         let dir = tempfile::tempdir().unwrap();
@@ -631,7 +646,7 @@ mod tests {
     /// 窗口 5–6 新卷已经带 Commit，重启选中新的一代。两种情况下「已经 sync 过」的记录都一条不少。
     #[test]
     fn a_crash_inside_each_handoff_window_recovers_a_complete_generation() {
-        let _guard = stats::exclusive();
+        let _knobs = knobs();
         for window in 1..=6u8 {
             let (_, member) = boarded_pair();
             let room = member.room.clone();

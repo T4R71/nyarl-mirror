@@ -183,6 +183,10 @@ fn downgrade(dir: &Path, name: &str, retention: u64, why: Error) -> Result<(Room
 impl Hub {
     pub fn open(root: PathBuf) -> Result<Arc<Self>> {
         fs::create_dir_all(&root)?;
+        // 中继的整房写跑在 tokio worker 上：把根目录登记到打开它的线程的账上，测试量的中继
+        // 落盘才不会被记到 worker 头上（发布版没有这本账）。
+        #[cfg(test)]
+        stats::opened(&root);
         let lock = fs::OpenOptions::new()
             .read(true)
             .write(true)
