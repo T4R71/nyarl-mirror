@@ -30,17 +30,10 @@ const GC_INTERVAL: u64 = 600;
 /// 同时在接收的大文件条数硬顶：每条最多 256 MiB，防单一成员把磁盘与内存推高
 const MAX_XFERS: usize = 16;
 /// 单次收片的结果：是否应当确认，以及要播报什么
+#[derive(Default)]
 pub(super) struct Step {
     pub ack: bool,
     pub notices: Vec<Notice>,
-}
-impl Default for Step {
-    fn default() -> Self {
-        Self {
-            ack: false,
-            notices: Vec::new(),
-        }
-    }
 }
 
 /// 状态机的四个态；Incomplete 仍收片（补片到了就回到 Collecting）
@@ -127,7 +120,7 @@ impl Incoming {
         me.resume_all(at);
         Ok(me)
     }
-    /// 启动 GC：header 落盘超过 STALE 的传输目录整份删掉（设计 §3.2）
+    /// 启动/运行期 GC（设计 §3.2）：过期未完成的传输目录整份删掉，已完成目录里的残留顺手清掉。
     fn gc(&mut self, at: u64) {
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return;
@@ -140,6 +133,7 @@ impl Incoming {
             }
             // done 标记 = 已完成：拼装件就是用户的文件，永不清理，留给用户自己删
             if path.join(DONE).exists() {
+                self.clean_done(&path, at);
                 continue;
             }
             // header 的时间就是这次传输的时间；没有 header 的空目录按目录时间算
@@ -149,13 +143,59 @@ impl Incoming {
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map_or(u64::MAX, |d| d.as_secs());
-            if stamp < cutoff {
+            // 片已收全、只差拼装（崩在 finish 之前）：resume_all 会把它收尾，不能按过期连数据删掉
+            if stamp < cutoff && !complete_on_disk(&path) {
                 let _ = fs::remove_dir_all(&path);
             }
         }
         // 内存态跟着磁盘收敛：已完成的让出名额，目录没了的（上面刚删掉或被人工删掉）不再留着
         self.xfers
             .retain(|_, t| t.phase != Phase::Complete && t.dir.exists());
+    }
+    /// 已完成目录里的残留：只认 header、done 与 header 记的那个拼装件，其余文件过期就删。
+    ///
+    /// 崩在「拼装件改名成功 → 写 done → 删片」中间时，分片（以及拼装用的临时文件）谁也引用不到，
+    /// 而 done 目录不进过期清理，不在这里扫就是永久垃圾。拼装件不在就整份不动：那时分片是唯一
+    /// 副本。租约内（一个 GC 周期）改过的文件也不动——同一 xfer 被重发时新到的片是新的。
+    fn clean_done(&self, dir: &Path, at: u64) {
+        let Ok(bytes) = fs::read(dir.join(HEADER)) else {
+            return;
+        };
+        let Ok(header) = file::parse_header(&bytes, None) else {
+            return;
+        };
+        // 有活跃 job 的传输跳过：这条还在收，别把它重发过来的片当残留
+        if self
+            .xfers
+            .get(&header.xfer)
+            .is_some_and(|t| t.phase != Phase::Complete)
+        {
+            return;
+        }
+        if !dir.join(&header.name).is_file() {
+            return;
+        }
+        let cutoff = at.saturating_sub(GC_INTERVAL);
+        let keep = [HEADER, DONE, header.name.as_str()];
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if keep.contains(&name.as_ref()) || !entry.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
+            let old = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .is_some_and(|d| d.as_secs() < cutoff);
+            if old {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
     /// 重启补做：磁盘上有 header、片也齐了却没写下 done 的传输，直接拼装（设计 §3.2）
     fn resume_all(&mut self, at: u64) {
@@ -194,6 +234,11 @@ impl Incoming {
     }
     /// 超过 IDLE 没有新片的传输报「未收全」，数据保留等补片
     pub(super) fn sweep(&mut self, at: u64) -> Vec<Notice> {
+        // 周期 GC：主循环每轮都会 sweep，不必等新 header 到来才清残留
+        if at.saturating_sub(self.last_gc) > GC_INTERVAL {
+            self.last_gc = at;
+            self.gc(at);
+        }
         let mut out = std::mem::take(&mut self.pending);
         for t in self.xfers.values_mut() {
             if t.phase == Phase::Collecting && at > t.last + IDLE {
@@ -436,10 +481,12 @@ impl Incoming {
                     step.notices.push(Notice::Problem(format!(
                         "完成标记落盘失败：{e}；该文件可能在一日后被清理"
                     )));
-                }
-                // 拼装件已通过根哈希：各片没有留存价值，删掉省一倍磁盘
-                for index in 0..t.header.count {
-                    let _ = fs::remove_file(t.dir.join(chunk_name(index)));
+                } else {
+                    // 拼装件已通过根哈希、标记已落盘：各片没有留存价值，删掉省一倍磁盘。
+                    // 崩在这里只会留下分片，下一次启动/运行期 GC 把 done 目录里的残留清掉
+                    for index in 0..t.header.count {
+                        let _ = fs::remove_file(t.dir.join(chunk_name(index)));
+                    }
                 }
                 step.notices.push(Notice::Transfer {
                     xfer_id: *xfer,
@@ -486,6 +533,17 @@ impl Incoming {
 /// 片文件名：5 位十进制，目录里按名字排序即按 index 升序
 fn chunk_name(index: u32) -> String {
     format!("{index:05}.chunk")
+}
+
+/// 目录里 header 与全部片都在：收全了、只差拼装，GC 不能按过期把这份数据删掉
+fn complete_on_disk(dir: &Path) -> bool {
+    let header = fs::read(dir.join(HEADER))
+        .ok()
+        .and_then(|bytes| file::parse_header(&bytes, None).ok());
+    header.is_some_and(|header| {
+        let t = Transfer::new(None, header, dir.to_path_buf(), 0);
+        t.received == t.header.count
+    })
 }
 
 /// 临时文件 → fsync → rename：要么没有这个文件，要么内容完整（设计 §3.2 第 7 条）
@@ -840,7 +898,9 @@ mod tests {
         for index in 0..header.count {
             write_atomic(&xfer_dir, &chunk_name(index), piece(&data, index as usize)).unwrap();
         }
-        // 进程在 finish 之前退出：只有 header 与片，没有 done，也没有拼装件
+        // 进程在 finish 之前退出：只有 header 与片，没有 done，也没有拼装件；
+        // 重启时 header 已经过了 STALE，GC 不能把这份收全的数据当过期删掉
+        backdate(xfer_dir.join(HEADER));
         let mut inc = Incoming::open_at(root).unwrap();
         let notices = inc.sweep(now());
         let (path, size) = notices
@@ -853,6 +913,11 @@ mod tests {
         assert_eq!(size, header.total);
         assert_eq!(fs::read(&path).unwrap(), data, "补做的拼装件必须与原文一致");
         assert!(inc.xfers[&header.xfer].phase == Phase::Complete);
+        assert!(xfer_dir.join(DONE).exists(), "补做拼装之后要写 done 标记");
+        assert!(
+            !xfer_dir.join(chunk_name(0)).exists(),
+            "收全后留下的分片要清掉"
+        );
     }
 
     #[test]
@@ -896,5 +961,34 @@ mod tests {
             "被拒的传输不建目录"
         );
         assert_eq!(inc.xfers.len(), MAX_XFERS);
+    }
+
+    #[test]
+    fn done_dir_leftovers_are_swept_unless_the_transfer_is_live() {
+        let (dir, mut inc) = setup();
+        let (data, header) = plan();
+        let path = complete(&mut inc, &data, &header);
+        let xfer_dir = inc.dir.join(hex::encode(header.xfer));
+        // 崩在「写完 done、还没删完片」：分片与拼装临时文件都成了没人引用的残留
+        for index in 0..header.count {
+            write_atomic(&xfer_dir, &chunk_name(index), piece(&data, index as usize)).unwrap();
+            backdate(xfer_dir.join(chunk_name(index)));
+        }
+        let tmp = xfer_dir.join(".tmp-leftover");
+        write_atomic(&xfer_dir, ".tmp-leftover", b"half").unwrap();
+        backdate(tmp.clone());
+        // 同一条 xfer 正在接收（活跃 job）：片再旧也不能当残留删
+        let live = Transfer::new(None, header.clone(), xfer_dir.clone(), now());
+        inc.xfers.insert(header.xfer, live);
+        inc.gc(now());
+        assert!(xfer_dir.join(chunk_name(0)).exists(), "活跃传输的片不能删");
+        // 活跃态没了：启动 GC 把超出一个 GC 周期的残留清掉，拼装件与 header/done 不动
+        inc.xfers.remove(&header.xfer);
+        drop(inc);
+        Incoming::open_at(dir.path().join("incoming")).unwrap();
+        assert!(!xfer_dir.join(chunk_name(0)).exists(), "崩溃留下的片要清掉");
+        assert!(!tmp.exists(), "拼装临时文件要清掉");
+        assert_eq!(fs::read(&path).unwrap(), data, "拼装件不能动");
+        assert!(xfer_dir.join(HEADER).exists() && xfer_dir.join(DONE).exists());
     }
 }
