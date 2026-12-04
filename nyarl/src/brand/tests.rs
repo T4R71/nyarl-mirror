@@ -25,6 +25,14 @@ fn read(path: &Path) -> Vec<u8> {
     std::fs::read(path).unwrap()
 }
 
+/// 路径的最后一段。名字检查只看文件名，不看数据根拼出来的完整路径。
+fn name_of(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
 #[test]
 fn external_names_are_functional() {
     assert_eq!(WINDOW_TITLE, "", "窗口标题不显示任何名字");
@@ -224,6 +232,8 @@ fn copy_fallback_moves_file_bytes() {
 #[test]
 fn external_names_carry_no_legacy_name() {
     // 「archive」「nyarl」只该出现在迁移用的旧名常量里。
+    let data_dir = name_of(&data_dir_for_port_at(Path::new("root-probe"), 9000));
+    let temp_file = name_of(&temp_path_at(Path::new("root-probe"), "probe"));
     for name in [
         DATA_DIR_PREFIX,
         CONTAINER_FILE_NAME,
@@ -243,22 +253,16 @@ fn external_names_carry_no_legacy_name() {
             assert!(!lower.contains(banned), "{name} 不该带旧名 {banned}");
         }
     }
-    // 用固定探针根，不跟进程级数据根走：这条断言要管的是目录名本身，而全局
-    // 数据根可能被其他测试改成临时目录（临时目录也可能是别处带这个名字的路径）。
-    let data_dir = data_dir_for_port_at(Path::new("/probe-root"), 9000);
+    // 拼出来的名字同样只看最后一段：数据根的绝对路径不参与这项检查。
     assert!(
-        !data_dir
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .contains("nyarl"),
-        "数据目录路径不含旧名: {}",
-        data_dir.display()
+        !data_dir.to_ascii_lowercase().contains("nyarl"),
+        "数据目录名不含旧名: {data_dir}"
+    );
+    assert!(
+        !temp_file.to_ascii_lowercase().contains("nyarl"),
+        "临时文件名不含旧名: {temp_file}"
     );
     assert!(DISPLAY_NAME.is_empty(), "对外名称必须是空串，句子按整句写");
-    assert!(!temp_path_at(Path::new("/probe-root"), "probe")
-        .to_string_lossy()
-        .to_ascii_lowercase()
-        .contains("nyarl"));
 }
 
 #[test]
@@ -401,20 +405,55 @@ fn every_path_hangs_under_the_given_root() {
     );
 }
 
+/// 换根守卫：拿闸门 → 复位 → 装自己的根；活到用例结束，Drop 时复位。
+///
+/// 数据根本来是进程级的，这里不让用例依赖「自己是第一个装根的」。
+struct InstalledRoot {
+    _gate: parking_lot::MutexGuard<'static, ()>,
+}
+
+impl InstalledRoot {
+    fn install(root: &Path) -> Self {
+        let gate = data_root_gate();
+        reset_data_root();
+        set_data_root(root);
+        Self { _gate: gate }
+    }
+}
+
+impl Drop for InstalledRoot {
+    fn drop(&mut self) {
+        reset_data_root();
+    }
+}
+
+/// 数据根装上之后，路径助手都跟着它走；根在用例内部装上、结束时复位，
+/// 不依赖装根顺序，也不把根留给同进程的其它用例。
 #[test]
 fn installed_data_root_drives_the_path_helpers() {
-    // 全局数据根只在本进程装一次：测试用独立前缀，并确认它真的生效。
-    let root = std::env::temp_dir().join(format!("data-root-probe-{}", std::process::id()));
-    set_data_root(&root);
+    let root = PathBuf::from("root-probe");
+    let installed = InstalledRoot::install(&root);
     assert_eq!(data_root(), root);
     assert_eq!(
         data_dir_for_port(9000),
-        root.join(data_dir_name_for_port(9000))
+        root.join(data_dir_name_for_port(9000)),
+        "数据目录拼在装好的根下"
     );
+    assert_eq!(log_path(), root.join(LOG_FILE_NAME));
+    let temp = temp_path("probe");
+    assert_eq!(temp.parent(), Some(root.as_path()), "临时产物落在数据根下");
     assert!(
-        temp_path("probe").starts_with(&root),
-        "临时产物也该落在数据根下"
+        name_of(&temp).starts_with(TEMP_PREFIX),
+        "临时文件名带前缀: {}",
+        temp.display()
     );
+
+    // 重复装根保留第一份，与生产语义一致。
+    set_data_root(Path::new("later-root"));
+    assert_eq!(data_root(), root, "重复调用保留第一次的值");
+
+    drop(installed);
+    assert_eq!(data_root(), PathBuf::from("."), "用例结束把根复位");
     assert!(data_root_from_args(Vec::<String>::new()).is_none());
 }
 

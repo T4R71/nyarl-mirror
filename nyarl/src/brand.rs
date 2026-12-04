@@ -27,6 +27,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+#[cfg(not(test))]
 use std::sync::OnceLock;
 
 /// 对外名称：空串，表示不显示任何名字。
@@ -91,20 +92,63 @@ const SOFTWARE_ANCHOR_FILE_NAME: &str = "device-anchor.key";
 /// 数据根的来源：命令行参数优先于环境变量，环境变量优先于平台默认目录。
 pub const DATA_ROOT_ENV: &str = "NYARL_DATA_ROOT";
 
+/// 生产里的数据根：进程内只装一次。
+#[cfg(not(test))]
 static DATA_ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+/// 测试里的数据根：可以复位，好让每条用例自己装根、结束后不留给别的用例。
+#[cfg(test)]
+static DATA_ROOT: parking_lot::Mutex<Option<PathBuf>> = parking_lot::Mutex::new(None);
+
+/// 测试里换根的闸门：装根、断言、复位在一条用例里做完，不跟别的用例交错。
+#[cfg(test)]
+static DATA_ROOT_GATE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// 装一个进程级数据根（启动时调一次；重复调用保留第一次的值）。
 pub fn set_data_root(root: &Path) {
+    install_data_root(root);
+}
+
+/// 生产里只装了第一次的那个根。
+#[cfg(not(test))]
+fn install_data_root(root: &Path) {
     _ = DATA_ROOT.set(root.to_path_buf());
+}
+
+/// 测试里同样保留第一份，直到测试用的复位入口把它清掉。
+#[cfg(test)]
+fn install_data_root(root: &Path) {
+    DATA_ROOT.lock().get_or_insert_with(|| root.to_path_buf());
 }
 
 /// 当前数据根；没装过就是 `.`（相对当前工作目录）。
 #[must_use]
 pub fn data_root() -> PathBuf {
-    DATA_ROOT
-        .get()
-        .cloned()
-        .unwrap_or_else(|| PathBuf::from("."))
+    installed_data_root().unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// 已经装好的数据根；没装过就是 `None`。
+#[cfg(not(test))]
+fn installed_data_root() -> Option<PathBuf> {
+    DATA_ROOT.get().cloned()
+}
+
+/// 已经装好的数据根；没装过就是 `None`。
+#[cfg(test)]
+fn installed_data_root() -> Option<PathBuf> {
+    DATA_ROOT.lock().clone()
+}
+
+/// 测试专用：把数据根复位成「没装过」。
+#[cfg(test)]
+fn reset_data_root() {
+    *DATA_ROOT.lock() = None;
+}
+
+/// 测试专用：拿换根的闸门，守卫活到用例结束。
+#[cfg(test)]
+fn data_root_gate() -> parking_lot::MutexGuard<'static, ()> {
+    DATA_ROOT_GATE.lock()
 }
 
 /// 从命令行参数里取 `--data-root PATH` / `--data-root=PATH`（没有就 `None`）。
