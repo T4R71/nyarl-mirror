@@ -723,7 +723,8 @@ impl Pulls {
         self.clear_role(cid, Role::Pull);
         let job = tokio::spawn(async move {
             let got = Arc::new(AtomicU64::new(0));
-            for attempt in 0..=BACKOFF.len() {
+            // 末轮（attempt == BACKOFF.len()）再试一次就放弃，占位的 0 不会被用到
+            for (attempt, delay) in BACKOFF.iter().copied().chain([0]).enumerate() {
                 let Some(current) = seed_at(&order, seed, attempt) else {
                     return failed_event(
                         &events,
@@ -795,7 +796,7 @@ impl Pulls {
                     done: got.load(Ordering::Relaxed),
                     total,
                 });
-                tokio::time::sleep(Duration::from_secs(BACKOFF[attempt])).await;
+                tokio::time::sleep(Duration::from_secs(delay)).await;
             }
         });
         self.jobs.insert((cid, Role::Pull, seed), job);

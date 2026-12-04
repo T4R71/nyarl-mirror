@@ -158,7 +158,7 @@ fn room_key_delivery_with_older_generation_is_ignored() {
     let wrap = capsule(pk, &handoff::wrap_plain(0, &old_key)).unwrap();
     let frame = handoff::deliver(0, &[wrap]).unwrap();
     let signed = owner.sign_control(Purpose::Commit, &frame).unwrap();
-    let repair = repair_key(&*keeper.state.board_epoch_key(&keeper.route).unwrap()).unwrap();
+    let repair = repair_key(&keeper.state.board_epoch_key(&keeper.route).unwrap()).unwrap();
     let stale = cell(&repair, &pack(&[ROOMKEY, &signed])).unwrap();
     assert!(keeper.receive(&stale).unwrap().is_none());
     assert_eq!(keeper.state.pq_room_key_gen(), 1, "拒绝时不动本地代次");
@@ -176,7 +176,7 @@ fn room_key_delivery_signed_by_a_non_owner_is_dropped() {
     let wrap = capsule(pk, &handoff::wrap_plain(4, &[0xAB; 32])).unwrap();
     let frame = handoff::deliver(4, &[wrap]).unwrap();
     let signed = impostor.sign_control(Purpose::Commit, &frame).unwrap();
-    let repair = repair_key(&*member.state.board_epoch_key(&member.route).unwrap()).unwrap();
+    let repair = repair_key(&member.state.board_epoch_key(&member.route).unwrap()).unwrap();
     let slot = cell(&repair, &pack(&[ROOMKEY, &signed])).unwrap();
     assert!(member.receive(&slot).unwrap().is_none());
     assert_eq!(member.state.pq_room_key_bytes(), Some(before));

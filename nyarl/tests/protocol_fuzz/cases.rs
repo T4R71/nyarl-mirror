@@ -813,7 +813,7 @@ fn legal_roundtrips_preserve_fields() {
 fn failure_report_carries_seed_and_input_hex() {
     let payload = [0xDEu8, 0xAD, 0xBE, 0xEF];
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        let _ = guard("self-check", 0x0123_4567_89AB_CDEF, &payload, || -> () {
+        guard("self-check", 0x0123_4567_89AB_CDEF, &payload, || -> () {
             panic!("故意触发的解析器 panic")
         });
     }));

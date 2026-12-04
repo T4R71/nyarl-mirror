@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// 成员变更提交的三段输出：commit 帧、Welcome 帧、提交后的树。
+pub(crate) type CommitOutput = (Vec<u8>, Vec<u8>, Vec<u8>);
+
 impl MlsGroupState {
     #[cfg(test)]
     pub(crate) fn produce_welcome(
@@ -15,14 +18,14 @@ impl MlsGroupState {
     pub(crate) fn add_member_commit(
         &mut self,
         joiner_key_package: &[u8],
-    ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), PqcError> {
+    ) -> Result<CommitOutput, PqcError> {
         self.add_board_packages(&[joiner_key_package])
     }
 
     pub(crate) fn add_board_packages<T: AsRef<[u8]>>(
         &mut self,
         packages: &[T],
-    ) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>), PqcError> {
+    ) -> Result<CommitOutput, PqcError> {
         if !self.is_creator {
             return Err(PqcError::Crypto("only the owner may add members".into()));
         }

@@ -12,6 +12,15 @@ pub(super) struct Stored {
     pub(super) sink: Sink,
 }
 
+/// 一轮 sweep 里单个房间要做的活：房间号、唤醒信号、本房串行锁、落盘去向、要清掉的组。
+type SweepJob = (
+    Id,
+    watch::Sender<u64>,
+    Arc<Mutex<()>>,
+    Sink,
+    Option<BTreeSet<(Id, u64)>>,
+);
+
 /// 全局磁盘配额缺省值；实际值从 <root>/quota.json 的 {"total_bytes": N} 读（设计 §5.2）。
 pub(super) const DEFAULT_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// 消息保留期的产品口径：24 小时。实际值从 <root>/quota.json 的 `retention_hours` 读。
@@ -345,13 +354,7 @@ impl Hub {
 
     pub fn sweep(&self) -> Result<()> {
         // 锁内只做过期剪除、回收判定与记账，写盘与文件清理在锁外按房间串行进行（M25）。
-        let mut jobs: Vec<(
-            Id,
-            watch::Sender<u64>,
-            Arc<Mutex<()>>,
-            Sink,
-            Option<BTreeSet<(Id, u64)>>,
-        )> = Vec::new();
+        let mut jobs: Vec<SweepJob> = Vec::new();
         let mut doomed: Vec<(Id, Arc<Mutex<()>>, &'static str)> = Vec::new();
         let t = now();
         {

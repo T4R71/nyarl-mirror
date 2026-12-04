@@ -548,10 +548,10 @@ impl Group {
             return Err("群数据用途不符".into());
         }
         match parsed.as_slice() {
-            &[sync::PRESENCE, public, body, ed, pq] => {
+            [sync::PRESENCE, public, body, ed, pq] => {
                 self.accept_presence(&key, public, body, ed, pq, std::time::Instant::now())
             }
-            &[APPLICATION, public, signature, data] => {
+            [APPLICATION, public, signature, data] => {
                 let author = member_auth::device_id(public);
                 self.state.leaf_index_for_peer(&author)?;
                 let epoch = self.epoch().ok_or("群尚未就绪")?;

@@ -120,7 +120,7 @@ pub(super) fn join(
     if r.members.len() >= MAX_MEMBERS {
         return Err(full_message().into());
     }
-    if r.tickets.get(tag).is_none() {
+    if !r.tickets.contains_key(tag) {
         return Err(match before {
             Some(_) => "邀请码已过期，请向房主索取新邀请码",
             None => "邀请码无效或已被作废",
@@ -160,7 +160,7 @@ pub(super) fn join(
 pub(super) fn reject(r: &mut Room, who: &Id) -> Result<()> {
     let before = r.tickets.len();
     r.tickets
-        .retain(|_, k| !k.claim.as_ref().is_some_and(|c| &c.0 == who));
+        .retain(|_, k| k.claim.as_ref().is_none_or(|c| &c.0 != who));
     if r.tickets.len() == before {
         return Err("没有待批的申请".into());
     }
@@ -200,7 +200,7 @@ pub(super) fn rotate(
         }
         // 这台设备已经进来：它名下剩下的待批申请（一人两票）一并作废，别留一张批不上的码。
         r.tickets
-            .retain(|_, k| !k.claim.as_ref().is_some_and(|c| c.0 == new));
+            .retain(|_, k| k.claim.as_ref().is_none_or(|c| c.0 != new));
         r.seq = r.seq.wrapping_add(1);
     } else if let Some(old) = remove {
         if &old == who || !r.members.remove(&old) {

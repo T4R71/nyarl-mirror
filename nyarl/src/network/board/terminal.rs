@@ -164,11 +164,7 @@ pub(super) fn transfer_text(
     total: u64,
     state: &TransferState,
 ) -> String {
-    let percent = if total == 0 {
-        100
-    } else {
-        done.saturating_mul(100) / total
-    };
+    let percent = done.saturating_mul(100).checked_div(total).unwrap_or(100);
     let line = match state {
         TransferState::Hashing => format!("{name}：正在计算校验清单（{done}/{total} 字节）"),
         TransferState::Queued => format!("{name}：排队等待发送 · {total} 字节"),

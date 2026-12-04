@@ -780,7 +780,7 @@ where
                 if let Err(error) = ticket.spent(cipher_len(&bytes) as u64) {
                     return abort_link(&mut wr, transfer, ABORT_FRAME, &error.to_string(), limits).await;
                 }
-                if frames % RECHECK_EVERY == 0
+                if frames.is_multiple_of(RECHECK_EVERY)
                     && !hub.roster_contains(&id_hex(&key.room), &id_hex(&ticket.who))
                 {
                     return abort_link(&mut wr, transfer, ABORT_REMOVED, "已被移出房间", limits)

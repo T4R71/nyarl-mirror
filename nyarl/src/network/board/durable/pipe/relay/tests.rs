@@ -528,7 +528,7 @@ async fn quota_counts_paired_transfers_only() {
 fn member_waiting_is_capped() {
     let registry = Registry::new(Limits::default());
     let (seed, puller) = ([0xA0u8; 32], [0xA1u8; 32]);
-    for n in 1..=u8::try_from(MEMBER_WAITING).unwrap() {
+    for n in 1..=MEMBER_WAITING {
         let key = PairKey {
             room: ROOM,
             cid: [n; 32],

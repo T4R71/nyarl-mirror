@@ -116,7 +116,7 @@ impl Receiving {
         let name = sanitize_download_basename(std::str::from_utf8(name)?)?;
         if total > FILE_LIMIT
             || offset > total
-            || offset % BLOCK != 0
+            || !offset.is_multiple_of(BLOCK)
             || data.len() != (total - offset).min(BLOCK)
             || (offset == total && total != 0)
         {

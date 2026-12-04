@@ -128,7 +128,6 @@ fn main() {
                 eprintln!("{e}");
                 std::process::exit(1);
             }
-            return;
         }
         Err(e) => {
             eprintln!("{e}");

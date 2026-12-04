@@ -172,6 +172,18 @@ fn unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// 每条中继连接共享的那几样：只 clone `Arc`，随连接活到会话结束。
+#[cfg(not(target_os = "android"))]
+#[derive(Clone)]
+struct RelayShared {
+    identity: Arc<crate::network::tls::TlsCertIdentity>,
+    bus: broadcast::Sender<Arc<Publication>>,
+    hub: Arc<durable::server::Hub>,
+    live_capacity: Arc<Semaphore>,
+    registry: Arc<PipeRegistry>,
+    pipe_capacity: Arc<Semaphore>,
+}
+
 #[cfg(not(target_os = "android"))]
 async fn serve_on(
     listener: tokio::net::TcpListener,
@@ -185,6 +197,14 @@ async fn serve_on(
     let live_capacity = Arc::new(Semaphore::new(LIVE_PUBLISH_SLOTS));
     // NYB4 的配对表与记账全进程一份，随事件循环活到底。
     let registry = Arc::new(PipeRegistry::new(PipeLimits::default()));
+    let shared = RelayShared {
+        identity,
+        bus,
+        hub,
+        live_capacity,
+        registry,
+        pipe_capacity,
+    };
     let mut cleanup = tokio::time::interval(Duration::from_secs(15));
     // H13：长轮询等待者压满连接许可时按登记先后驱逐，正常空闲不踢（阈值判断在 Hub 内）。
     let mut evict = tokio::time::interval(Duration::from_secs(2));
@@ -193,8 +213,8 @@ async fn serve_on(
     loop {
         let accepted = tokio::select! {
             a=listener.accept()=>a,
-            _=cleanup.tick()=>{let h=hub.clone();if !matches!(tokio::task::spawn_blocking(move||h.sweep()).await,Ok(Ok(()))){eprintln!("暂存清理失败，将自动重试");}continue;}
-            _=evict.tick()=>{hub.evict_waiters();registry.sweep(unix_secs());continue;}
+            _=cleanup.tick()=>{let h=shared.hub.clone();if !matches!(tokio::task::spawn_blocking(move||h.sweep()).await,Ok(Ok(()))){eprintln!("暂存清理失败，将自动重试");}continue;}
+            _=evict.tick()=>{shared.hub.evict_waiters();shared.registry.sweep(unix_secs());continue;}
         };
         // 一次 accept 错误（对端在 accept 之前就发了 RST 之类）只丢这一条连接。
         let Some((socket, _)) = accept_outcome(accepted) else {
@@ -209,25 +229,10 @@ async fn serve_on(
             continue;
         };
         id = id.checked_add(1).ok_or("connection counter exhausted")?;
-        let identity = identity.clone();
-        let bus = bus.clone();
-        let hub = hub.clone();
-        let live_capacity = live_capacity.clone();
-        let registry = registry.clone();
-        let pipe_capacity = pipe_capacity.clone();
+        let shared = shared.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = relay_session(
-                socket,
-                &identity,
-                bus,
-                id,
-                hub,
-                live_capacity,
-                registry,
-                pipe_capacity,
-            )
-            .await;
+            let _ = relay_session(socket, &shared, id).await;
         });
     }
 }
@@ -250,35 +255,38 @@ fn accept_outcome(
 }
 
 #[cfg(not(target_os = "android"))]
-async fn relay_session(
-    socket: tokio::net::TcpStream,
-    identity: &crate::network::tls::TlsCertIdentity,
-    bus: broadcast::Sender<Arc<Publication>>,
-    id: u64,
-    hub: Arc<durable::server::Hub>,
-    live_capacity: Arc<Semaphore>,
-    registry: Arc<PipeRegistry>,
-    pipe_capacity: Arc<Semaphore>,
-) -> Result<()> {
+async fn relay_session(socket: tokio::net::TcpStream, shared: &RelayShared, id: u64) -> Result<()> {
     socket.set_nodelay(true)?;
-    let mut stream = timeout(LIMIT, tls::accept_relay_tls(socket, identity)).await??;
+    let mut stream = timeout(
+        LIMIT,
+        tls::accept_relay_tls(socket, shared.identity.as_ref()),
+    )
+    .await??;
     let mut magic = [0; 4];
     timeout(LIMIT, stream.read_exact(&mut magic)).await??;
     if &magic == durable::MAGIC {
-        return durable::server::serve(&mut stream, hub).await;
+        return durable::server::serve(&mut stream, shared.hub.clone()).await;
     }
     // NYB4：大文件通道单列池，许可拿到就活到 serve 返回；池满只关这一条连接。
     if &magic == durable::pipe::MAGIC {
-        let _permit = pipe_capacity
+        let _permit = shared
+            .pipe_capacity
+            .clone()
             .try_acquire_owned()
             .map_err(|_| "中继管道连接已满")?;
-        return durable::pipe::relay::serve(stream, &hub, &registry, PipeLimits::default()).await;
+        return durable::pipe::relay::serve(
+            stream,
+            &shared.hub,
+            &shared.registry,
+            PipeLimits::default(),
+        )
+        .await;
     }
     if &magic != MAGIC {
         return Err("中继协议版本不匹配".into());
     }
     // Subscribe before saying ready. A late connection never sees a retained publication.
-    let mut incoming = bus.subscribe();
+    let mut incoming = shared.bus.subscribe();
     write_frame(&mut stream, MAGIC).await?;
     let (mut reader, mut writer) = tokio::io::split(stream);
     // 防的是「8 条静默连接把全局 live 槽全占住」：说对 MAGIC 不需要任何认证，槽位
@@ -292,17 +300,19 @@ async fn relay_session(
             // H13/M14：首帧 30 秒、此后每帧间隔 120 秒，超时就断开这条连接、归还 accept 许可。
             read_frame_head(&mut reader, &mut data[1..2], &mut first, FRAME_WAITS).await?;
             if live.is_none() {
-                live = Some(live_capacity.clone().try_acquire_owned()?);
+                live = Some(shared.live_capacity.clone().try_acquire_owned()?);
             }
             timeout(LIMIT, reader.read_exact(&mut data[2..])).await??;
             let mut ack = [ACK; 33];
             ack[1..].copy_from_slice(&group::fingerprint(&data[1..]));
-            bus.send(Arc::new(Publication {
-                origin: id,
-                data,
-                ack,
-            }))
-            .map_err(|_| "中继连接已关闭")?;
+            shared
+                .bus
+                .send(Arc::new(Publication {
+                    origin: id,
+                    data,
+                    ack,
+                }))
+                .map_err(|_| "中继连接已关闭")?;
             tokio::time::sleep(PUBLICATION_GAP).await;
         }
     };

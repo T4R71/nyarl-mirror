@@ -26,12 +26,20 @@ pub(super) struct Outgoing {
     pub manifest: Vec<[u8; DIGEST_LEN]>,
 }
 
+/// 一次发送里不变的那几样：传输号、文件名、总长、源路径。
+struct Sending<'a> {
+    xfer: [u8; XFER_LEN],
+    name: &'a str,
+    total: u64,
+    path: &'a Path,
+}
+
 /// 片数：空文件也要一片（设计 §2.2）
 fn count_for(size: u64, chunk: u32) -> u32 {
     if size == 0 {
         1
     } else {
-        ((size + chunk as u64 - 1) / chunk as u64) as u32
+        size.div_ceil(chunk as u64) as u32
     }
 }
 /// 第 index 片的明文长度：末片可能不满
@@ -166,30 +174,41 @@ fn stash<T: Transport>(t: &mut T, deferred: &mut VecDeque<Input>, action: Input)
 async fn post_or_seed<T: Transport>(
     t: &mut T,
     frame: &[u8],
-    xfer: [u8; XFER_LEN],
-    name: &str,
+    sending: &Sending<'_>,
     done: u64,
-    total: u64,
-    path: &Path,
     deferred: &mut VecDeque<Input>,
 ) -> bool {
     match t.post_frame(frame).await {
         Ok(()) => true,
         Err(error) if limits::quota_rejection(&error.to_string()) => {
-            denied(t, xfer, name, done, total, limits::FALLBACK.into());
+            denied(
+                t,
+                sending.xfer,
+                sending.name,
+                done,
+                sending.total,
+                limits::FALLBACK.into(),
+            );
             t.notice(Notice::Fallback {
-                name: name.to_owned(),
-                size: total,
+                name: sending.name.to_owned(),
+                size: sending.total,
             });
             stash(
                 t,
                 deferred,
-                Input::Terminal(format!("/offer {}", path.display())),
+                Input::Terminal(format!("/offer {}", sending.path.display())),
             );
             false
         }
         Err(error) => {
-            denied(t, xfer, name, done, total, error.to_string());
+            denied(
+                t,
+                sending.xfer,
+                sending.name,
+                done,
+                sending.total,
+                error.to_string(),
+            );
             false
         }
     }
@@ -240,7 +259,13 @@ pub(super) async fn send<T: Transport>(
             return;
         }
     };
-    if !post_or_seed(t, &built, xfer, &name, 0, total, path, deferred).await {
+    let sending = Sending {
+        xfer,
+        name: name.as_str(),
+        total,
+        path,
+    };
+    if !post_or_seed(t, &built, &sending, 0, deferred).await {
         return;
     }
     let mut buf = Vec::new();
@@ -277,7 +302,7 @@ pub(super) async fn send<T: Transport>(
             return;
         }
         let frame = file::build_chunk(&xfer, index, &buf);
-        if !post_or_seed(t, &frame, xfer, &name, done, total, path, deferred).await {
+        if !post_or_seed(t, &frame, &sending, done, deferred).await {
             return;
         }
         done += buf.len() as u64;

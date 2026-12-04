@@ -373,8 +373,10 @@ mod tests {
     /// C1：三次退避都用尽之后不再确认、停止消费，且只报一次。
     #[test]
     fn a_frame_that_never_installs_stops_the_session_without_acking() {
-        let mut lost = Lost::default();
-        lost.delays = [Duration::ZERO; 3];
+        let mut lost = Lost {
+            delays: [Duration::ZERO; 3],
+            ..Default::default()
+        };
         lost.defer("k1".to_owned(), 2, "blob".to_owned());
         // 三次重试：前两次仍欠着退避，第三次用尽
         let mut retry = lost.take().expect("第一次到点就该取到");

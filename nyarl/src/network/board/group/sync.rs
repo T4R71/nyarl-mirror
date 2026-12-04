@@ -208,12 +208,12 @@ impl Group {
             .into_iter()
             .filter(|id| {
                 id != &self.device
-                    && !self
+                    && self
                         .sync
                         .peers
                         .get(id)
                         .and_then(|p| p.confirmed)
-                        .is_some_and(|issued| now.saturating_duration_since(issued) < FRESH)
+                        .is_none_or(|issued| now.saturating_duration_since(issued) >= FRESH)
             })
             .collect()
     }

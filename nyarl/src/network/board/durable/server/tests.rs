@@ -365,7 +365,7 @@ fn age(hub: &Hub, room: &str, key: &str, secs: u64) {
         .room
         .queue
         .iter_mut()
-        .find(|i| &i.key == key)
+        .find(|i| i.key == key)
         .expect("投递不存在");
     let born = item.born().saturating_sub(secs);
     item.created = Some(born);
@@ -593,7 +593,7 @@ fn the_retention_sweep_is_idempotent_across_a_restart() {
     );
     hub.sweep().unwrap();
     assert_eq!(listing(&at), first, "再扫一轮仍然幂等");
-    assert_eq!(queued_keys(&hub, &room).contains(&fresh), true);
+    assert!(queued_keys(&hub, &room).contains(&fresh));
 }
 
 /// 退群（departed）之后被重新邀请的设备：`add` 分支必须把退群标记清掉。不写的话它永远被判成

@@ -428,7 +428,7 @@ mod tests {
         assert_eq!(view.join, JoinPhase::Awaiting);
         let (live, _rx) = session();
         view.session = Some(live);
-        assert!(!view.room.dissolved.is_some());
+        assert!(view.room.dissolved.is_none());
         view.finished(Some(REJECTED.into()));
         assert_eq!(view.join, JoinPhase::Rejected);
         assert!(view.session.is_none());

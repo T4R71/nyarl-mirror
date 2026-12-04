@@ -126,9 +126,7 @@ fn legacy_invite_without_relay_signing_key_is_rejected() {
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(legacy)
     );
 
-    let error = parse_room_invite(&legacy_code)
-        .err()
-        .expect("legacy invite must be rejected");
+    let error = parse_room_invite(&legacy_code).expect_err("legacy invite must be rejected");
     assert!(
         error.contains("regenerate it with the current build"),
         "{error}"

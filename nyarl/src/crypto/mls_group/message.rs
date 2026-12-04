@@ -280,14 +280,14 @@ impl MlsGroupState {
         #[cfg(test)]
         {
             let payload = self.decrypt_inner_payload(&plaintext, sender_key)?;
-            return Ok(RoomPayload::Text { bytes: payload });
+            Ok(RoomPayload::Text { bytes: payload })
         }
         #[cfg(not(test))]
         {
             let _ = (plaintext, sender_key);
-            return Err(PqcError::Format(
+            Err(PqcError::Format(
                 "应用消息不走成员变更路径，接收请走 open_board_message".into(),
-            ));
+            ))
         }
     }
 }

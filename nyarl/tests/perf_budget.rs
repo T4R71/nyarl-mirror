@@ -265,10 +265,7 @@ fn pipe_lines<R: Read + Send + 'static>(reader: R, tx: Sender<String>, prefix: &
             Ok(_) => {}
         }
         let text = String::from_utf8_lossy(&buffer);
-        let line = format!(
-            "{prefix}{}",
-            text.trim_end_matches(|c| c == '\r' || c == '\n')
-        );
+        let line = format!("{prefix}{}", text.trim_end_matches(['\r', '\n']));
         if tx.send(line).is_err() {
             return;
         }

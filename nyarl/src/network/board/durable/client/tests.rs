@@ -39,6 +39,8 @@ async fn settle<F: FnMut(Ev)>(
     }
 }
 
+// 全局统计锁须覆盖整个测试（含 await 点），缩短持有范围会让并发计数互相干扰
+#[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_message_costs_one_send_record_and_one_recv_record() {
     let _guard = stats::exclusive();
@@ -257,6 +259,8 @@ async fn one_message_costs_one_send_record_and_one_recv_record() {
 /// 相邻代的成员更新包装不上时，它是这一代消息的唯一副本：第一次装失败不许确认，按
 /// 1 s / 4 s / 16 s 退避重试三次；三次都失败就停下来（C1）——不确认、不再往下取，只提示
 /// 一次「从第 N 代起读不到，需要重新邀请」。
+// 全局统计锁须覆盖整个测试（含 await 点），缩短持有范围会让并发计数互相干扰
+#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn a_control_frame_that_fails_to_install_stops_the_session_instead_of_acking() {
     let _guard = stats::exclusive();
@@ -339,6 +343,8 @@ async fn a_control_frame_that_fails_to_install_stops_the_session_instead_of_acki
 
 /// 等批准时被中继回 `Removed`（房主拒绝，或那张码过期 / 作废）：会话带着「重新要码」的提示结束，
 /// 本地状态既不装代也不留下已入群的假象。
+// 全局统计锁须覆盖整个测试（含 await 点），缩短持有范围会让并发计数互相干扰
+#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn a_rejected_application_ends_the_wait_with_a_reason() {
     let _guard = stats::exclusive();
@@ -416,6 +422,8 @@ fn epoch_at(n: u64) -> Epoch {
 }
 
 /// 投递摘要不符（C2）：跳过这一条、报一次，会话照常继续（不确认，也不结束）。
+// 全局统计锁须覆盖整个测试（含 await 点），缩短持有范围会让并发计数互相干扰
+#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn a_mismatched_digest_is_skipped_instead_of_ending_the_session() {
     let _guard = stats::exclusive();
@@ -487,6 +495,8 @@ async fn a_mismatched_digest_is_skipped_instead_of_ending_the_session() {
 
 /// 旧代消息（C3）：本机已推进到第 3 代，第 2 代投来的消息按「过期」跳过并单独计数，
 /// 同一代只报一次；会话不结束、也不确认。
+// 全局统计锁须覆盖整个测试（含 await 点），缩短持有范围会让并发计数互相干扰
+#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn messages_of_older_generations_are_counted_and_reported_once() {
     let _guard = stats::exclusive();
@@ -544,6 +554,8 @@ async fn messages_of_older_generations_are_counted_and_reported_once() {
 
 /// 房间被解散：`owner_absent` 删掉本机副本（密钥、代次状态、未完成下载）并给出人话；
 /// `recycled` 只提示，副本留在原地。两种都结束会话。
+// 全局统计锁须覆盖整个测试（含 await 点），缩短持有范围会让并发计数互相干扰
+#[allow(clippy::await_holding_lock)]
 #[tokio::test]
 async fn a_dissolved_room_is_erased_and_a_recycled_one_only_reported() {
     let _guard = stats::exclusive();

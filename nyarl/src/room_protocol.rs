@@ -384,6 +384,8 @@ pub use self::invite::{
     format_room_invite_code, parse_room_invite, DevelopmentRoomInvite, DevelopmentRoomInviteCore,
 };
 
+// 解析结果按值返回、调用点直接解构；boxing 会改公开 API，并给每次解析多一次分配
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ParsedRoomCode {
     DevelopmentCreate(DevelopmentRoomCreateCapability),

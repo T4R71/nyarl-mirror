@@ -328,7 +328,7 @@ fn a_failed_write_leaves_the_room_as_it_was_and_the_ticket_unused() {
     assert!(matches!(reply, Reply::Ok), "恢复之后的批准应当成功");
     let all = hub.rooms.lock();
     let r = &all.get(&room).unwrap().room;
-    assert!(r.tickets.get(&tag).is_none(), "批准即核销");
+    assert!(!r.tickets.contains_key(&tag), "批准即核销");
     assert!(r.members.contains(&joiner.ed), "成员在册");
     assert_eq!(r.epoch, 1);
 }

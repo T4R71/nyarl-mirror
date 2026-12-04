@@ -57,9 +57,12 @@ fn relay_pin(relay_root: &Path) -> String {
 ///
 /// 句柄放在 [`Mutex`] 里而不是被谁独占，是因为客户端的失败信息也要读它：
 /// 只有知道中继是活着还是已经退出，才能说清「等不到输出」到底是谁的问题。
+/// 中继任务的退出结果句柄：`block_on` 消费句柄，所以只取得走一次。
+type RelayHandle = tokio::task::JoinHandle<Result<(), String>>;
+
 #[derive(Clone)]
 struct RelayProbe {
-    handle: Arc<Mutex<Option<tokio::task::JoinHandle<Result<(), String>>>>>,
+    handle: Arc<Mutex<Option<RelayHandle>>>,
 }
 
 impl RelayProbe {
@@ -403,10 +406,7 @@ fn pipe_lines<R: Read + Send + 'static>(reader: R, tx: Sender<String>, prefix: &
             Ok(_) => {}
         }
         let text = String::from_utf8_lossy(&buffer);
-        let line = format!(
-            "{prefix}{}",
-            text.trim_end_matches(|c| c == '\r' || c == '\n')
-        );
+        let line = format!("{prefix}{}", text.trim_end_matches(['\r', '\n']));
         if tx.send(line).is_err() {
             return;
         }

@@ -214,7 +214,7 @@ fn withdraw_clears_card_and_seeds() {
     };
     pulls.on_msg(SEED, Msg::Wd(wd), &mut no_post());
     assert!(pulls.list().is_empty());
-    assert!(pulls.seeds.get(&CID).is_none());
+    assert!(!pulls.seeds.contains_key(&CID));
 }
 
 /// H1：撤销绑定作者，他人发来的 wd 不生效，且同一 cid 只提示一次。

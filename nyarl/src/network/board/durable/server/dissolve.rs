@@ -94,8 +94,6 @@ pub(super) fn touch(room: &mut Room, who: &Id) {
     }
 }
 
-/// 状态落盘之后推进 `owner_seen` 的节流水位。
-
 /// 写入一份墓碑：`atomic` 保证读者看到的永远是完整文件。
 pub(super) fn write(root: &Path, tomb: &Tombstone) -> Result<()> {
     atomic(&path(root, &tomb.room), &json(tomb)?)

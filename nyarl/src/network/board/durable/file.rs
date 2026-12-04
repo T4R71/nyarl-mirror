@@ -35,7 +35,7 @@ const _: () = assert!(CHUNK_FIXED == 29);
 const _: () = assert!(SENTINEL.len() == 10);
 const _: () = assert!(FRAMES_PER_FILE == 32 + 1);
 const _: () = assert!(FRAMES_PER_FILE < 64);
-const _: () = assert!((MAX_TOTAL + CHUNK_SIZE as u64 - 1) / CHUNK_SIZE as u64 == 32);
+const _: () = assert!(MAX_TOTAL.div_ceil(CHUNK_SIZE as u64) == 32);
 
 /// header 帧解出的内容
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -79,7 +79,7 @@ pub(super) fn new_xfer() -> [u8; XFER_LEN] {
 
 /// 按文件大小算应有的片数；`total == 0` 也要一片
 fn count_for(total: u64, chunk: u32) -> u32 {
-    ((total + chunk as u64 - 1) / chunk as u64) as u32
+    total.div_ceil(chunk as u64) as u32
 }
 
 /// 语义校验：§3.2 的第 2–4、6 项（结构性的第 1、5、7 项在 [`parse_header`] 里）
@@ -192,7 +192,7 @@ pub(super) fn parse_header(data: &[u8], expect: Option<[u8; XFER_LEN]>) -> Resul
     let name = std::str::from_utf8(&data[at..at + name_len])?.to_owned();
     let at = at + name_len;
     let manifest_len = u16::from_le_bytes(data[at..at + 2].try_into()?) as usize;
-    if manifest_len % DIGEST_LEN != 0 || data.len() != at + 2 + manifest_len {
+    if !manifest_len.is_multiple_of(DIGEST_LEN) || data.len() != at + 2 + manifest_len {
         return Err("清单长度不符".into());
     }
     if manifest_len != count as usize * DIGEST_LEN {
@@ -294,10 +294,7 @@ mod tests {
 
     fn header() -> Header {
         let data = payload();
-        let manifest = data
-            .chunks(MIN_CHUNK as usize)
-            .map(|c| fingerprint(c))
-            .collect();
+        let manifest = data.chunks(MIN_CHUNK as usize).map(fingerprint).collect();
         Header {
             xfer: [7u8; XFER_LEN],
             total: data.len() as u64,

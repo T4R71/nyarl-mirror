@@ -53,7 +53,7 @@ pub(super) fn expire_req(
     req: &PullRequest,
 ) {
     let mut waiting = reqs.lock();
-    if !waiting.get(&cid).is_some_and(|cur| cur.nonce == req.nonce) {
+    if waiting.get(&cid).is_none_or(|cur| cur.nonce != req.nonce) {
         return;
     }
     waiting.remove(&cid);
