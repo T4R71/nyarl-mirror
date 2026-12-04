@@ -354,13 +354,13 @@ iOS 切到后台会挂起进程，连接随即被系统掐断；网络切换（W
 
 ## 构建链路（XcodeGen + XCFramework + CI）
 
-三个文件 + 一个 CI 作业构成现在的链路：
+三个文件 + 一个独立工作流构成现在的链路：
 
 | 文件 | 作用 |
 | --- | --- |
 | `ios/project.yml` | XcodeGen 规格：app 目标 `NyarlRoom`、bundle id `org.nyarl.room`、部署目标 15.0、链接 xcframework 与 Security/Network/Foundation |
 | `ios/build-xcframework.sh` | 为 device 与 Apple Silicon 模拟器各编一次 staticlib，合成为 `Nyarl.xcframework`；缺 target 时打印 `rustup target add` 并失败 |
-| `.github/workflows/ci.yml` 的 `ios` 作业 | 装 xcodegen、补两个 Rust target、跑脚本、生成工程、`xcodebuild` 编模拟器 app、断言产物 |
+| `.github/workflows/ios.yml` 的 `ios` 作业 | 独立工作流（push / PR / 手动）：装 xcodegen、补两个 Rust target、跑脚本、生成工程、`xcodebuild` 编模拟器 app、断言产物；断言失败时打印 Info.plist 与符号诊断 |
 
 从 crate 根（`nyarl/`）依次执行：
 
