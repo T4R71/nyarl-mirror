@@ -54,6 +54,9 @@ targets:
       # 与文件现有内容合并后重写这个文件；两边的键保持一致，重写后不丢东西。
       path: Info.plist
       properties:
+        # XcodeGen 会按这份 properties 重写 Info.plist，所以键必须在这里也列一遍，
+        # 只在文件里手写会被覆盖掉。
+        CFBundleIdentifier: $(PRODUCT_BUNDLE_IDENTIFIER)
         CFBundleDisplayName: Nyarl
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
