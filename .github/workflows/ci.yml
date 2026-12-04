@@ -92,7 +92,10 @@ jobs:
       - name: Test library
         run: cargo test --lib --all-features --locked
 
+  # macOS 的 fmt/check/test 与 Linux 作业重复，而 macOS 分钟按 10 倍计费、并发槽位又只有一个：
+  # 普通 push 时让位给 ios 作业，只在手动触发与 tag 时跑。
   macos:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
     runs-on: macos-latest
     defaults:
       run:
