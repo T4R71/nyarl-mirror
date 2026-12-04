@@ -1,0 +1,89 @@
+# XcodeGen 规格：由它生成 ios/NyarlRoom.xcodeproj（生成物不入库，见 nyarl/.gitignore）。
+#
+# 用法（在 crate 根 nyarl/ 下）：
+#   ios/build-xcframework.sh                  # 先出 target/ios/Nyarl.xcframework
+#   xcodegen generate --spec ios/project.yml  # 再生成工程（输出到 ios/）
+#
+# 这条链路没有在 macOS 上跑过；未验证项与失败时先看什么见 ios/README.md。
+
+name: NyarlRoom
+
+options:
+  bundleIdPrefix: org.nyarl
+  createIntermediateGroups: true
+  deploymentTarget:
+    iOS: "15.0"
+
+settings:
+  base:
+    # 静态库只有 arm64 切片（device + Apple Silicon 模拟器），不放宽到 x86_64。
+    ARCHS: arm64
+    # Xcode 14 起位码已废弃；显式关掉，避免继承到历史配置。
+    ENABLE_BITCODE: NO
+    # Swift 5 语言模式（见 ios/README.md「需要的 Xcode / 工具链」）：
+    # Swift 6 的严格并发检查会拦 static let shared 这类写法。
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+
+targets:
+  NyarlRoom:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      # 目录里是 AppDelegate / ViewController / NyarlBridge.swift / KeychainStore.swift
+      # 和唯一的 C 声明 NyarlBridge.h。
+      - path: NyarlApp
+    dependencies:
+      # 静态库，Do Not Embed。路径相对本 spec 所在的 ios/，产物由 build-xcframework.sh 生成，
+      # 所以顺序不能反：xcodegen generate 时这个目录必须已经存在。
+      - framework: ../target/ios/Nyarl.xcframework
+        embed: false
+      # Security：getrandom 在 Apple 上走 SecRandomCopyBytes，Keychain 也用 SecItem*。
+      # Network：TLS 长连接与网络状态。
+      # Foundation 显式列出：Swift 里 import Foundation 本来也会自动链接，写出来便于核对。
+      - sdk: Security.framework
+      - sdk: Network.framework
+      - sdk: Foundation.framework
+    info:
+      # 指向仓库里那份 Info.plist（路径相对 ios/）。XcodeGen 会把下面的 properties
+      # 与文件现有内容合并后重写这个文件；两边的键保持一致，重写后不丢东西。
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Nyarl
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UIApplicationSupportsMultipleScenes: false
+        NSLocalNetworkUsageDescription: '用于连接局域网内的房间中继。'
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.nyarl.room
+        PRODUCT_NAME: NyarlRoom
+        # NyarlBridge.h 是 C 声明的唯一出处；Swift 通过桥接头看到这些函数与错误码。
+        SWIFT_OBJC_BRIDGING_HEADER: NyarlApp/NyarlBridge.h
+        TARGETED_DEVICE_FAMILY: "1"
+      configs:
+        # Debug 用 ad-hoc 签名：模拟器与本人设备不需要开发者账号。
+        # CI 另外传 CODE_SIGNING_ALLOWED=NO，整段跳过签名。
+        Debug:
+          CODE_SIGN_IDENTITY: "-"
+          CODE_SIGN_STYLE: Manual
+          DEVELOPMENT_TEAM: ""
+          PROVISIONING_PROFILE_SPECIFIER: ""
+
+# 生成共享 scheme，xcodebuild -scheme NyarlRoom 才有东西可找
+# （XcodeGen 默认不建 scheme，Xcode 打开工程时才自动补，命令行还是空的）。
+schemes:
+  NyarlRoom:
+    build:
+      targets:
+        NyarlRoom: all
+    run:
+      config: Debug
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release

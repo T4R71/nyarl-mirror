@@ -15,3 +15,11 @@ archive-data-*/
 tmp_r*/
 /board-relay/
 /*-relay/
+
+# Xcode 工程与构建产物：ios/project.yml 由 xcodegen generate 生成工程，生成物不入库
+/ios/*.xcodeproj/
+/ios/*.xcworkspace/
+/ios/build/
+/ios/xcuserdata/
+*.xcuserstate
+

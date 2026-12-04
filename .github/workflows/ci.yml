@@ -43,7 +43,8 @@ jobs:
       - name: Verify cargo-audit version
         run: |
           $version = (cargo audit --version 2>&1 | Out-String).Trim()
-          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^cargo-audit 0\.22\.2$') {
+          # cargo 子命令在 Windows 上把版本行印成 `cargo-audit-audit 0.22.2`，两种都接受。
+          if ($LASTEXITCODE -ne 0 -or $version -notmatch '^cargo-audit(-audit)? 0\.22\.2$') {
             throw "cargo-audit 0.22.2 is required; found: $version"
           }
 
@@ -200,9 +201,10 @@ jobs:
           path: nyarl/dist/**
           if-no-files-found: error
 
-  # iOS 编译检查。只做 cargo check（不链接、不签名），因为链接需要 Xcode 工程与
-  # 签名材料，那两样不在仓库里。这一条的目的只有一个：让「iOS 目标能不能编过」
-  # 从纸面结论变成每次提交都被验证的事实。
+  # iOS 全链路：编 Rust 静态库 → 合成 XCFramework → XcodeGen 生成工程 → 编模拟器 app。
+  # 之前的版本只到 cargo check/build，链接与 Swift 编译从没被验过；这一条把它们变成
+  # 每次提交都跑的事实。签名在 CI 里整段关掉（CODE_SIGNING_ALLOWED=NO），不碰密钥。
+  # 与其它 job 一致：不启用缓存。
   ios:
     runs-on: macos-latest
     defaults:
@@ -214,12 +216,54 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@3cfd829add0beb9cf7406e52147d74ad3db19d01 # 1.96.0
-        with:
-          targets: aarch64-apple-ios
+
+      # 设备与 Apple Silicon 模拟器各一份；build-xcframework.sh 缺哪个就打印这条命令。
+      - name: Install Rust iOS targets
+        run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+
+      - name: Install xcodegen
+        run: brew install xcodegen
 
       - name: Check iOS target
         run: cargo check --target aarch64-apple-ios --lib --locked
 
-      - name: Build iOS staticlib
-        run: cargo build --target aarch64-apple-ios --lib --locked
+      # 两个 .a 都是 arm64，lipo 合不了，脚本用 xcodebuild -create-xcframework 打包。
+      - name: Build staticlib and XCFramework
+        run: bash ios/build-xcframework.sh
+
+      # 工程文件由 ios/project.yml 生成，不入库。必须在 XCFramework 之后跑：
+      # 工程里那条 framework 依赖指向 target/ios/Nyarl.xcframework。
+      - name: Generate Xcode project
+        run: xcodegen generate --spec ios/project.yml
+
+      # -derivedDataPath 固定产物路径，下一步才能不猜路径地断言。
+      # CODE_SIGNING_ALLOWED=NO 覆盖 project.yml 里 Debug 的 ad-hoc 签名。
+      - name: Build simulator app
+        run: |
+          xcodebuild \
+            -project ios/NyarlRoom.xcodeproj \
+            -scheme NyarlRoom \
+            -sdk iphonesimulator \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath ios/build \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      # 断言链路的末端真有东西：app bundle、arm64 切片、合并进 Info.plist 的 bundle id，
+      # 以及 C ABI 符号确实被链进了可执行文件（符号在，说明 libnyarl.a 不是只写进工程
+      # 而没链上）。任一条不成立就让 job 红。
+      - name: Assert build products
+        run: |
+          app="ios/build/Build/Products/Debug-iphonesimulator/NyarlRoom.app"
+          binary="$app/NyarlRoom"
+          test -d "$app"
+          test -f "$binary"
+          test -f target/ios/Nyarl.xcframework/Info.plist
+          lipo -info "$binary"
+          lipo -info target/aarch64-apple-ios/release/libnyarl.a
+          lipo -info target/aarch64-apple-ios-sim/release/libnyarl.a
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist" | grep -qx 'org.nyarl.room'
+          nm -g "$binary" | grep -q '_nyarl_open'
+          nm -g "$binary" | grep -q '_nyarl_configure'
 
