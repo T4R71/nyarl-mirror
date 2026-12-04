@@ -85,18 +85,18 @@ DEVICE_LIB="target/$DEVICE_TARGET/$profile/libnyarl.a"
 SIM_LIB="target/$SIM_TARGET/$profile/libnyarl.a"
 
 for lib in "$DEVICE_LIB" "$SIM_LIB"; do
-  [[ -f $lib ]] || fail "没产出 $lib：cargo 说成功却没生成静态库，检查 Cargo.toml 的 [lib] crate-type 是否含 staticlib"
-  archs=$(lipo -info "$lib" 2>&1) || fail "lipo 读不了 $lib：$archs"
+  [[ -f $lib ]] || fail "没产出 ${lib}：cargo 说成功却没生成静态库，检查 Cargo.toml 的 [lib] crate-type 是否含 staticlib"
+  archs=$(lipo -info "$lib" 2>&1) || fail "lipo 读不了 ${lib}：${archs}"
   case $archs in
-    *arm64*) note "$lib（$archs）" ;;
-    *) fail "$lib 不是 arm64：$archs" ;;
+    *arm64*) note "${lib}（${archs}）" ;;
+    *) fail "${lib} 不是 arm64：${archs}" ;;
   esac
 done
 
 # ---- 4. 合成 xcframework ----
 case $OUTPUT_REL in
   target/ios/Nyarl.xcframework) ;;
-  *) fail "内部不一致：输出路径是 $OUTPUT_REL，不是预期的 target/ios/Nyarl.xcframework" ;;
+  *) fail "内部不一致：输出路径是 ${OUTPUT_REL}，不是预期的 target/ios/Nyarl.xcframework" ;;
 esac
 mkdir -p target/ios
 rm -rf -- "$OUTPUT_REL"
