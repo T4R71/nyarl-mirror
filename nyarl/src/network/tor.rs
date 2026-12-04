@@ -5,18 +5,11 @@
 //! `nyarl.exe`. Development builds can use `NYARL_TOR_BIN` and
 //! `NYARL_LYREBIRD_BIN` to select explicitly installed binaries.
 
-pub use super::endpoint::{
-    is_direct_local_ip, parse_host_port, validate_direct_local_endpoint_import,
-};
-#[cfg(test)]
-use super::endpoint::{normalize_socket_addr, validate_direct_local_host};
 use super::endpoint::{parse_port, validate_destination};
 use fast_socks5::client::{Config as SocksConfig, Socks5Stream};
 use parking_lot::RwLock;
 use rand::RngCore as _;
 use std::ffi::OsString;
-#[cfg(test)]
-use std::net::IpAddr;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -123,91 +116,6 @@ pub async fn tor_connect(
 /// Whether the managed Tor process has completed bootstrap and is still alive.
 pub fn is_tor_ready() -> bool {
     TOR_READY.load(Ordering::Acquire)
-}
-
-/// Connect directly or through Tor and return the common asynchronous stream
-/// interface used by the node and relay layers.
-///
-/// # Errors
-///
-/// Returns an error when address validation or connection setup fails.
-#[cfg(test)]
-pub(crate) async fn connect_with_tor(
-    host: &str,
-    port: u16,
-    use_tor: bool,
-) -> Result<Box<dyn crate::network::endpoint::AsyncStream>, String> {
-    validate_destination(host, port)?;
-    if use_tor {
-        let stream = tor_connect(host, port).await?;
-        Ok(Box::new(stream))
-    } else {
-        let stream = connect_direct_local(host, port).await?;
-        Ok(Box::new(stream))
-    }
-}
-
-#[cfg(test)]
-async fn connect_direct_local(host: &str, port: u16) -> Result<tokio::net::TcpStream, String> {
-    tokio::time::timeout(SOCKS_CONNECT_TIMEOUT, async {
-        let endpoints = resolve_direct_local_endpoints(host, port).await?;
-        let mut last_error = None;
-
-        for endpoint in &endpoints {
-            match tokio::net::TcpStream::connect(endpoint).await {
-                Ok(stream) => {
-                    let peer = normalize_socket_addr(
-                        stream
-                            .peer_addr()
-                            .map_err(|error| format!("cannot inspect direct peer: {error}"))?,
-                    )?;
-                    if !endpoints.contains(&peer) || !is_direct_local_ip(peer.ip()) {
-                        return Err("direct peer is outside the validated local address set".into());
-                    }
-                    return Ok(stream);
-                }
-                Err(error) => last_error = Some(error),
-            }
-        }
-
-        Err(last_error.map_or_else(
-            || "direct local endpoint set is empty".to_owned(),
-            |error| format!("direct local connection failed: {error}"),
-        ))
-    })
-    .await
-    .map_err(|_elapsed| "direct local connection timed out".to_owned())?
-}
-
-#[cfg(test)]
-async fn resolve_direct_local_endpoints(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
-    validate_direct_local_host(host)?;
-
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        let endpoint = normalize_socket_addr(SocketAddr::new(ip, port))?;
-        if !is_direct_local_ip(endpoint.ip()) {
-            return Err("direct endpoint is outside the allowed local address ranges".into());
-        }
-        return Ok(vec![endpoint]);
-    }
-
-    let resolved = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|error| format!("direct local DNS resolution failed: {error}"))?;
-    let mut endpoints = Vec::new();
-    for endpoint in resolved {
-        let endpoint = normalize_socket_addr(endpoint)?;
-        if !is_direct_local_ip(endpoint.ip()) {
-            return Err("direct hostname resolved outside the allowed local address ranges".into());
-        }
-        if !endpoints.contains(&endpoint) {
-            endpoints.push(endpoint);
-        }
-    }
-    if endpoints.is_empty() {
-        return Err("direct hostname resolved to no addresses".into());
-    }
-    Ok(endpoints)
 }
 
 async fn connect_through_socks(
@@ -673,87 +581,6 @@ fn current_socks_addr() -> Option<SocketAddr> {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-    #[test]
-    fn parses_hostname_and_ipv6_targets() {
-        assert_eq!(parse_host_port("example.com:443"), Ok(("example.com", 443)));
-        assert_eq!(parse_host_port("example.com"), Ok(("example.com", 9000)));
-        assert_eq!(parse_host_port("[::1]:9443"), Ok(("::1", 9443)));
-        assert_eq!(parse_host_port("::1"), Ok(("::1", 9000)));
-        assert!(parse_host_port("[::1").is_err());
-        assert!(parse_host_port("host:0").is_err());
-    }
-
-    #[test]
-    fn direct_local_ip_policy_matches_profile() {
-        for allowed in [
-            "127.0.0.1",
-            "10.0.0.1",
-            "172.16.0.1",
-            "192.168.1.1",
-            "::1",
-            "fc00::1",
-            "fdff::1",
-            "::ffff:192.168.1.10",
-        ] {
-            assert!(
-                is_direct_local_ip(allowed.parse().expect("valid allowed IP")),
-                "expected {allowed} to be allowed"
-            );
-        }
-
-        for rejected in [
-            "0.0.0.0",
-            "8.8.8.8",
-            "100.64.0.1",
-            "192.0.2.1",
-            "224.0.0.1",
-            "255.255.255.255",
-            "169.254.1.1",
-            "::",
-            "2001:4860:4860::8888",
-            "fe80::1",
-            "ff02::1",
-            "::ffff:8.8.8.8",
-        ] {
-            assert!(
-                !is_direct_local_ip(rejected.parse().expect("valid rejected IP")),
-                "expected {rejected} to be rejected"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn direct_mode_rejects_public_and_onion_endpoints_before_connecting() {
-        let public_error = connect_with_tor("8.8.8.8", 53, false)
-            .await
-            .err()
-            .expect("public direct endpoint must fail");
-        assert!(public_error.contains("outside the allowed local address ranges"));
-
-        let onion_error = connect_with_tor("example.onion", 443, false)
-            .await
-            .err()
-            .expect("onion direct endpoint must fail");
-        assert!(onion_error.contains("require Tor"));
-    }
-
-    #[tokio::test]
-    async fn direct_mode_connects_to_validated_loopback_peer() {
-        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("bind loopback listener");
-        let port = listener.local_addr().expect("listener address").port();
-        let accept = tokio::spawn(async move {
-            let (_stream, peer) = listener.accept().await.expect("accept loopback peer");
-            assert!(peer.ip().is_loopback());
-        });
-
-        let _stream = connect_with_tor("127.0.0.1", port, false)
-            .await
-            .expect("connect to validated loopback peer");
-        accept.await.expect("loopback accept task");
-    }
 
     #[test]
     fn validates_obfs4_bridge_without_exposing_secret() {

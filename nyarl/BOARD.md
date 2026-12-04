@@ -59,11 +59,11 @@ nyarl group open ROOM_ID
 
 ## 安卓构建与验证
 
-安卓客户端支持 Android 9 及以上 arm64，使用前台直连。构建需要仓库指定的 Rust 工具链、Android arm64 目标、Python、JDK、Android SDK Platform 35、Build Tools 35.0.0 和 NDK 28.2.13676358。产物是 arm64-v8a 的 `target/android/Nyarl-Room-arm64.apk`（含 `libnyarl.so`，4,436,514 字节）。附件能力：≤8 MiB 随消息直传，更大的文件作为种子直传（单文件上限 64 GiB，与桌面端一致）；安卓没有分块入口，也没有中继配额降级路径。
+安卓客户端支持 Android 9 及以上。默认打 arm64-v8a；`--abi` 可一次选多个 ABI（`arm64-v8a`、`armeabi-v7a`、`x86_64`，或 `all`），每个 ABI 各出一个 `target/android/Nyarl-Room-<tag>.apk`（tag 依次为 `arm64`、`armv7`、`x86_64`）。请求的 ABI 在构建机上没装对应 Rust 目标时自动跳过，并打印该装的 `rustup target add <目标>`；全被跳过才报错退出。进入房间后由前台服务（`dataSync` 类型加一条常驻通知）保活，退到后台长连接仍继续收发；服务不自启，离开房间或退出时停掉，Android 12 起后台启动会被拒（会话照跑，只是不再保证后台存活），Android 15 起 `dataSync` 服务有累计时长上限，到点服务自行停止。构建需要仓库指定的 Rust 工具链、各 ABI 的 Rust 目标（`aarch64-linux-android`、`armv7-linux-androideabi`、`x86_64-linux-android`）、Python、JDK、Android SDK Platform 35、Build Tools 35.0.0 和 NDK 28.2.13676358。产物是 arm64-v8a 的 `target/android/Nyarl-Room-arm64.apk`（含 `libnyarl.so`，本机实测 5,005,852 字节，随构建变化）。附件能力：≤8 MiB 随消息直传，更大的文件作为种子直传（单文件上限 64 GiB，与桌面端一致）；安卓没有分块入口，也没有中继配额降级路径。
 
 ### adb 调试通道
 
-加 `--debug` 会在同一个 `python android/build.py` 里多出一个可调试包 `target/android/Nyarl-Room-arm64-debug.apk`（清单注入 `android:debuggable="true"`），默认产物仍是发布包，两者互不覆盖。安装 `adb -s <序列号> install -r target/android/Nyarl-Room-arm64-debug.apk`，打开界面后用**显式组件**广播驱动（`-n org.nyarl.room/.DebugBridge`；本机实测只带 `-a` 的隐式广播不投递）。长 JSON 用 `cmd64` 传 base64 原文，避免被 adb shell 的多层引号打散；短命令仍可用 `cmd`。op 集合（`{"op":"create"|"join"|"invite"|"say"|"offer"|"pull"|"drop"|"leave"|"quit"|"rooms"}`，建房时 `pin` 填中继打印的 TLS 指纹，建房后需再发 `invite` 才拿到邀请码）：
+加 `--debug` 会在同一个 `python android/build.py` 里为每个打包的 ABI 各多出一个可调试包（arm64 的为 `target/android/Nyarl-Room-arm64-debug.apk`，清单注入 `android:debuggable="true"`），默认产物仍是发布包，两者互不覆盖。安装 `adb -s <序列号> install -r target/android/Nyarl-Room-arm64-debug.apk`，打开界面后用**显式组件**广播驱动（`-n org.nyarl.room/.DebugBridge`；本机实测只带 `-a` 的隐式广播不投递）。长 JSON 用 `cmd64` 传 base64 原文，避免被 adb shell 的多层引号打散；短命令仍可用 `cmd`。op 集合（`{"op":"create"|"join"|"invite"|"say"|"offer"|"pull"|"drop"|"leave"|"quit"|"rooms"}`，建房时 `pin` 填中继打印的 TLS 指纹，建房后需再发 `invite` 才拿到邀请码）：
 
 ```text
 JSON='{"op":"create","address":"192.168.1.165:19092","pin":"<TLS 指纹>"}'
@@ -77,6 +77,7 @@ adb logcat -s NyarlEvent:V
 ```text
 rustup target add aarch64-linux-android
 python android/build.py --sdk <SDK目录>
+python android/build.py --sdk <SDK目录> --abi arm64-v8a x86_64
 adb -s <设备序列号> install -r target/android/Nyarl-Room-arm64.apk
 ```
 

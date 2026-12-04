@@ -273,7 +273,21 @@ impl MlsGroupState {
         };
 
         // 内层: 消息级密钥解密 + 内层棘轮追赶
-        let payload = self.decrypt_inner_payload(&plaintext, sender_key)?;
-        Ok(RoomPayload::Text { bytes: payload })
+        //
+        // 应用消息的生产接收路径是 `open_board_message`（`BoardPlain`）；这条分支只
+        // 服务测试用的 `decrypt_message`，所以只在测试构建里存在。生产构建立即拒绝，
+        // 也不推进内层棘轮与接收计数器。
+        #[cfg(test)]
+        {
+            let payload = self.decrypt_inner_payload(&plaintext, sender_key)?;
+            return Ok(RoomPayload::Text { bytes: payload });
+        }
+        #[cfg(not(test))]
+        {
+            let _ = (plaintext, sender_key);
+            return Err(PqcError::Format(
+                "应用消息不走成员变更路径，接收请走 open_board_message".into(),
+            ));
+        }
     }
 }

@@ -1,6 +1,7 @@
 # ══ 白名单模式 ══ 根目录只放行以下路径，其余一律忽略
 /*
 !/.github/
+!/.gitattributes
 !/.vscode/
 !/README.md
 !/run_tests.ps1

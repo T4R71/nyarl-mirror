@@ -315,6 +315,11 @@ impl MlsGroupState {
     }
 
     /// 解密应用消息（外层 MLS 解密 + 内层 `PqRoomKey` 解密）
+    ///
+    /// 只在测试里存在：生产接收走 `open_board_message` → `BoardPlain`，明文留在
+    /// `Zeroizing` 里交给上层，不从加解密层回吐 `Vec<u8>`。这里保留是为了让测试
+    /// 直接观察 counter、pq_gen、棘轮追赶与提交确认这些生产逻辑的实际结果。
+    #[cfg(test)]
     pub fn decrypt_message(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, PqcError> {
         match self.receive_payload(ciphertext)? {
             RoomPayload::Text { bytes } => Ok(bytes),

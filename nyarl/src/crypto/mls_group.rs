@@ -89,7 +89,12 @@ pub struct MlsGroupState {
 }
 
 pub(crate) enum RoomPayload {
-    Text { bytes: Vec<u8> },
+    /// 只服务测试里的 `decrypt_message`：生产接收走 `open_board_message`，
+    /// 拿到的是 `BoardPlain`，不属于本枚举。
+    #[cfg(test)]
+    Text {
+        bytes: Vec<u8>,
+    },
     Commit,
     LeaveRequest,
 }

@@ -10,6 +10,7 @@ use crate::transport_policy::TransportPolicy;
 use base64::Engine as _;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, Verifier as _, VerifyingKey};
 use sha2::{Digest as _, Sha256};
+use std::net::IpAddr;
 
 #[cfg(test)]
 const DEVELOPMENT_PROTOCOL_RELEASE_BLOCKER: &str =
@@ -183,7 +184,12 @@ fn validate_endpoint_for_policy(
 ) -> Result<(), String> {
     validate_relay_endpoint(host, port)?;
     if transport_policy == TransportPolicy::DirectLocalOnly {
-        crate::network::endpoint::validate_direct_local_endpoint_import(host, port)?;
+        let ip = host
+            .parse::<IpAddr>()
+            .map_err(|_| "direct endpoint must be a local IP literal".to_owned())?;
+        if !crate::network::endpoint::is_direct_local_ip(ip) {
+            return Err("direct endpoint is outside the allowed local address ranges".to_owned());
+        }
     }
     Ok(())
 }

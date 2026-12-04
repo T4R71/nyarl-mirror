@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs as _};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -55,66 +55,6 @@ pub fn parse_host_port(target: &str) -> Result<(&str, u16), String> {
     Ok((target, 9000))
 }
 
-/// Validate a `DirectLocalOnly` endpoint when importing an authenticated room code.
-///
-/// DNS names are resolved immediately and every answer must be within the local
-/// address set. The connection path repeats the same classification and checks
-/// the connected peer, so an address that changes after import still fails
-/// closed.
-pub fn validate_direct_local_endpoint_import(host: &str, port: u16) -> Result<(), String> {
-    validate_destination(host, port)?;
-    validate_direct_local_host(host)?;
-
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        let endpoint = normalize_socket_addr(SocketAddr::new(ip, port))?;
-        return if is_direct_local_ip(endpoint.ip()) {
-            Ok(())
-        } else {
-            Err("direct endpoint is outside the allowed local address ranges".into())
-        };
-    }
-
-    let mut found = false;
-    for endpoint in (host, port)
-        .to_socket_addrs()
-        .map_err(|error| format!("direct local DNS resolution failed: {error}"))?
-    {
-        found = true;
-        let endpoint = normalize_socket_addr(endpoint)?;
-        if !is_direct_local_ip(endpoint.ip()) {
-            return Err("direct hostname resolved outside the allowed local address ranges".into());
-        }
-    }
-    if !found {
-        return Err("direct hostname resolved to no addresses".into());
-    }
-    Ok(())
-}
-
-pub(super) fn validate_direct_local_host(host: &str) -> Result<(), String> {
-    if host.contains('%') {
-        return Err("scoped IPv6 endpoints are not supported".into());
-    }
-    let canonical_name = host.trim_end_matches('.');
-    if canonical_name.to_ascii_lowercase().ends_with(".onion") {
-        return Err("onion endpoints require Tor".into());
-    }
-    Ok(())
-}
-
-pub(super) fn normalize_socket_addr(endpoint: SocketAddr) -> Result<SocketAddr, String> {
-    match endpoint {
-        SocketAddr::V4(_) => Ok(endpoint),
-        SocketAddr::V6(v6) if v6.scope_id() != 0 => {
-            Err("scoped IPv6 endpoints are not supported".into())
-        }
-        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
-            Some(v4) => Ok(SocketAddr::new(IpAddr::V4(v4), v6.port())),
-            None => Ok(SocketAddr::new(IpAddr::V6(*v6.ip()), v6.port())),
-        },
-    }
-}
-
 /// Return whether an address is permitted by the `DirectLocalOnly` profile.
 ///
 /// The profile exists so a room code can point at this host or at a peer on the
@@ -136,10 +76,9 @@ pub(super) fn normalize_socket_addr(endpoint: SocketAddr) -> Result<SocketAddr, 
 ///   service on cloud hosts, so admitting the block turns "import this room
 ///   code" into a request to that host's credentials. IPv6 link-local is
 ///   unusable here anyway: it needs a scope id to be routable and the wire
-///   format carries none (see `validate_direct_local_host`). The cost of this
-///   rule is that a machine with no DHCP lease only holds an APIPA
-///   `169.254.x.x` address and has to be reached over loopback or RFC 1918
-///   instead.
+///   format carries none. The cost of this rule is that a machine with no
+///   DHCP lease only holds an APIPA `169.254.x.x` address and has to be
+///   reached over loopback or RFC 1918 instead.
 /// - Public, CGNAT (`100.64.0.0/10`), documentation and reserved ranges are
 ///   simply not local, so the profile does not cover them.
 ///
@@ -219,9 +158,31 @@ mod tests {
     }
 
     #[test]
-    fn direct_local_allows_loopback_and_rfc1918() {
-        for value in ["127.0.0.1", "10.1.2.3", "192.168.1.10", "::1"] {
+    fn direct_local_allows_loopback_private_and_unique_local() {
+        for value in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "::1",
+            "fc00::1",
+            "fdff::1",
+            "::ffff:192.168.1.10",
+        ] {
             assert!(allowed(value), "expected {value} to be allowed");
+        }
+    }
+
+    #[test]
+    fn direct_local_rejects_public_cgnat_and_documentation_ranges() {
+        for value in [
+            "8.8.8.8",
+            "100.64.0.1",
+            "192.0.2.1",
+            "2001:4860:4860::8888",
+            "::ffff:8.8.8.8",
+        ] {
+            assert!(!allowed(value), "expected {value} to be rejected");
         }
     }
 
@@ -250,5 +211,15 @@ mod tests {
         ] {
             assert!(!allowed(value), "expected {value} to be rejected");
         }
+    }
+
+    #[test]
+    fn parses_hostname_and_ipv6_targets() {
+        assert_eq!(parse_host_port("example.com:443"), Ok(("example.com", 443)));
+        assert_eq!(parse_host_port("example.com"), Ok(("example.com", 9000)));
+        assert_eq!(parse_host_port("[::1]:9443"), Ok(("::1", 9443)));
+        assert_eq!(parse_host_port("::1"), Ok(("::1", 9000)));
+        assert!(parse_host_port("[::1").is_err());
+        assert!(parse_host_port("host:0").is_err());
     }
 }

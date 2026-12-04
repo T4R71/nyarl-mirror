@@ -46,7 +46,7 @@ Nyarl 是面向小群的端到端加密聊天软件。桌面端（Windows、macO
 python android/build.py --sdk <SDK 路径> --ndk <NDK 路径>
 ```
 
-产物是 `target/android/Nyarl-Room-arm64.apk`，4,436,514 字节（约 4.2 MiB），arm64-v8a，含 `libnyarl.so`。安装到设备：
+产物是 `target/android/Nyarl-Room-arm64.apk`，本机实测 5,005,852 字节（约 4.8 MiB，随构建变化），arm64-v8a，含 `libnyarl.so`。安装到设备：
 
 ```text
 <SDK>/platform-tools/adb install -r target/android/Nyarl-Room-arm64.apk
@@ -81,7 +81,7 @@ Linux 构建桌面端需要 X11/Wayland 与 fontconfig 的开发包（与 CI 的
 | `nyarl-gui` | 桌面图形客户端（Windows、macOS、Linux）。默认打开持久群首页 |
 | `nyarl group` | 在终端创建、加入和重新打开持久群 |
 | `nyarl-relay --board` | 为多个群提供连接、密文暂存和补投 |
-| Android APK | Android 9 及以上 arm64。前台聊天，与桌面端共用 Rust 协议核心和 JNI 接口 |
+| Android APK | Android 9 及以上 arm64。进入房间后由前台服务保活，与桌面端共用 Rust 协议核心和 JNI 接口 |
 
 ## 中继入口（--board）
 
