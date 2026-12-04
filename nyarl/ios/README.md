@@ -414,33 +414,36 @@ xcodebuild \
    已有值时不覆盖）。不设时 cc-rs 会按 runner 上最新 SDK 编 ring 的目标文件，与 15.0 链接
    会刷 `was built for newer 'iOS-simulator' version` 警告。
 
-## 这条链路没验证的部分（以及失败时先看什么）
+## 链路验证到哪（2026-12-05）
 
-本机是 Windows，没有 macOS、Xcode、xcodegen、simctl。下面每一条**都没跑过**，
-不能当成已验证；失败时按「先看」那半句排查。
+GitHub 上的独立 `iOS` 工作流（`.github/workflows/ios.yml`，`macos-latest`）已跑通，
+9 个步骤全绿，单次约 2 分半。本机仍是 Windows，物理设备与运行时没验。
 
-1. **`build-xcframework.sh` 真跑**：只过了 `bash -n`；控制流在本机 bash 5.3 上用假工具
-   （`cargo` / `rustup` / `lipo` / `xcodebuild` 全换成桩脚本）跑过五个分支——缺 target、
-   全流程、`--debug`、错误参数、`cargo build` 失败后回退到只编 staticlib——**真实工具链没跑过**。
-   先看 `rustup target list --installed` 有没有两个 apple-ios target；`xcodebuild -version`
-   能不能跑（只装 Command Line Tools 会失败，`sudo xcode-select -s /Applications/Xcode.app`）。
-   另外脚本按 macOS 自带的 bash 3.2 写（不用关联数组、不展开空数组），这一条在 5.3 上验不出来。
-2. **`cargo build --lib --target aarch64-apple-ios(-sim)`**：工单前提是 macOS 上能出
-   `libnyarl.a`，本轮没复验。先看是不是卡在 `cdylib` 的链接（iOS 设备不允许动态库）——
-   脚本会退到 `cargo rustc --lib --crate-type staticlib` 只编静态库并打印一行提示；
-   还报就是 Rust 源码或桌面依赖被拉进来（见「四条冲突」与上一节第 2 条）。
-3. **`xcodebuild -create-xcframework`**：切片目录名（`ios-arm64` / `ios-arm64-simulator`）
-   随 Xcode 版本变，脚本只断言「`Info.plist` + 2 个 `libnyarl.a`」，没写死目录名。
-   先看两个 `.a` 的 `lipo -info` 是不是都 arm64。
-4. **`xcodegen generate`**：XcodeGen 版本没固定（CI 用 brew 装的最新版）。
-   报 `../target/ios/Nyarl.xcframework` 找不到 → 顺序反了；报解析错 → 先查 `project.yml`
-   的缩进（`info.properties` 与 `schemes` 两段最容易写坏）。「合并后重写 `Info.plist`」
-   这一条是按 XcodeGen 文档写的、没实跑；第一次生成后先 `git diff ios/Info.plist` 看键有没有被吃掉。
-5. **`xcodebuild ... -scheme NyarlRoom`**：Swift 编译（`NyarlApp/*.swift` 从没被 swiftc 编过）、
-   桥接头路径、缺哪些 `-framework` 都在这一步暴露。先看输出里第一条 `error:`；
-   如果只剩 `ld:` 未定义符号，把缺的库加进 `project.yml` 的 `dependencies`。
-6. **产物断言**：`NyarlRoom.app/NyarlRoom` 里 `nm -g` 找不到 `_nyarl_open`，说明
-   `libnyarl.a` 没真链上（工程里写了不等于链上了）。
-7. **签名**：ad-hoc 只对模拟器/本机成立；真机要开发者账号，本轮不涉及，也不引入签名材料。
-8. **CI 本身**：`ios` 作业按上面这些本地命令原样写，但没有在 GitHub 上实际跑过，
-   macOS runner 的 Xcode 版本、`brew install xcodegen` 的耗时都只是预估。
+已由 CI 实际跑过：
+
+1. `build-xcframework.sh` 全流程（真实 cargo / rustup / lipo / xcodebuild）：两个 Rust
+   target 都产出 `libnyarl.a`、都是 arm64，`xcodebuild -create-xcframework` 合成成功。
+2. `cargo build --lib --target aarch64-apple-ios(-sim)`：两目标都过，没走到 cdylib
+   链接失败后只编 staticlib 的回退分支。
+3. `xcodegen generate`（brew 最新版，本轮 2.49.0）：工程生成成功；`ios/Info.plist`
+   由 XcodeGen 按默认键 + `info.properties` 重写。
+4. `xcodebuild -scheme NyarlRoom -sdk iphonesimulator`：Swift 全量编译、桥接头与链接都过，
+   模拟器切片被链进 app。
+5. 产物断言：app 与两个 `.a` 都是 arm64，bundle id 是 `org.nyarl.room`，`nm -g` 能在
+   `NyarlRoom` 可执行文件里找到 `_nyarl_open` / `_nyarl_configure`。
+
+仍然没验证：
+
+- 真机：device 切片只验了 `lipo` 架构，没装机、没联网建房；真机签名要开发者账号。
+- 模拟器启动 app、点按钮跑通 configure / create / join / 发消息：CI 只编不跑。
+- 运行时行为（回调线程、后台挂起、重连）与 Swift 6 严格并发，见「无法验证」一节。
+- 版本漂移：CI 用 `macos-latest` 与 brew 最新 xcodegen，版本没固定。runner 升级后先看
+  `xcodebuild -version`，以及 `ENABLE_DEBUG_DYLIB` 这类新默认值有没有变。
+
+失败时先看：
+
+- 报 `../target/ios/Nyarl.xcframework` 找不到 → `xcodegen generate` 跑在脚本之前了。
+- 报缺 `-framework` / 未定义符号 → 把缺的库加进 `project.yml` 的 `dependencies`；
+  只有 C ABI 符号找不到时，先确认 `ENABLE_DEBUG_DYLIB` 还是 `NO`。
+- 报解析错 → 先查 `project.yml` 缩进（`info.properties` 与 `schemes` 两段最容易写坏）。
+- 断言失败 → 工作流会打印 app 的 `Info.plist` 与 `nm` 里 `nyarl` 开头的符号。
