@@ -25,6 +25,11 @@ OUTPUT_REL=target/ios/Nyarl.xcframework
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 cd -- "$ROOT"
 
+# C 依赖（ring）由 cc-rs 编：它拿这个值写目标文件的最低系统版本。不设时会跟 runner 上
+# 最新 SDK（如 26.5）走，链接到 15.0 会刷 "was built for newer 'iOS-simulator' version"
+# 警告，产物与部署目标也不一致。显式给 15.0，调用方已有值时以调用方为准。
+export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-15.0}"
+
 # macOS 自带的 bash 是 3.2：这里不用关联数组、不用空数组展开（set -u 下会炸），
 # release 开关用字符串而不是数组。
 profile=release

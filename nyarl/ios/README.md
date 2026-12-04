@@ -398,16 +398,21 @@ xcodebuild \
 | `ARCHS` | `arm64` | 静态库没有 x86_64 切片；Intel Mac 上跑模拟器不在范围内 |
 | `SWIFT_OBJC_BRIDGING_HEADER` | `NyarlApp/NyarlBridge.h` | C 声明的唯一出处 |
 | `ENABLE_BITCODE` | `NO` | Xcode 14 起位码已废弃 |
+| `ENABLE_DEBUG_DYLIB` | `NO` | Xcode 16 起 Debug 默认把代码放进 `NyarlRoom.debug.dylib`，`NyarlRoom` 只是空壳；关掉后 CI 才能在可执行文件里断言 C ABI 符号 |
 | Debug `CODE_SIGN_IDENTITY` | `-`（ad-hoc） | 模拟器与本机设备不需要账号；CI 用 `CODE_SIGNING_ALLOWED=NO` 整段跳过 |
 | 链接 | `Nyarl.xcframework`（Do Not Embed）+ `Security` / `Network` / `Foundation` | 静态库不 embed |
 
-两点行为要知道：
+三点行为要知道：
 
-1. `xcodegen generate` 会读 `ios/Info.plist`，与 `project.yml` 里 `info.properties` 合并后
-   **重写**这个文件（XcodeGen 的 `info.path` 行为；XML 注释会丢，标准键由 XcodeGen 补）。
-   `project.yml` 里那几项刻意与文件现有键一致，重写后不丢内容；改键时两边一起改。
+1. `xcodegen generate` **不读**现有 `ios/Info.plist`：它按 XcodeGen 自带的默认键（含
+   `CFBundleIdentifier = $(PRODUCT_BUNDLE_IDENTIFIER)`）再加 `project.yml` 的
+   `info.properties` 生成并覆盖这个文件（XML 注释会丢）。自定义键必须写进
+   `info.properties`，只写在 `ios/Info.plist` 里的键会在下一次生成时消失。
 2. 顺序不能反：`xcodegen generate` 时 `target/ios/Nyarl.xcframework` 必须已存在，否则
    XcodeGen 报依赖路径找不到。
+3. `build-xcframework.sh` 在编 C 依赖前导出 `IPHONEOS_DEPLOYMENT_TARGET=15.0`（调用方
+   已有值时不覆盖）。不设时 cc-rs 会按 runner 上最新 SDK 编 ring 的目标文件，与 15.0 链接
+   会刷 `was built for newer 'iOS-simulator' version` 警告。
 
 ## 这条链路没验证的部分（以及失败时先看什么）
 

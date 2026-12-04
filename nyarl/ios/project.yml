@@ -18,6 +18,10 @@ settings:
   base:
     # 静态库只有 arm64 切片（device + Apple Silicon 模拟器），不放宽到 x86_64。
     ARCHS: arm64
+    # Xcode 16 起 Debug 默认把 app 代码编进 NyarlRoom.debug.dylib，NyarlRoom 只是加载它的
+    # 空壳（入口 ___debug_blank_executor_main）。CI 要断言 C ABI 符号真的链进 NyarlRoom，
+    # 所以关掉这个布局，让可执行文件本身带符号。
+    ENABLE_DEBUG_DYLIB: NO
     # Xcode 14 起位码已废弃；显式关掉，避免继承到历史配置。
     ENABLE_BITCODE: NO
     # Swift 5 语言模式（见 ios/README.md「需要的 Xcode / 工具链」）：
