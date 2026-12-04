@@ -29,6 +29,7 @@ public final class PullStateTest {
         empty_cids_are_ignored();
         leaving_the_room_drops_every_pending_pull();
         a_rejected_pull_can_be_requested_and_fail_again();
+        an_upload_failure_does_not_promise_a_retry();
         System.out.println("PullStateTest: " + checks + " 项全过");
     }
 
@@ -162,6 +163,24 @@ public final class PullStateTest {
         pulls.clear();
         check(pulls.size() == 0, "离开房间后不该还占着在拉队列");
         check(pulls.reject() == null, "清场后没有拒绝归属");
+    }
+
+    /**
+     * {@code pullfail} 带方向：上传方向的失败落在分享者自己那张卡上，卡上没有「下载」可点，
+     * 重来要靠重新分享，所以文案不带「可重试」——否则会和「卡片作废」这类原因自相矛盾。
+     */
+    private static void an_upload_failure_does_not_promise_a_retry() {
+        String download = PullState.failureText(PullState.DOWNLOAD, "种子拒绝：满");
+        check("下载失败：种子拒绝：满，可重试".equals(download), "下载方向保留可重试");
+        String upload = PullState.failureText(PullState.UPLOAD, "源文件已不在，卡片作废");
+        check("上传失败：源文件已不在，卡片作废".equals(upload), "上传方向只写原因，不承诺可重试");
+        check(!upload.contains("可重试"), "上传文案里没有「可重试」");
+        check(PullState.upload(PullState.UPLOAD), "上传方向认得出来");
+        check(!PullState.upload(PullState.DOWNLOAD), "下载方向不是上传");
+        check(!PullState.upload(""), "空方向不当成上传");
+        String unknown = PullState.failureText("", "满");
+        check("失败：满".equals(unknown) && !unknown.contains("可重试"), "方向缺失时不猜方向、不承诺可重试");
+        check("上传失败：".equals(PullState.failureText(PullState.UPLOAD, null)), "原因缺失时只剩方向");
     }
 
     private static void check(boolean ok, String what) {

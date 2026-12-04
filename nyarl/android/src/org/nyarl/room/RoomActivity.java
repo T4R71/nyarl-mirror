@@ -338,12 +338,23 @@ public final class RoomActivity extends Activity {
         if(c==null){hint("已下载："+path);return;}
         rearm(c,"已下载："+path);
     }
-    /** 传输失败带 cid 与方向：只复位事件里那张卡片，同一时刻在拉的另一张照旧。 */
+    /**
+     * 传输失败带 cid 与方向：只复位事件里那张卡片，同一时刻在拉的另一张照旧。
+     * 上传方向（自己分享的文件做种失败）的 cid 是分享者自己那张卡：它不在拉取队列里，
+     * 也没有「下载」可点，所以只把原因写在卡上，不碰拉取队列、不承诺可重试。
+     */
     private void failed(String cid,String direction,String reason){
+        String line=PullState.failureText(direction,reason);
+        if(PullState.upload(direction)){
+            Card mine=target(cid);
+            if(mine==null){hint(line);return;}
+            mine.state.setVisibility(View.VISIBLE);mine.state.setText(line);
+            return;
+        }
         pulls.failed(cid);
         Card c=target(cid);
-        if(c==null){hint(direction+"失败："+reason);return;}
-        rearm(c,direction+"失败："+reason+"，可重试");
+        if(c==null){hint(line);return;}
+        rearm(c,line);
     }
     /** /pull 被后端当场拒绝：只来一条 Problem，不带卡片，归给最早一单还在等接受的卡。 */
     private void rejected(String reason){
