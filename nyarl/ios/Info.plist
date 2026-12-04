@@ -8,6 +8,9 @@
 <dict>
     <key>CFBundleDisplayName</key>
     <string>Nyarl</string>
+    <!-- 值由构建设置展开；写死会让改 bundle id 时两处不同步。 -->
+    <key>CFBundleIdentifier</key>
+    <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
     <key>UILaunchScreen</key>
     <dict/>
     <key>UISupportedInterfaceOrientations</key>

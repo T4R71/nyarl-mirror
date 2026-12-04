@@ -266,7 +266,8 @@ jobs:
           lipo -info "$binary"
           lipo -info target/aarch64-apple-ios/release/libnyarl.a
           lipo -info target/aarch64-apple-ios-sim/release/libnyarl.a
-          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist" | grep -qx 'org.nyarl.room'
+          bundle_id=$(plutil -extract CFBundleIdentifier raw -o - "$app/Info.plist")
+          test "$bundle_id" = 'org.nyarl.room' || { echo "bundle id 是 $bundle_id，不是 org.nyarl.room"; exit 1; }
           nm -g "$binary" | grep -q '_nyarl_open'
           nm -g "$binary" | grep -q '_nyarl_configure'
 
