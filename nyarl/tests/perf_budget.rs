@@ -1,24 +1,27 @@
 //! 量化预算门禁：scratch/next/incremental-persist.md §6.2 的上限与 §6.3 的测量方法。
 //!
-//! 三条用例都跑真回环：中继在测试进程内（serve_listener），客户端是 nyarl 子进程，数字直接
+//! 四条用例都跑真回环：中继在测试进程内（serve_listener），客户端是 nyarl 子进程，数字直接
 //! 从盘上读——客户端 <data-root>/rooms-v7/<room>/、中继 <data-root>/board-relay/rooms-v6/<room>/。
 //!
 //! 量的是「一次动作让目录里长了多少字节」（文件被重写但长度不变算 0，文件被删不算负），
 //! 以及日志里的**记录条数**（journal-*.log 的帧格式：21 字节头 + [len:u32][kind:1][payload][crc:32]）。
 //! 记录条数就是追加次数：一条消息一次 write_all（client/journal.rs 的 append_frame）。
 //!
-//! 第四条（32 人房 rotate：包数 = 32、总字节 ≤ 20 MiB）不在这里：集成测试建不出 32 人房
-//! （31 次入群，每次入群都整树轮换；实测 32 人一次轮换 21.6 s / 15.2 MB）。那条的数字由
-//! cargo test --lib capacity -- --nocapture 的探针给出，scratch/next/perf-probe/budget.sh
-//! 负责复跑、新旧对照与判阈值。
+//! 第四条是 32 人满员房的一次成员轮换（包数 = 32、总字节 ≤ 20 MiB）：31 位成员各自提交入群
+//! 申请、房主逐位批准，**最后一次入群就是被测的那一次轮换**——不为测量多跑一次轮换，也不再建
+//! 第二个满员房。31 次入群各做一次整树轮换是 v7 的既有语义，也是这条用例的耗时来源：整条实测
+//! 8 分 16 秒与 8 分 29 秒（debug 构建，两次）。最后一次 32 人轮换端到端约 28.6 s，其中 MLS 轮换
+//! 本身约 21.5 s，与 cargo test --lib capacity 的探针一致。两次都量到 32 包，合计 15,160,503 B
+//! 与 15,175,837 B：包体随凭据长度逐次浮动，判据是上限（20 MiB）而不是某个具体数字。
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// 1 KiB 正文：§6.2 的量纲（头部固定约 12.1 KB，正文 1 KiB 折算成 17.6 KB 的 blob）。
@@ -38,6 +41,10 @@ const RELAY_META_BUDGET: u64 = 8 * 1024;
 const RELAY_FILES_BUDGET: usize = 3;
 /// §6.2 的 blob 尺寸（1 KiB 正文 → 17.6 KB），只打印，不设上限。
 const BLOB_NOMINAL: u64 = 17_600;
+/// 满员房的人数（产品口径 8–32 人；`MAX_MEMBERS` 是 crate 内部常量，集成测试按口径写死）。
+const ROOM: usize = 32;
+/// 一次满员轮换产出的总字节上限（§6.2）：32 份包，当前实测约 15.2 MB。
+const ROTATE_BUDGET: u64 = 20 * 1024 * 1024;
 
 /// 用例之间串行：brand::set_data_root 是进程级 OnceLock，中继的磁盘根全进程一份。
 fn exclusive() -> std::sync::MutexGuard<'static, ()> {
@@ -765,6 +772,137 @@ fn relay_room_of_eight_members_costs_le_8_kib_per_message() {
         rounds[0].0.bytes + rounds[0].1.bytes,
         rounds[0].0.blob_bytes,
         rounds[0].0.meta_bytes + rounds[0].1.meta_bytes
+    );
+
+    owner.close();
+    drop(roots);
+    relay.stop(&rt);
+}
+
+/// 把一位成员的入群申请交到中继上就返回：申请留在待批队列里等房主批准。
+///
+/// 成员不必等到「已进入聊天」：轮换包按房主的本地名册现算、由中继给每位成员排一份，与成员在不在线
+/// 无关；反过来，成员装完包会立刻确认掉自己那一份（client.rs 的 adopt → Ack），32 份就数不全了。
+fn request_join(owner: &mut Peer, root: &Path) -> Peer {
+    owner.send("/invite");
+    let code = token_after(&owner.expect("邀请码 "), "邀请码 ");
+    let mut member = Peer::spawn("成员", root, &["group", "join-code"]);
+    member.send(&code);
+    member.expect("已提交申请，等待房主批准");
+    member
+}
+
+/// 批准待批列表里的第一条：此刻队列里只有一位成员的申请，一次批准 = 一次按名册出包的轮换。
+fn approve_first(owner: &mut Peer) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        owner.send("/pending");
+        let mut seen = false;
+        while let Ok(line) = owner.lines.recv_timeout(Duration::from_millis(400)) {
+            owner.seen.push(line.clone());
+            if line.contains("1) ") {
+                seen = true;
+                break;
+            }
+        }
+        if seen {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "房主在 {WAIT:?} 内没看到待批申请"
+        );
+    }
+    owner.send("/approve 1");
+    owner.expect("已批准");
+}
+
+/// 边跑边采：`before` 里没有的 blob（= 这一次轮换写下的那些包）有几个、合计多少字节，取峰值。
+///
+/// 一份包只排给它自己那位成员，谁确认就删谁的（房主也确认自己那一份），所以事后一次快照只能数到
+/// 「还没被取走的那几份」；峰值才是这一次轮换写下的全部——包一到盘就是整份可见（atomic 改名）。
+fn watch_new_blobs(
+    dir: &Path,
+    before: Snapshot,
+    stop: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<(usize, u64)> {
+    let dir = dir.to_path_buf();
+    std::thread::spawn(move || {
+        let mut peak = (0usize, 0u64);
+        while !stop.load(Ordering::Relaxed) {
+            let (mut packets, mut bytes) = (0usize, 0u64);
+            for (name, &len) in &snapshot(&dir) {
+                if is_blob(name) && !before.contains_key(name) {
+                    packets += 1;
+                    bytes += len;
+                }
+            }
+            if (packets, bytes) > peak {
+                peak = (packets, bytes);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        peak
+    })
+}
+
+/// 满员房（32 人）的一次成员轮换：32 位成员各一份包，合计 ≤ 20 MiB。
+///
+/// 房是真的：中继跑在测试进程里，房主与 31 位成员都是 nyarl 子进程，一次入群一次整树轮换
+/// （v7 的既有语义）。被测的就是第 31 位成员入群那一次轮换——不另跑一次轮换，也不建第二个满员房。
+#[test]
+fn a_thirty_two_member_rotation_is_thirty_two_packets_under_twenty_mib() {
+    let _guard = exclusive();
+    let started = Instant::now();
+    let rt = new_runtime(2);
+    let relay = Relay::start(&rt);
+    let owner_root = tempfile::tempdir().expect("建房主临时目录");
+    let (mut owner, room) = create_room(owner_root.path(), &relay);
+    let mut roots: Vec<tempfile::TempDir> = Vec::new();
+    // 先填到 31 人：每人一次申请、一次批准（= 一次按当时名册出包的轮换）。
+    for _ in 2..ROOM {
+        let root = tempfile::tempdir().expect("建成员临时目录");
+        let mut member = request_join(&mut owner, root.path());
+        member.close();
+        approve_first(&mut owner);
+        roots.push(root);
+    }
+    // 第 32 位：这一次轮换就是被测的那一次，房主的名册在这里第一次到满员。
+    let root = tempfile::tempdir().expect("建成员临时目录");
+    let mut member = request_join(&mut owner, root.path());
+    member.close();
+    roots.push(root);
+
+    let dir = relay_room(&room);
+    let before = snapshot(&dir);
+    let stop = Arc::new(AtomicBool::new(false));
+    let watcher = watch_new_blobs(&dir, before, stop.clone());
+    let rotate = Instant::now();
+    owner.send("/approve 1");
+    owner.expect("已批准");
+    let rotate_time = rotate.elapsed();
+    // 房主紧接着就装自己那一份包并确认掉（adopt → Ack），多留一程让采样线程再取一次峰值。
+    std::thread::sleep(Duration::from_millis(200));
+    stop.store(true, Ordering::Relaxed);
+    let (packets, bytes) = watcher.join().expect("采样线程");
+    let total = started.elapsed();
+
+    println!(
+        "中继 @{ROOM} 人一次轮换：{packets} 包 / {bytes} B（budget: 包数 = {ROOM}，总字节 <= {ROTATE_BUDGET} B，合计 {:.1} MiB）；轮换 {rotate_time:?}，整条用例 {total:?}",
+        bytes as f64 / (1024.0 * 1024.0)
+    );
+    assert_eq!(
+        packets, ROOM,
+        "{ROOM} 人一次轮换该给每位成员一份包：实测 {packets} 包 / {bytes} B"
+    );
+    assert!(
+        bytes <= ROTATE_BUDGET,
+        "{ROOM} 人一次轮换实测 {bytes} B，预算 <= {ROTATE_BUDGET} B（20 MiB）"
+    );
+    println!(
+        "PERF room_rotate packets={packets} bytes={bytes} rotate_ms={} total_ms={}",
+        rotate_time.as_millis(),
+        total.as_millis()
     );
 
     owner.close();
