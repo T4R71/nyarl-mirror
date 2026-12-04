@@ -7,10 +7,10 @@ import java.util.Map;
 /**
  * 「下载」按钮的拉取状态机：按 cid 记谁在等，等待顺序就是点击顺序。
  *
- * <p>后端事件不带归属：{@code pull}/{@code pulldone}/{@code pullfail} 只给文件名，
- * {@code pullfail} 只给原因，{@code /pull} 被当场拒绝只发一条 Problem。所以失败按
- * 「最早一单还在等的卡片」归属，和桌面 GUI 的在拉队列同一套语义
- * （{@code src/ui/gui/board/pulls.rs} 的 {@code pulling}）。
+ * <p>传输失败（{@code pullfail}）带着 cid 与方向下来，直接落在那张卡上：只有它回落到
+ * 可重试，同一时刻在拉的另一张不受影响。只有 {@code /pull} 被后端当场拒绝时只来一条
+ * Problem（不带 cid），才按「最早一单还在等接受的卡片」归属 —— 和桌面 GUI 的在拉队列
+ * 同一套语义（{@code src/ui/gui/board/pulls.rs} 的 {@code pulling}）。
  *
  * <p>状态放在这里而不放在视图里：主机上 javac/java 就能验，见
  * {@code android/test/src/org/nyarl/room/PullStateTest.java}。
@@ -66,22 +66,19 @@ final class PullState {
      * 已经在传输的单不猜，它的结果照旧由 {@code pulldone}/{@code pullfail} 给出。
      */
     String reject() {
-        return take(true);
-    }
-
-    /** 拉取失败：{@code PullFailed} 只带原因，归给最早一单还在等的卡片（含传输中）。 */
-    String fail() {
-        return take(false);
-    }
-
-    private String take(boolean requestedOnly) {
         Iterator<Map.Entry<String, Integer>> each = pending.entrySet().iterator();
         while (each.hasNext()) {
             Map.Entry<String, Integer> entry = each.next();
-            if (requestedOnly && entry.getValue() != REQUESTED) continue;
+            if (entry.getValue() != REQUESTED) continue;
             each.remove();
             return entry.getKey();
         }
         return null;
+    }
+
+    /** 传输失败：{@code PullFailed} 带 cid，只清那一单；别的在等或在传的卡片照旧。 */
+    boolean failed(String cid) {
+        if (cid == null || cid.isEmpty()) return false;
+        return pending.remove(cid) != null;
     }
 }

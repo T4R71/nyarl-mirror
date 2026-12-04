@@ -32,9 +32,15 @@
 //!
 //! `Commit` 记录只出现在换卷 / 迁移写出的新卷头部（`0/0` = 这卷自带全量队列、不接续任何一卷）；
 //! 加载时忽略它，但它让「这卷是完整快照而不是半截日志」在字节层可见。
+//!
+//! - **装载失败的降级**：v7 直读或 v6 迁移失败、而旧 `state` 还在且能读时，房间不拒绝服务，改为以
+//!   v6 只读+可写模式继续（[`Sink::Legacy`]）：所有状态改动仍整房写回 `state`，日志不启用；旧文件
+//!   不动，下一次启动迁移成功就切回 `state.json` + 日志。两条路都走不通才算「状态损坏」。
 
 use super::journal::{self, Journal, Record};
 use super::*;
+
+mod legacy;
 
 /// 原子写的临时文件前缀。
 const WRITE_PREFIX: &str = ".room-write-";
@@ -132,6 +138,12 @@ impl SeenRing {
         let (head, tail) = self.keys.split_at(self.next.min(self.keys.len()));
         tail.iter().chain(head.iter()).map(hex_id).collect()
     }
+
+    /// 落盘成 v6 的「id → 到期时刻」映射：环只记指纹、不记每条的时刻，写回时统一给 `until`。
+    fn until_map(&self, until: u64) -> BTreeMap<Id, u64> {
+        self.ids().into_iter().map(|id| (id, until)).collect()
+    }
+
     /// 从落盘形态还原。解不出 32 字节的条目跳过（不认识的指纹不该让房间打不开）；超过
     /// [`SEEN_RING`] 条时留最近的那么多条。
     fn from_ids(ids: &[Id]) -> Self {
@@ -217,59 +229,6 @@ impl Meta {
             seq: self.seq,
             queue: Vec::new(),
             seen: SeenRing::from_ids(&self.seen),
-            touched: self.touched,
-            owner_seen: self.owner_seen,
-            owner_flush: self.owner_seen,
-        }
-    }
-}
-
-/// 迁移来源：v6 的整房 `state`（`queue` 与 `seen` 都在里面）。
-#[derive(Deserialize)]
-struct LegacyRoom {
-    owner: Id,
-    epoch: u64,
-    last: Id,
-    members: BTreeSet<Id>,
-    departed: BTreeSet<Id>,
-    tickets: BTreeMap<Id, Ticket>,
-    #[serde(default)]
-    seq: u64,
-    queue: Vec<Item>,
-    #[serde(default)]
-    seen: BTreeMap<Id, u64>,
-    #[serde(default = "now")]
-    touched: u64,
-    #[serde(default = "now")]
-    owner_seen: u64,
-}
-
-impl LegacyRoom {
-    /// 只取最近 [`SEEN_RING`] 条进环：v6 的 `seen` 按 id 排序、带到期时刻，按到期时刻取最新。
-    fn ring(&self) -> SeenRing {
-        let mut pairs: Vec<(u64, &Id)> = self.seen.iter().map(|(id, at)| (*at, id)).collect();
-        pairs.sort();
-        let mut ring = SeenRing::default();
-        for (_, id) in pairs.iter().skip(pairs.len().saturating_sub(SEEN_RING)) {
-            if let Ok(key) = digest(id) {
-                ring.push(key);
-            }
-        }
-        ring
-    }
-
-    fn room(self) -> Room {
-        let seen = self.ring();
-        Room {
-            owner: self.owner,
-            epoch: self.epoch,
-            last: self.last,
-            members: self.members,
-            departed: self.departed,
-            tickets: self.tickets,
-            seq: self.seq,
-            queue: self.queue,
-            seen,
             touched: self.touched,
             owner_seen: self.owner_seen,
             owner_flush: self.owner_seen,
@@ -538,6 +497,36 @@ pub(super) enum Plan {
         meta: Box<Meta>,
         records: Vec<Record>,
     },
+    /// 降级：整房写回 v6 的 `state`（没有日志，也没有 `state.json`）。
+    Legacy(Box<Room>),
+}
+
+/// 一个房间的落盘去向。
+///
+/// 正常是 [`Sink::Journal`]（`state.json` 提交点 + 追加日志卷）；v7 装载/迁移失败、旧 `state` 还能
+/// 读时降级成 [`Sink::Legacy`]：状态改动整房写回 v6 的 `state`，日志不启用。下一次启动迁移成功
+/// 就切回 `Journal`。
+#[derive(Clone)]
+pub(super) enum Sink {
+    /// v7：`state.json` + `journal-<gen>.log`。
+    Journal(Arc<Mutex<Journal>>),
+    /// v6 读写（降级）：整房 `state`。
+    Legacy,
+}
+
+impl Sink {
+    /// 降级态：状态改动写回 v6 的整房 `state`。
+    pub(super) fn is_legacy(&self) -> bool {
+        matches!(self, Self::Legacy)
+    }
+
+    /// 本卷日志还带得动吗；降级态没有日志，永远不需要压缩。
+    fn needs_compaction(&self) -> bool {
+        match self {
+            Self::Journal(journal) => journal.lock().needs_compaction(),
+            Self::Legacy => false,
+        }
+    }
 }
 
 /// 落盘结果。
@@ -551,14 +540,13 @@ pub(super) struct Wrote {
 ///
 /// `flush` 为真时把 `owner_seen` 的节流也算进「元数据变了」（`sweep` 用它做每小时落盘，
 /// `change` 不用：热路径不该因为房主连上来就重写整房）。
-pub(super) fn plan(
-    before: &Room,
-    after: &Room,
-    retention: u64,
-    flush: bool,
-    compact: bool,
-) -> Plan {
-    if compact || meta_differs(before, after) || flush && flush_due(after) {
+///
+/// 降级态（[`Sink::Legacy`]）没有日志也没有 `state.json`：每次落盘都是整房写回 v6 的 `state`。
+pub(super) fn plan(before: &Room, after: &Room, retention: u64, flush: bool, sink: &Sink) -> Plan {
+    if sink.is_legacy() {
+        return Plan::Legacy(Box::new(after.clone()));
+    }
+    if sink.needs_compaction() || meta_differs(before, after) || flush && flush_due(after) {
         return rewrite_plan(after);
     }
     match delta(before, after, retention) {
@@ -603,9 +591,11 @@ fn generation(room: &Room) -> (u64, Meta, Vec<Record>) {
 /// - `Append` → 追加。`Post` 立刻 `sync`（回了 `Ok` 就必须已经在盘上），`Ack` 攒批。
 /// - 摘掉条目对应的 blob 之前一定先 `sync`：日志比 blob 活得久，不能出现「日志里还有这条、
 ///   blob 已经没了」的悬挂条目（那会让长轮询对着一个不存在的文件空转）。
+/// - 降级态（[`Sink::Legacy`]）→ 整房 `state` 原子写；blob 照旧先写、后删，v6 的 `state` 是唯一的
+///   提交点，写坏了读者看到的仍是上一份完整状态。
 pub(super) fn apply_plan(
     dir: &Path,
-    journal: &Arc<Mutex<Journal>>,
+    sink: &Sink,
     plan: Plan,
     blobs: &[(Id, Vec<u8>)],
     removed: &[Id],
@@ -615,10 +605,17 @@ pub(super) fn apply_plan(
         #[cfg(test)]
         journal::counters::file(blob.len());
     }
-    let mut journal = journal.lock();
     let mut wrote = Wrote { meta: false };
-    match plan {
-        Plan::Append(records) => {
+    match (sink, plan) {
+        (Sink::Legacy, Plan::Legacy(room)) => {
+            let bytes = legacy::bytes(&room, now())?;
+            atomic(&dir.join(LEGACY), &bytes)?;
+            #[cfg(test)]
+            journal::counters::file(bytes.len());
+            wrote.meta = true;
+        }
+        (Sink::Journal(journal), Plan::Append(records)) => {
+            let mut journal = journal.lock();
             let posts = records
                 .iter()
                 .any(|record| matches!(record, Record::Post { .. }));
@@ -629,18 +626,25 @@ pub(super) fn apply_plan(
                 journal.sync_batched()?;
             }
         }
-        Plan::Rewrite {
-            epoch,
-            meta,
-            records,
-        } => {
+        (
+            Sink::Journal(journal),
+            Plan::Rewrite {
+                epoch,
+                meta,
+                records,
+            },
+        ) => {
+            let mut journal = journal.lock();
             journal.sync()?;
             rewrite(dir, &mut journal, epoch, *meta, &records)?;
             wrote.meta = true;
         }
+        _ => return Err("落盘去向与计划不匹配".into()),
     }
     if !removed.is_empty() {
-        journal.sync()?;
+        if let Sink::Journal(journal) = sink {
+            journal.lock().sync()?;
+        }
         for key in removed {
             let _ = fs::remove_file(dir.join(key));
         }
@@ -737,6 +741,11 @@ pub(super) fn load(dir: &Path, retention: u64) -> Result<(Room, Journal)> {
     Ok((room, journal))
 }
 
+/// 降级装载：v7 直读或迁移失败后，直接读 v6 的整房 `state`（只读不改，见 [`legacy::load`]）。
+pub(super) fn load_legacy(dir: &Path, retention: u64) -> Result<Room> {
+    legacy::load(dir, retention)
+}
+
 /// 逐字段比对两间房，返回不同的字段名（迁移自检用；空集 = 一致）。
 fn diff(a: &Room, b: &Room) -> Vec<&'static str> {
     let mut out = Vec::new();
@@ -761,7 +770,8 @@ fn diff(a: &Room, b: &Room) -> Vec<&'static str> {
 
 /// v6 → v7 迁移：原地写出 `journal-1.log` + `state.json`，自检通过后把旧文件改名保留。
 ///
-/// 失败时删掉本次写出的两个文件、旧 `state` 原样不动，错误里带出旧文件的路径。
+/// 失败时删掉本次写出的两个文件、旧 `state` 原样不动，错误里带出旧文件的路径；调用方据此
+/// 降级到 [`load_legacy`]，而不是拒绝装载。
 pub(super) fn migrate(dir: &Path, legacy: &[u8], retention: u64) -> Result<(Room, Journal)> {
     let path = dir.join(LEGACY);
     match migrate_inner(dir, legacy, retention) {
@@ -775,7 +785,7 @@ pub(super) fn migrate(dir: &Path, legacy: &[u8], retention: u64) -> Result<(Room
 }
 
 fn migrate_inner(dir: &Path, legacy: &[u8], retention: u64) -> Result<(Room, Journal)> {
-    let mut room: Room = parse::<LegacyRoom>(legacy)?.room();
+    let mut room: Room = legacy::LegacyRoom::decode(legacy)?.room();
     // 先按当前保留期剪一遍：加载路径也会剪，两边剪完才逐字段可比。
     room.prune(now(), retention);
     create(dir, &room)?;
@@ -906,9 +916,11 @@ mod tests {
         let mut room = room();
         apply(&mut room, &post_at(9, 1, 2_000, 0b010), RETENTION).unwrap();
         let before = room.clone();
-        match plan(&before, &room, RETENTION, true, false) {
+        let sink = Sink::Journal(Journal::memory());
+        match plan(&before, &room, RETENTION, true, &sink) {
             Plan::Append(records) => assert!(records.is_empty(), "没有变化就没有记录"),
             Plan::Rewrite { .. } => panic!("没有变化不该换卷"),
+            Plan::Legacy(_) => panic!("v7 房间不该写整房 v6 状态"),
         }
     }
 

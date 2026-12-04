@@ -40,8 +40,8 @@ const BLOCK: usize = 64 * 1024;
 
 /// 卡片行的开头（终端 `BoardEvent::Card` 的文案）。
 const CARD_PREFIX: &str = "卡片 ";
-/// 拉取失败行的开头：等到它就没有必要再空等满传输上限。
-const FAIL_PREFIX: &str = "拉取失败：";
+/// 传输失败行的开头（terminal.rs 的 `PullFailed` 文案，带 cid 与方向）：等到它就没必要再空等满传输上限。
+const FAIL_PREFIX: &str = "下载失败：";
 /// 卡片表为空时 `/cards` 的答复（`pull_client` 的 `cards_text`）。
 const NO_CARD: &str = "还没有收到卡片";
 
@@ -390,7 +390,7 @@ impl<'a> Peer<'a> {
         }
     }
 
-    /// 等「已存到 …」：中途出现「拉取失败：…」就带着原因立刻失败，不空等满传输上限。
+    /// 等「已存到 …」：中途出现「下载失败：…」就带着原因立刻失败，不空等满传输上限。
     fn expect_downloaded(&mut self, wait: Duration) -> String {
         let deadline = Instant::now() + wait;
         loop {
@@ -531,12 +531,12 @@ fn pipe_lines<R: Read + Send + 'static>(reader: R, tx: Sender<String>, prefix: &
 
 /// 拉取进度行：「拉取 <名> · <done>/<total> 字节」。
 ///
-/// 与失败文案「拉取失败：…」区分开：后者没有空格、也不带 `done/total`。
+/// 与失败文案「下载失败：…」区分开：后者没有空格、也不带 `done/total`。
 fn is_pull_progress(line: &str) -> bool {
     line.starts_with("拉取 ")
         && line.ends_with(" 字节")
         && line.contains('/')
-        && !line.contains("拉取失败")
+        && !line.contains("下载失败")
 }
 
 /// 批准等待上限：房主反复 `/pending` 直到看见申请，不让测试悬挂。

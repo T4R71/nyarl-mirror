@@ -7,8 +7,9 @@ pub(super) struct Stored {
     pub(super) signal: watch::Sender<u64>,
     /// 同一房间的写入串行锁：内存变更与落盘都在它之内，全局锁不参与 IO（M25）。
     pub(super) io: Arc<Mutex<()>>,
-    /// 本房的追加日志句柄：热路径（`Post`/`Ack`）只往它后面追加记录。
-    pub(super) journal: Arc<Mutex<Journal>>,
+    /// 本房的落盘去向：v7 是追加日志（热路径 `Post`/`Ack` 只往它后面追加记录），
+    /// 降级期是整房写回的 v6 `state`（日志不启用）。
+    pub(super) sink: Sink,
 }
 
 /// 全局磁盘配额缺省值；实际值从 <root>/quota.json 的 {"total_bytes": N} 读（设计 §5.2）。
@@ -132,14 +133,42 @@ pub(in crate::network::board) struct Hub {
     pub(super) swept: AtomicU64,
     /// 所有房间队列字节数之和（含 control），只在持有 rooms 锁时更新（M26）。
     pub(super) used: AtomicU64,
-    /// 装载时状态坏掉（迁移失败、日志缺失、版本更高）的房间号：不装载、不重建，只报错。
+    /// 装载时状态坏掉（v7 与 v6 都装不了：状态损坏、日志缺失、版本更高）的房间号：不装载、
+    /// 不重建，只报错。
     pub(super) broken: BTreeSet<Id>,
+    /// 降级中的房间号：v7 装载/迁移失败、旧 `state` 还能读，于是以 v6 只读+可写模式继续服务
+    /// （日志不启用）。只在启动装载时进出；日志与状态面（/status）据此显示「降级中」。
+    pub(super) degraded: BTreeSet<Id>,
     /// 其中 control 条目的字节之和：控制面单独一本账（设计 §4.3）。
     pub(super) used_control: AtomicU64,
     pub(super) _lock: fs::File,
     /// H13：长轮询等待者登记表（登记序号 → 唤醒器）；只在过载时按序号从小到大驱逐。
     pub(super) waiters: Mutex<BTreeMap<u64, Arc<Notify>>>,
     pub(super) next_waiter: AtomicU64,
+}
+
+/// v7 直读/迁移失败后的降级：旧 `state` 还在且能读，就以 v6 只读+可写模式装载（日志不启用）。
+///
+/// 降级不动盘上任何文件：旧 `state` 原样留着，下一次启动迁移成功就切回 `state.json` + 日志。旧
+/// `state` 不在（或也读不了）才把原始错误交回去，由调用方把房间标成「损坏」。
+fn downgrade(dir: &Path, name: &str, retention: u64, why: Error) -> Result<(Room, Sink)> {
+    let legacy = dir.join(state::LEGACY);
+    if !legacy.exists() {
+        return Err(why);
+    }
+    match state::load_legacy(dir, retention) {
+        Ok(room) => {
+            eprintln!(
+                "房间 {name} 降级中：v7 状态装载失败（{why}），以 v6 只读+可写模式继续服务（状态写回 {}，日志不启用）",
+                legacy.display()
+            );
+            Ok((room, Sink::Legacy))
+        }
+        Err(e) => Err(Error::from(format!(
+            "{why}；旧状态 {} 也无法装载（{e}）",
+            legacy.display()
+        ))),
+    }
 }
 
 impl Hub {
@@ -159,6 +188,7 @@ impl Hub {
         let (total, retention, grace) = quota(&root);
         let mut rooms = BTreeMap::new();
         let mut broken = BTreeSet::new();
+        let mut degraded = BTreeSet::new();
         for entry in fs::read_dir(&root)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().to_string();
@@ -176,7 +206,8 @@ impl Hub {
                 clean_files(&dir, &BTreeSet::new())?;
                 continue;
             }
-            // v7 直读；只有 v6 的整房 `state` 才走迁移。两种失败都只报错、不动原有文件。
+            // v7 直读；只有 v6 的整房 `state` 才走迁移。两条路都失败、旧 `state` 还能读时降级到
+            // v6 只读+可写（不拒绝装载）；连它都读不了才把房间标成「损坏」。
             let loaded = if has_meta {
                 state::load(&dir, retention)
             } else {
@@ -187,16 +218,21 @@ impl Hub {
                         dir.join(state::LEGACY).display()
                     ))),
                 }
-            };
+            }
+            .map(|(room, journal)| (room, Sink::Journal(Arc::new(Mutex::new(journal)))))
+            .or_else(|why| downgrade(&dir, &name, retention, why));
             match loaded {
-                Ok((room, journal)) => {
+                Ok((room, sink)) => {
+                    if sink.is_legacy() {
+                        degraded.insert(name.clone());
+                    }
                     rooms.insert(
                         name,
                         Stored {
                             room,
                             signal: watch::channel(0).0,
                             io: Arc::new(Mutex::new(())),
-                            journal: Arc::new(Mutex::new(journal)),
+                            sink,
                         },
                     );
                 }
@@ -227,7 +263,9 @@ impl Hub {
             waiters: Mutex::new(BTreeMap::new()),
             next_waiter: AtomicU64::new(0),
             broken,
+            degraded,
         });
+        hub.report_degraded();
         hub.sweep()?;
         Ok(hub)
     }
@@ -242,6 +280,19 @@ impl Hub {
                 self.root.join(room).display()
             ))
         })
+    }
+
+    /// 一行「降级中」状态：房间号够运维定位，降级原因在装载时那条警告里。
+    fn report_degraded(&self) {
+        if self.degraded.is_empty() {
+            return;
+        }
+        let rooms: Vec<&str> = self.degraded.iter().map(String::as_str).collect();
+        eprintln!(
+            "降级中：{} 个房间以 v6 只读+可写模式服务（日志未启用）：{}",
+            rooms.len(),
+            rooms.join("、")
+        );
     }
 
     /// 全房间字节记账：总量与 control 子账一起更新，只在持有 rooms 锁时调用。
@@ -298,7 +349,7 @@ impl Hub {
             Id,
             watch::Sender<u64>,
             Arc<Mutex<()>>,
-            Arc<Mutex<Journal>>,
+            Sink,
             Option<BTreeSet<(Id, u64)>>,
         )> = Vec::new();
         let mut doomed: Vec<(Id, Arc<Mutex<()>>, &'static str)> = Vec::new();
@@ -314,7 +365,7 @@ impl Hub {
                     id.clone(),
                     stored.signal.clone(),
                     stored.io.clone(),
-                    stored.journal.clone(),
+                    stored.sink.clone(),
                     over.get(id).cloned(),
                 ));
             }
@@ -328,7 +379,7 @@ impl Hub {
         }
         // 每间房：本房串行锁内「剪枝 → 算增量 → 落盘 → 换内存 → 清无关 blob」。剪枝与落盘在
         // 同一把本房锁内，所以日志里记录的顺序就是内存变化的顺序。
-        for (id, signal, io, journal, evict) in jobs {
+        for (id, signal, io, sink, evict) in jobs {
             let dir = self.root.join(&id);
             let _io = io.lock();
             let (plan, removed, keep, dirty) = {
@@ -363,19 +414,12 @@ impl Hub {
                     .map(|i| i.key.clone())
                     .collect();
                 let keep: BTreeSet<Id> = stored.room.queue.iter().map(|i| i.key.clone()).collect();
-                let plan = dirty.then(|| {
-                    state::plan(
-                        &before,
-                        &stored.room,
-                        self.retention,
-                        true,
-                        journal.lock().needs_compaction(),
-                    )
-                });
+                let plan =
+                    dirty.then(|| state::plan(&before, &stored.room, self.retention, true, &sink));
                 (plan, removed, keep, dirty)
             };
             if let Some(plan) = plan {
-                if state::apply_plan(&dir, &journal, plan, &[], &removed)?.meta {
+                if state::apply_plan(&dir, &sink, plan, &[], &removed)?.meta {
                     let mut all = self.rooms.lock();
                     if let Some(stored) = all.get_mut(&id) {
                         stored.room.owner_flush = stored.room.owner_seen;

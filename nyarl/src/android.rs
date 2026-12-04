@@ -144,7 +144,12 @@ fn dispatch(env: &mut JNIEnv, sink: &JObject, event: BoardEvent) -> jni::errors:
         PullDone {
             name, path, size, ..
         } => json!(["pulldone", name, path, size]),
-        PullFailed { reason } => json!(["pullfail", reason]),
+        // 失败带 cid 与方向：Java 侧按 cid 定位卡片，文案按方向写成「上传/下载失败」。
+        PullFailed {
+            cid,
+            direction,
+            reason,
+        } => json!(["pullfail", cid, direction.label(), reason]),
         // 分块上传改成直传：Android 没有分块入口，理论上不会走到这里，接成一条提示不影响旧版本
         SeedFallback { name, size } => json!([
             "notice",

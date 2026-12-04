@@ -485,13 +485,13 @@ fn compaction_rewrites_the_generation_and_keeps_the_queue() {
         .unwrap();
     let before = hub.rooms.lock()[&room].room.queue.clone();
     // 把这卷日志标成「该压缩了」：下一次落盘走换卷。
-    hub.rooms
-        .lock()
-        .get(&room)
-        .unwrap()
-        .journal
-        .lock()
-        .force_compaction();
+    {
+        let all = hub.rooms.lock();
+        match &all[&room].sink {
+            Sink::Journal(journal) => journal.lock().force_compaction(),
+            Sink::Legacy => panic!("v7 房间应当有日志"),
+        }
+    }
     hub.change(&request(
         &room,
         &public.ed,

@@ -242,7 +242,7 @@ public final class RoomActivity extends Activity {
             case "card":card(e.optString(1,""),e.optLong(2),e.optString(3,""),e.optInt(4));break;
             case "pull":progress(e.optString(1,""),e.optLong(2),e.optLong(3));break;
             case "pulldone":pulled(e.optString(1,""),e.optString(2,""));break;
-            case "pullfail":failed(e.optString(1,""));break;
+            case "pullfail":failed(e.optString(1,""),e.optString(2,""),e.optString(3,""));break;
             // 后端拒绝/失败：/pull 被当场拒绝只来一条 problem，卡片必须复位成可重试。
             case "problem":rejected(e.optString(1,""));break;
             case "notice":hint(e.getString(1));break;
@@ -338,10 +338,12 @@ public final class RoomActivity extends Activity {
         if(c==null){hint("已下载："+path);return;}
         rearm(c,"已下载："+path);
     }
-    private void failed(String reason){
-        Card c=target(pulls.fail());
-        if(c==null){hint("拉取失败："+reason);return;}
-        rearm(c,"失败："+reason+"，可重试");
+    /** 传输失败带 cid 与方向：只复位事件里那张卡片，同一时刻在拉的另一张照旧。 */
+    private void failed(String cid,String direction,String reason){
+        pulls.failed(cid);
+        Card c=target(cid);
+        if(c==null){hint(direction+"失败："+reason);return;}
+        rearm(c,direction+"失败："+reason+"，可重试");
     }
     /** /pull 被后端当场拒绝：只来一条 Problem，不带卡片，归给最早一单还在等接受的卡。 */
     private void rejected(String reason){

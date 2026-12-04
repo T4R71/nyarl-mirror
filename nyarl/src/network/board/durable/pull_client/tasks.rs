@@ -1,6 +1,7 @@
 //! 会话层的任务账本：种子/拉取任务的键、等待中的拉取请求表，以及一次任务的执行。
 
 use super::*;
+use crate::network::board::terminal::Direction;
 
 /// 会话层任务的角色：种子与拉取各自成账，同一 cid 互不 abort。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -23,9 +24,15 @@ impl Pending {
     }
 }
 
-pub(super) fn failed_event(events: &UnboundedSender<PullEvent>, cid: &str, reason: &str) {
+pub(super) fn failed_event(
+    events: &UnboundedSender<PullEvent>,
+    cid: &str,
+    direction: Direction,
+    reason: &str,
+) {
     let _ = events.send(PullEvent::Failed {
         cid: cid.to_string(),
+        direction,
         reason: reason.to_string(),
     });
 }
@@ -51,7 +58,8 @@ pub(super) fn expire_req(
     }
     waiting.remove(&cid);
     drop(waiting);
-    failed_event(events, &id_hex(&cid), "种子未响应");
+    // 等 Acc 的是本机自己发出的拉取请求：这一侧永远是下载。
+    failed_event(events, &id_hex(&cid), Direction::Download, "种子未响应");
 }
 
 /// 可用的种子顺序：主种子（卡片作者）在前，其余按卡片 seeds 列表顺序，去重并跳过本机。
@@ -141,6 +149,7 @@ pub(super) async fn once_seed(
                     seed::Event::Failed { cid, reason } => PullEvent::Failed {
                         cid,
                         reason: format!("种子传输失败：{reason}"),
+                        direction: Direction::Upload,
                     },
                     seed::Event::Done { .. } => continue,
                 };

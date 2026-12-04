@@ -368,8 +368,7 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
         self.room_key_pending = true;
         Ok(())
     }
-    /// 把拉取通道的事件翻成界面文本：`BoardEvent` 加新变体会让 `src/ui/gui/board.rs` 的
-    /// 穷尽 match 编译不过（该文件不在本次可改范围），所以走既有的 Info/Problem。
+    /// 拉取通道的事件 → 界面事件：失败带 cid 与方向原样上去，界面按 cid 定位卡片。
     fn pull_event(&mut self, event: PullEvent) {
         let ev = match event {
             PullEvent::Card(card) => Ev::Card {
@@ -388,7 +387,16 @@ impl<F: FnMut(Ev)> Chat<'_, F> {
                 path: path.display().to_string(),
                 size,
             },
-            PullEvent::Failed { reason, .. } => Ev::PullFailed { reason },
+            PullEvent::Failed {
+                cid,
+                direction,
+                reason,
+            } => Ev::PullFailed {
+                cid,
+                direction,
+                reason,
+            },
+            PullEvent::Warned { cid, reason } => Ev::Info(pull_client::warned_text(&cid, &reason)),
             PullEvent::Seed {
                 name, sent, total, ..
             } => Ev::Pull {

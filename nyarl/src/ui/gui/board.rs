@@ -92,7 +92,7 @@ struct Room {
     offered: HashSet<String>,
     /// 发出 /offer 但还没被 Card 事件认领的文件：事件不带作者，只能按 (名字, 大小) 认领一次。
     pending_offers: Vec<(String, u64)>,
-    /// 正在拉的 cid，按点击顺序；`PullFailed` 不带 name/cid，靠它归属。
+    /// 正在拉的 cid，按点击顺序；只用来画「下载中…」，失败归属靠事件自带的 cid。
     pulling: Vec<String>,
 }
 
@@ -490,9 +490,20 @@ impl BoardWindow {
                 self.room.card_finished(&name, format!("已存到 {path}"));
                 self.status = format!("已下载 {name} · {size} 字节\n已存到 {path}");
             }
-            BoardEvent::PullFailed { reason } => {
-                self.room.card_failed(&reason);
-                self.status = format!("拉取失败：{reason}");
+            BoardEvent::PullFailed {
+                cid,
+                direction,
+                reason,
+            } => {
+                let line = format!("{}失败：{reason}", direction.label());
+                // 只复位事件里那一张卡片：同时刻在拉的别的卡片照旧。
+                if self.room.card_failed(&cid, direction, &reason) {
+                    self.status = line;
+                } else {
+                    // 卡片已被撤销：留一条带 cid 的提示，不把失败按到别的卡片头上。
+                    let short = cid.get(..12).unwrap_or(&cid);
+                    self.status = format!("{line}（卡片 cid {short}…）");
+                }
             }
             BoardEvent::SeedFallback { name, size } => {
                 // 分块没走通，后端已经把同一份文件改成 /offer：先把待认领的名额摆上，
@@ -746,8 +757,55 @@ mod tests {
         assert!(!view.room.offered.contains("peer"));
     }
 
+    /// 两条并发传输，只报其中一条失败：只有那个 cid 的卡片回落到可重试，另一条不受影响。
     #[test]
-    fn failed_pull_is_attributed_to_the_card_being_pulled() {
+    fn a_failed_transfer_only_resets_the_card_it_names() {
+        let mut view = BoardWindow::default();
+        let ctx = egui::Context::default();
+        for (cid, name) in [("c1", "a.bin"), ("c2", "b.bin")] {
+            view.apply(
+                BoardEvent::Card {
+                    name: name.into(),
+                    size: 1024,
+                    cid: cid.into(),
+                    seeds: 2,
+                },
+                &ctx,
+            );
+            view.room.pulling.push(cid.into());
+            view.apply(
+                BoardEvent::Pull {
+                    name: name.into(),
+                    done: 512,
+                    total: 1024,
+                },
+                &ctx,
+            );
+        }
+        view.apply(
+            BoardEvent::PullFailed {
+                cid: "c2".into(),
+                direction: board::Direction::Download,
+                reason: "种子未响应".into(),
+            },
+            &ctx,
+        );
+        assert_eq!(
+            view.room.pulling,
+            vec!["c1".to_owned()],
+            "只有失败的那张摘出在拉队列，按钮回到可重试"
+        );
+        let card = |cid: &str| view.room.cards.iter().find(|card| card.cid == cid).unwrap();
+        assert_eq!(card("c2").state.as_deref(), Some("下载失败：种子未响应"));
+        assert_eq!(card("c2").progress, None, "失败的卡片不再显示进度");
+        assert_eq!(card("c1").state, None, "另一条传输不受影响");
+        assert_eq!(card("c1").progress, Some((512, 1024)), "另一条的进度照旧");
+        assert!(view.status.starts_with("下载失败：种子未响应"));
+    }
+
+    /// 卡片已被撤销：失败只留一条带 cid 的提示，不按到别的卡片头上。
+    #[test]
+    fn a_failure_for_a_withdrawn_card_leaves_the_others_alone() {
         let mut view = BoardWindow::default();
         let ctx = egui::Context::default();
         view.apply(
@@ -762,15 +820,20 @@ mod tests {
         view.room.pulling.push("c1".into());
         view.apply(
             BoardEvent::PullFailed {
-                reason: "种子未响应".into(),
+                cid: "gone".into(),
+                direction: board::Direction::Upload,
+                reason: "源文件已不在".into(),
             },
             &ctx,
         );
-        assert_eq!(
-            view.room.cards[0].state.as_deref(),
-            Some("拉取失败：种子未响应")
+        assert_eq!(view.room.pulling, vec!["c1".to_owned()]);
+        assert_eq!(view.room.cards[0].state, None);
+        assert!(
+            view.status.contains("上传失败：源文件已不在"),
+            "{}",
+            view.status
         );
-        assert!(view.room.pulling.is_empty());
+        assert!(view.status.contains("卡片 cid gone"), "{}", view.status);
     }
 
     #[test]

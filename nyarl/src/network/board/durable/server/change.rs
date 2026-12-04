@@ -72,7 +72,7 @@ impl Hub {
                             room: r,
                             signal: watch::channel(0).0,
                             io: io.clone(),
-                            journal: Arc::new(Mutex::new(journal)),
+                            sink: Sink::Journal(Arc::new(Mutex::new(journal))),
                         },
                     );
                 }
@@ -274,18 +274,13 @@ impl Hub {
             .collect();
         // 落盘计划在锁内算（纯 CPU），写盘在锁外：热路径（`Post`/`Ack`）只追加记录，元数据变化
         // （名册、票据、代次、`seen` 环）才换卷。
-        let plan = state::plan(
-            &stored.room,
-            &r,
-            self.retention,
-            false,
-            stored.journal.lock().needs_compaction(),
-        );
-        let journal = stored.journal.clone();
+        let sink = stored.sink.clone();
+        let plan = state::plan(&stored.room, &r, self.retention, false, &sink);
         // 内存先不动：落盘成功才换入（写盘失败时内存保持旧状态：人没进群、票也没核销）。
         drop(all);
-        // 落盘在全局锁外：先写内容寻址的 blob，再追加日志（必要时换卷）。
-        if state::apply_plan(&dir, &journal, plan, &blobs, &removed)?.meta {
+        // 落盘在全局锁外：先写内容寻址的 blob，再落状态（v7 追加/换卷，降级期整房写回 v6 的
+        // `state`）。
+        if state::apply_plan(&dir, &sink, plan, &blobs, &removed)?.meta {
             r.owner_flush = r.owner_seen;
         }
         let mut all = self.rooms.lock();
@@ -293,7 +288,10 @@ impl Hub {
         let same = all.get_mut(&q.room).filter(|s| Arc::ptr_eq(&s.io, &io));
         let Some(stored) = same else {
             drop(all);
-            let _ = fs::remove_file(dir.join("state"));
+            // 降级期的 `state` 是房间唯一的状态文件，不能因为房间已被回收就当残留删掉。
+            if !sink.is_legacy() {
+                let _ = fs::remove_file(dir.join("state"));
+            }
             return Err("房间不存在".into());
         };
         self.account(catchup::figures(&stored.room), catchup::figures(&r));

@@ -92,7 +92,7 @@ C 侧一个会话同一时刻只允许一个（`nyarl_open` 用 `NYARL_ERR_BUSY`
 | `card` | 展示名、字节数、cid、种子数 |
 | `pull` | 展示名、已完成、总数 |
 | `pulldone` | 展示名、落盘路径、字节数 |
-| `pullfail` | 原因 |
+| `pullfail` | cid、方向（`上传`/`下载`）、原因 |
 | `notice` | 一行提示（含「空间不足已改为直传」） |
 | `problem` | 一行拒绝/失败原因，界面据此把「下载中…」复位成可重试 |
 | `removed` | 无 |

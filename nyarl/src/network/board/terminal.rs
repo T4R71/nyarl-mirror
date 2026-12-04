@@ -47,6 +47,26 @@ pub(crate) struct WaitEntry {
     pub old: bool,
 }
 
+/// 一次传输失败发生在哪一侧：本机把卡片供出去（上传），还是本机拉别人的卡片（下载）。
+///
+/// 由产生失败的那一层定下（拉取任务 = [`Direction::Download`]，种子任务 = [`Direction::Upload`]），
+/// 界面不再按「最早一单还在拉」去猜。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Direction {
+    Upload,
+    Download,
+}
+
+impl Direction {
+    /// 界面与终端文案里的方向词。
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Upload => "上传",
+            Self::Download => "下载",
+        }
+    }
+}
+
 pub(crate) enum BoardEvent {
     RoomReady {
         room: String,
@@ -105,8 +125,10 @@ pub(crate) enum BoardEvent {
         path: String,
         size: u64,
     },
-    /// 拉取失败：原因
+    /// 传输失败：哪张卡片（完整 cid）、哪个方向、原因
     PullFailed {
+        cid: String,
+        direction: Direction,
         reason: String,
     },
     /// 分块上传被中继以空间不足拒掉：已改成种子直传，界面上要点出这一跳
@@ -263,7 +285,15 @@ impl BoardEvent {
             Self::PullDone { name, size, path } => {
                 format!("已下载 {name} · {size} 字节\n已存到 {path}")
             }
-            Self::PullFailed { reason } => format!("拉取失败：{reason}"),
+            Self::PullFailed {
+                cid,
+                direction,
+                reason,
+            } => format!(
+                "{}失败：{reason}（卡片 cid {}…）",
+                direction.label(),
+                cid.get(..12).unwrap_or(cid)
+            ),
             // 终端侧已经在 Denied 那一行报过「改为直传」，这里不再重报一遍
             Self::SeedFallback { .. } => return None,
             Self::Info(line) => line.clone(),

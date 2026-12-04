@@ -33,6 +33,9 @@ mod terminal;
 pub(crate) use group::MAX_TEXT;
 #[cfg(not(target_os = "android"))]
 pub use terminal::run_client;
+/// 传输方向：桌面界面按它把失败写成「上传/下载」，与后端产生失败的那一侧同名。
+#[cfg(not(target_os = "android"))]
+pub(crate) use terminal::Direction;
 pub(crate) use terminal::{run_session, BoardEvent, BoardInput, WaitEntry};
 
 use crate::network::{

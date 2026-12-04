@@ -12,7 +12,9 @@ use super::pipe::{
 };
 use super::PULL_TAG;
 use super::*;
-use crate::network::{endpoint::AsyncStream as Stream, tls::FingerprintSet};
+use crate::network::{
+    board::terminal::Direction, endpoint::AsyncStream as Stream, tls::FingerprintSet,
+};
 use ed25519_dalek::{Signer as _, SigningKey};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -74,7 +76,14 @@ pub(super) enum PullEvent {
         path: PathBuf,
         size: u64,
     },
+    /// 传输失败：哪个方向、哪张卡片（完整 cid）、原因
     Failed {
+        cid: String,
+        direction: Direction,
+        reason: String,
+    },
+    /// 卡片表本身的警告（例如他人冒名的撤销）：不是传输失败，没有方向。
+    Warned {
         cid: String,
         reason: String,
     },
@@ -111,7 +120,18 @@ pub(super) fn describe(event: &PullEvent) -> std::result::Result<String, String>
         } => {
             format!("已下载 {name} · {size} 字节\n已存到 {}", path.display())
         }
-        PullEvent::Failed { reason, .. } => return Err(format!("拉取失败：{reason}")),
+        PullEvent::Failed {
+            cid,
+            direction,
+            reason,
+        } => {
+            return Err(format!(
+                "{}失败：{reason}（卡片 cid {}…）",
+                direction.label(),
+                short_cid(cid)
+            ))
+        }
+        PullEvent::Warned { cid, reason } => warned_text(cid, reason),
         PullEvent::Seed {
             name, sent, total, ..
         } => format!("分享 {name} · {sent}/{total} 字节"),
@@ -180,6 +200,11 @@ pub(super) fn decode(data: &[u8]) -> Option<Msg> {
         return Some(Msg::Wd(msg));
     }
     None
+}
+
+/// 卡片表的警告文案：带 cid 前缀，但不写成「失败」——这张卡片本身没有失败。
+pub(super) fn warned_text(cid: &str, reason: &str) -> String {
+    format!("卡片 {}…：{reason}", short_cid(cid))
 }
 
 /// cid 前 12 位：界面上的短号（完整 cid 是 64 位十六进制）。
@@ -510,10 +535,14 @@ impl Pulls {
             return;
         };
         if !owned.path.exists() {
-            return self.failed(&cid, "源文件已不在，卡片作废");
+            return self.failed(&cid, Direction::Upload, "源文件已不在，卡片作废");
         }
         if self.net.is_none() {
-            return self.failed(&cid, "本机没有接上中继通道，无法提供种子");
+            return self.failed(
+                &cid,
+                Direction::Upload,
+                "本机没有接上中继通道，无法提供种子",
+            );
         }
         // 同一拉取方重复的 req：旧连接还在跑就不回 Acc、也不再起一条 —— 回了 Acc 等于让它另开局，
         // 重起还会把在传的传输丢掉。旧任务结束之后才按正常的 Acc 重来。
@@ -529,10 +558,10 @@ impl Pulls {
         match encode(&Msg::Acc(acc)) {
             Ok(bytes) => {
                 if let Err(error) = post(&bytes) {
-                    return self.failed(&cid, &format!("回应接受失败：{error}"));
+                    return self.failed(&cid, Direction::Upload, &format!("回应接受失败：{error}"));
                 }
             }
-            Err(error) => return self.failed(&cid, &error.to_string()),
+            Err(error) => return self.failed(&cid, Direction::Upload, &error.to_string()),
         }
         self.spawn_seed(cid, author);
     }
@@ -566,7 +595,7 @@ impl Pulls {
         };
         self.reqs.lock().remove(&cid);
         self.cancel_wait(cid);
-        self.failed(&cid, &format!("种子拒绝：{why}"));
+        self.failed(&cid, Direction::Download, &format!("种子拒绝：{why}"));
     }
 
     /// 撤卡片：只认作者的撤销（作者即 card.seed）；他人的撤销忽略，同一 cid 只提示一次。
@@ -578,7 +607,7 @@ impl Pulls {
         if owner != author {
             // 他人的 wd：卡片、种子表、mine 与在跑的任务一律不动。
             if self.warned.insert(cid) {
-                self.failed(&cid, "忽略了他人对卡片的撤销");
+                self.warn(&cid, "忽略了他人对卡片的撤销");
             }
             return;
         }
@@ -593,8 +622,16 @@ impl Pulls {
         self.clear_jobs(cid);
     }
 
-    fn failed(&mut self, cid: &[u8; 32], reason: &str) {
-        failed_event(&self.events, &id_hex(cid), reason);
+    fn failed(&mut self, cid: &[u8; 32], direction: Direction, reason: &str) {
+        failed_event(&self.events, &id_hex(cid), direction, reason);
+    }
+
+    /// 卡片表的警告：不归任何一次传输，界面只提示一句。
+    fn warn(&mut self, cid: &[u8; 32], reason: &str) {
+        let _ = self.events.send(PullEvent::Warned {
+            cid: id_hex(cid),
+            reason: reason.to_string(),
+        });
     }
 
     /// 撤掉一条任务：只动这一条，同 cid 的其它任务照旧。
@@ -661,15 +698,25 @@ impl Pulls {
     /// 重试按卡片 seeds 顺序换下一颗种子；同一 cid 只留最新一条拉取任务（一个 .part 只能一个写者）。
     fn spawn_pull(&mut self, cid: [u8; 32], card: Card, seed: [u8; 32]) {
         let Some(net) = self.net.clone() else {
-            return self.failed(&cid, "本机没有接上中继通道，无法拉取");
+            return self.failed(&cid, Direction::Download, "本机没有接上中继通道，无法拉取");
         };
         let target = match downloads(&net.root) {
             Ok(dir) => dir,
-            Err(error) => return self.failed(&cid, &format!("下载目录不可用：{error}")),
+            Err(error) => {
+                return self.failed(
+                    &cid,
+                    Direction::Download,
+                    &format!("下载目录不可用：{error}"),
+                )
+            }
         };
         let order = seed_order(&card, &self.me);
         if order.is_empty() {
-            return self.failed(&cid, "这张卡片只有本机一颗种子，没有别的设备可拉");
+            return self.failed(
+                &cid,
+                Direction::Download,
+                "这张卡片只有本机一颗种子，没有别的设备可拉",
+            );
         }
         let events = self.events.clone();
         let (hexed, name, total) = (id_hex(&cid), card.name.clone(), card.size);
@@ -678,7 +725,12 @@ impl Pulls {
             let got = Arc::new(AtomicU64::new(0));
             for attempt in 0..=BACKOFF.len() {
                 let Some(current) = seed_at(&order, seed, attempt) else {
-                    return failed_event(&events, &hexed, "这张卡片没有可用的种子");
+                    return failed_event(
+                        &events,
+                        &hexed,
+                        Direction::Download,
+                        "这张卡片没有可用的种子",
+                    );
                 };
                 let (tx, mut rx) = unbounded_channel::<puller::Event>();
                 let watch = {
@@ -712,17 +764,29 @@ impl Pulls {
                         return;
                     }
                     Ok(puller::Outcome::Removed) => {
-                        return failed_event(&events, &hexed, "这台设备已被移出房间");
+                        return failed_event(
+                            &events,
+                            &hexed,
+                            Direction::Download,
+                            "这台设备已被移出房间",
+                        );
                     }
                     Ok(puller::Outcome::Failed { reason }) => {
-                        return failed_event(&events, &hexed, &reason);
+                        return failed_event(&events, &hexed, Direction::Download, &reason);
                     }
                     Ok(puller::Outcome::Paused { reason, retry }) => {
                         if !retry || attempt == BACKOFF.len() {
-                            return failed_event(&events, &hexed, &reason);
+                            return failed_event(&events, &hexed, Direction::Download, &reason);
                         }
                     }
-                    Err(error) => return failed_event(&events, &hexed, &error.to_string()),
+                    Err(error) => {
+                        return failed_event(
+                            &events,
+                            &hexed,
+                            Direction::Download,
+                            &error.to_string(),
+                        )
+                    }
                 }
                 // 重连之前先把已知进度报一次
                 let _ = events.send(PullEvent::Progress {
@@ -751,7 +815,12 @@ impl Pulls {
         let events = self.events.clone();
         let job = tokio::spawn(async move {
             if let Err(error) = once_seed(&net, cards, cid, puller_id, name, &events).await {
-                failed_event(&events, &id_hex(&cid), &format!("种子连接被拒：{error}"));
+                failed_event(
+                    &events,
+                    &id_hex(&cid),
+                    Direction::Upload,
+                    &format!("种子连接被拒：{error}"),
+                );
             }
         });
         // 每次 Acc 一条独立连接：同 cid 的多个拉取方并存；走到这里说明旧任务已经收场，直接换新。

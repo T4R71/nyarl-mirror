@@ -5,6 +5,7 @@
 //! 这里统一用 `BoardInput::Terminal` 派发，不改后端定义。
 
 use super::{view, BoardInput, BoardWindow, Room};
+use crate::network::board::Direction;
 use egui::{Align, Layout, Ui};
 
 /// 列表里的一张卡片，按 cid 唯一。
@@ -89,16 +90,18 @@ impl Room {
         }
     }
 
-    /// 拉取失败：`PullFailed` 只带原因，归给最早一单还在拉的卡片。
-    pub(super) fn card_failed(&mut self, reason: &str) {
-        let Some(cid) = self.pulling.first().cloned() else {
-            return;
+    /// 传输失败：事件带着 cid 下来，只动这一张卡——清掉它的进度、把它摘出在拉队列（按钮
+    /// 回到「下载」，即回落成可重试），并留下带方向的原因。同一时刻在拉的别的卡片一律不动。
+    ///
+    /// 返回是否找到了这张卡片：卡片可能已被撤销，那就什么都不改。
+    pub(super) fn card_failed(&mut self, cid: &str, direction: Direction, reason: &str) -> bool {
+        self.pulling.retain(|each| each != cid);
+        let Some(card) = self.cards.iter_mut().find(|card| card.cid == cid) else {
+            return false;
         };
-        if let Some(card) = self.cards.iter_mut().find(|card| card.cid == cid) {
-            card.progress = None;
-            card.state = Some(format!("拉取失败：{reason}"));
-        }
-        self.pulling.retain(|each| each != &cid);
+        card.progress = None;
+        card.state = Some(format!("{}失败：{reason}", direction.label()));
+        true
     }
 }
 

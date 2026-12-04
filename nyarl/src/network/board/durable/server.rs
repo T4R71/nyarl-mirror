@@ -26,9 +26,10 @@ mod state;
 
 use catchup::{claim_bytes, room_bytes};
 use hub::{Stored, MAX_QUEUE, MAX_ROOMS, MAX_ROOMS_PER_CREATOR, MAX_ROOM_BYTES, OWNER_SEEN_FLUSH};
+#[cfg(test)]
 use journal::Journal;
 use room::{recyclable, Item, Room, Ticket, DAY};
-use state::{atomic, clean_files, SeenRing};
+use state::{atomic, clean_files, SeenRing, Sink};
 
 #[cfg(test)]
 use hub::{DEFAULT_RETENTION, DEFAULT_TOTAL_BYTES, WAITERS_EVICT_TO, WAITERS_SOFT_MAX};

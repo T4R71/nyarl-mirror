@@ -2,6 +2,7 @@ use super::*;
 
 mod capacity;
 mod catchup;
+mod degrade;
 mod dissolve;
 mod journal;
 mod pending;
@@ -207,7 +208,7 @@ fn create_quota_limits_one_creator_to_eight_rooms() {
                     room,
                     signal: watch::channel(0).0,
                     io: Arc::new(Mutex::new(())),
-                    journal: Journal::memory(),
+                    sink: Sink::Journal(Journal::memory()),
                 },
             );
         }

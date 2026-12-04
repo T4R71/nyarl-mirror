@@ -233,7 +233,8 @@ fn withdraw_from_other_author_is_ignored_once() {
     assert_eq!(pulls.seeds.get(&CID).unwrap(), &vec![SEED]);
     let mut problems = 0;
     while let Ok(event) = inbox.try_recv() {
-        if let PullEvent::Failed { reason, .. } = event {
+        if let PullEvent::Warned { cid, reason } = event {
+            assert_eq!(cid, id_hex(&CID));
             assert_eq!(reason, "忽略了他人对卡片的撤销");
             problems += 1;
         }
@@ -255,6 +256,7 @@ fn reject_maps_to_failed_event() {
         inbox.try_recv().unwrap(),
         PullEvent::Failed {
             cid: id_hex(&CID),
+            direction: Direction::Download,
             reason: "种子拒绝：种子没有这张卡片".into(),
         }
     );
@@ -313,8 +315,14 @@ async fn request_times_out_when_no_seed_answers() {
     assert!(!pulls.reqs.lock().contains_key(&CID), "超时要清掉请求");
     let mut failed = 0;
     while let Ok(event) = inbox.try_recv() {
-        if let PullEvent::Failed { cid, reason } = event {
+        if let PullEvent::Failed {
+            cid,
+            direction,
+            reason,
+        } = event
+        {
             assert_eq!(cid, id_hex(&CID));
+            assert_eq!(direction, Direction::Download);
             assert_eq!(reason, "种子未响应");
             failed += 1;
         }
@@ -401,10 +409,24 @@ fn describe_marks_only_failures_as_errors() {
     assert_eq!(done, "已下载 a.bin · 4096 字节\n已存到 a.bin");
     let err = describe(&PullEvent::Failed {
         cid: card.cid.clone(),
+        direction: Direction::Download,
         reason: "断了".into(),
     })
     .unwrap_err();
-    assert_eq!(err, "拉取失败：断了");
+    assert_eq!(
+        err,
+        format!("下载失败：断了（卡片 cid {}…）", &card.cid[..12])
+    );
+    // 卡片表的警告不是传输失败：没有方向，也不算失败。
+    let warned = describe(&PullEvent::Warned {
+        cid: card.cid.clone(),
+        reason: "忽略了他人对卡片的撤销".into(),
+    })
+    .unwrap();
+    assert_eq!(
+        warned,
+        format!("卡片 {}…：忽略了他人对卡片的撤销", &card.cid[..12])
+    );
 }
 
 /// 控制消息的明文不能撞上房间的 handoff 控制帧前缀：撞上就会被 Payload::control()
@@ -564,6 +586,7 @@ fn accepted_needs_a_live_relay_and_a_real_file() {
         inbox.try_recv().unwrap(),
         PullEvent::Failed {
             cid: id_hex(&CID),
+            direction: Direction::Upload,
             reason: "源文件已不在，卡片作废".into()
         }
     );

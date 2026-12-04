@@ -401,7 +401,12 @@ fn dispatch(ctx: *mut c_void, sink: Option<EventSink>, event: BoardEvent) -> boo
         PullDone {
             name, path, size, ..
         } => json!(["pulldone", name, path, size]),
-        PullFailed { reason } => json!(["pullfail", reason]),
+        // 失败带 cid 与方向：Swift 侧按 cid 定位卡片，文案按方向写成「上传/下载失败」。
+        PullFailed {
+            cid,
+            direction,
+            reason,
+        } => json!(["pullfail", cid, direction.label(), reason]),
         // 分块上传被中继以空间不足拒掉后改走直传：接成一条提示，和 android 侧同一句话。
         SeedFallback { name, size } => json!([
             "notice",

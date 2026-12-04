@@ -21,7 +21,8 @@ public final class PullStateTest {
         rejection_leaves_the_card_retryable();
         rejection_does_not_guess_a_transfer_already_running();
         rejection_skips_nothing_but_waits_for_the_earliest_request();
-        failure_belongs_to_the_earliest_pending_pull();
+        a_failure_only_resets_the_card_it_names();
+        a_failure_without_a_matching_cid_changes_nothing();
         a_finished_pull_leaves_no_trace();
         a_second_click_on_a_pending_card_is_dropped();
         a_pull_can_be_claimed_again_after_a_spurious_reset();
@@ -40,7 +41,7 @@ public final class PullStateTest {
         check(cid.equals(pulls.reject()), "拒绝应归给这一单");
         check(pulls.state(cid) == PullState.IDLE, "被拒后应回到可重试");
         check(pulls.size() == 0, "被拒后队列应清空");
-        check(pulls.fail() == null, "没有在等的单时不应再有失败归属");
+        check(!pulls.failed(cid), "被拒之后这一单已经不在了");
     }
 
     /** 已经在传的单不因为一条 Problem 被判失败：它的结果只由 pulldone/pullfail 给。 */
@@ -70,16 +71,36 @@ public final class PullStateTest {
         check(pulls.size() == 0, "空状态机不应有在等的单");
     }
 
-    private static void failure_belongs_to_the_earliest_pending_pull() {
+    /**
+     * 两条并发拉取，其中一条失败：{@code pullfail} 带 cid，只有那一个 cid 回落到可重试，
+     * 另一条（在传的）不受影响。
+     */
+    private static void a_failure_only_resets_the_card_it_names() {
         PullState pulls = new PullState();
-        String first = "eeee567890abcdef0123456789abcdef";
-        String second = "ffff567890abcdef0123456789abcdef";
-        check(pulls.request(first), "第一单应登记");
-        check(pulls.request(second), "第二单应登记");
-        pulls.accepted(second);
-        check(first.equals(pulls.fail()), "PullFailed 不带 cid，归最早一单（含在传的）");
-        check(second.equals(pulls.fail()), "下一个失败归剩下的那单");
-        check(pulls.fail() == null, "队列空了就没有归属");
+        String running = "eeee567890abcdef0123456789abcdef";
+        String waiting = "ffff567890abcdef0123456789abcdef";
+        check(pulls.request(running), "第一单应登记");
+        check(pulls.request(waiting), "第二单应登记");
+        pulls.accepted(running);
+        check(pulls.failed(running), "失败事件带 cid，应摘掉这一单");
+        check(pulls.state(running) == PullState.IDLE, "失败的那张回到可重试");
+        check(pulls.state(waiting) == PullState.REQUESTED, "另一条还在等接受，不受影响");
+        check(pulls.isPending(waiting), "另一条仍占着在拉队列");
+        check(!pulls.failed(running), "同一单不会失败两次");
+        check(pulls.failed(waiting), "剩下那条稍后自己失败");
+        check(pulls.size() == 0, "两条都收场后队列空");
+    }
+
+    /** 空 cid 或没在拉的 cid：什么都不复位，免得把失败按到别的卡片头上。 */
+    private static void a_failure_without_a_matching_cid_changes_nothing() {
+        PullState pulls = new PullState();
+        String cid = "abcd567890abcdef0123456789abcdef";
+        check(pulls.request(cid), "应登记");
+        check(!pulls.failed(""), "空 cid 不摘任何一单");
+        check(!pulls.failed(null), "null 不摘任何一单");
+        check(!pulls.failed("1111567890abcdef0123456789abcdef"), "没在拉的 cid 不摘任何一单");
+        check(pulls.state(cid) == PullState.REQUESTED, "原来那单照旧");
+        check(pulls.size() == 1, "队列不变");
     }
 
     private static void a_finished_pull_leaves_no_trace() {
@@ -108,7 +129,7 @@ public final class PullStateTest {
         check(cid.equals(pulls.reject()), "被拒一次");
         pulls.accepted(cid);
         check(pulls.state(cid) == PullState.TRANSFERRING, "收到进度就重新认领成在传");
-        check(cid.equals(pulls.fail()), "之后的失败仍归这一单");
+        check(pulls.failed(cid), "之后的失败仍归这一单");
     }
 
     private static void empty_cids_are_ignored() {
@@ -128,7 +149,7 @@ public final class PullStateTest {
         check(cid.equals(pulls.reject()), "被后端拒绝");
         check(pulls.request(cid), "拒绝之后再点");
         pulls.accepted(cid);
-        check(cid.equals(pulls.fail()), "传输中途失败");
+        check(pulls.failed(cid), "传输中途失败");
         check(pulls.request(cid), "失败之后再点");
         check(pulls.state(cid) == PullState.REQUESTED, "重新点击回到等待接受");
     }
