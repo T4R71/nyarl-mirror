@@ -3,6 +3,7 @@
 use super::*;
 
 impl MlsGroupState {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     #[must_use]
     pub fn development_room_genesis(&self) -> Option<&SignedDevelopmentRoomGenesis> {
         self.development_room_genesis.as_ref()

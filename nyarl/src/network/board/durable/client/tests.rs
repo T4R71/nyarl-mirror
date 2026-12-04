@@ -5,7 +5,7 @@
 //! （本代凭据的原始字节）之后，这里锁的是两件事：一次快照写了多少字节、以及推进过棘轮
 //! 的那一次到底重写了多大的文件（对照 `perf-recheck.md` 的旧整份 80,806 B）。
 
-#![cfg(not(target_os = "android"))]
+#![cfg(not(any(target_os = "android", target_os = "ios")))]
 
 use super::*;
 use crate::network::board::durable::server::Hub;

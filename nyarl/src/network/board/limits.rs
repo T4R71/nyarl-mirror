@@ -14,7 +14,7 @@ pub(crate) const CHUNKED: u64 = 128 * 1024 * 1024;
 pub(crate) const SEED: u64 = 64 * 1024 * 1024 * 1024;
 
 /// 选中文件按大小走哪条通道。安卓没有分块入口（Java 侧按 ≤8 MiB 直传、其余种子），只有桌面端用它。
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Route {
     /// ≤[`DIRECT`]：单帧附件。
@@ -27,7 +27,7 @@ pub(crate) enum Route {
     TooBig,
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(crate) fn route(size: u64) -> Route {
     if size <= DIRECT {
         Route::Single
@@ -66,7 +66,7 @@ mod tests {
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * 1024 * 1024;
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     #[test]
     fn three_tiers_meet_exactly_at_their_boundaries() {
         assert_eq!(route(0), Route::Single);

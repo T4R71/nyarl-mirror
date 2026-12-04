@@ -1,22 +1,35 @@
 use crate::error::PqcError;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::network::endpoint::AsyncStream;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use blake2::{Blake2b512, Digest as BlakeDigest};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use rcgen::generate_simple_self_signed;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use rustls::crypto::aws_lc_rs::default_provider;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 use rustls::crypto::ring::default_provider;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use rustls::crypto::CryptoProvider;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, ServerConfig, SignatureScheme};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use rustls::ServerConfig;
+use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use sha2::Digest as ShaDigest;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::fs;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::sync::OnceLock;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_rustls::{TlsAcceptor, TlsConnector};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::TlsConnector;
 
 pub const FINGERPRINT_LEN: usize = 32;
 
@@ -185,9 +198,11 @@ impl From<Fingerprint> for FingerprintSet {
 pub enum FingerprintAlgorithm {
     #[default]
     Sha256,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Blake2b256,
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[derive(Clone)]
 pub struct TlsCertIdentity {
     server_config: Arc<ServerConfig>,
@@ -197,6 +212,7 @@ pub struct TlsCertIdentity {
     algorithm: FingerprintAlgorithm,
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl TlsCertIdentity {
     #[cfg(test)]
     pub(crate) fn generate_self_signed(subject_alt_names: Vec<String>) -> Result<Self, PqcError> {
@@ -318,6 +334,7 @@ impl TlsCertIdentity {
 /// - 重写失败：报错。此时权限仍是宽的，继续启动等于假装收紧了。
 ///
 /// 非 Unix 上不在这里动手：Windows 的私钥在创建时就套了只授所有者的 DACL。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn ensure_private_key_owner_only(path: &Path) -> Result<(), PqcError> {
     #[cfg(unix)]
     {
@@ -350,6 +367,7 @@ fn ensure_private_key_owner_only(path: &Path) -> Result<(), PqcError> {
 }
 
 /// 每次启动都会走到权限检查，警告只留一条就够。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[cfg(unix)]
 fn warn_private_key_once(message: String) {
     static WARNED: OnceLock<()> = OnceLock::new();
@@ -427,6 +445,7 @@ impl ServerCertVerifier for PinnedFingerprintVerifier {
     }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub async fn accept_tls_server<S>(
     stream: S,
     cert_identity: &TlsCertIdentity,
@@ -440,6 +459,7 @@ where
         .map_err(|e| PqcError::Network(format!("TLS 服务端握手失败: {e}")))
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(crate) async fn accept_relay_tls(
     stream: tokio::net::TcpStream,
     cert_identity: &TlsCertIdentity,
@@ -493,6 +513,7 @@ pub fn fingerprint_from_certificate_der(
             out.copy_from_slice(&digest);
             out
         }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         FingerprintAlgorithm::Blake2b256 => {
             let mut hasher = Blake2b512::new();
             hasher.update(cert_der);
@@ -522,6 +543,7 @@ pub fn parse_fingerprint_hex(input: &str) -> Result<Fingerprint, PqcError> {
     Ok(out)
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn ensure_crypto_provider() -> Result<(), PqcError> {
     static INIT: OnceLock<Result<(), String>> = OnceLock::new();
     let result = INIT.get_or_init(|| {

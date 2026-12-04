@@ -1,6 +1,7 @@
-//! 桌面与安卓共用的群聊密钥派生和设备标识。
+//! 桌面与移动端（安卓 / iOS）共用的群聊密钥派生和设备标识。
 
 use crate::error::PqcError;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use blake2::Digest as _;
 use hkdf::Hkdf;
 use sha2::Sha256;
@@ -84,6 +85,7 @@ pub fn hkdf_expand_salted_into(
 /// # Panics
 ///
 /// 当 `BLAKE2b` 输出不足 32 字节时崩溃（理论上不会发生）。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn peer_id_from_pk(pk: &[u8; 32]) -> [u8; 32] {
     let hash = blake2::Blake2b512::digest(pk);
     let mut pid = [0u8; 32];

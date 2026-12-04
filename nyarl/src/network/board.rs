@@ -5,7 +5,7 @@ pub use durable::saved_rooms;
 pub(crate) fn forget_local(id: &str) -> Result<()> {
     durable::forget_local(id)
 }
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(crate) fn saved_address(id: &str) -> Result<String> {
     durable::address_for_room(id)
 }
@@ -31,10 +31,10 @@ mod group;
 pub(crate) mod limits;
 mod terminal;
 pub(crate) use group::MAX_TEXT;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub use terminal::run_client;
 /// 传输方向：桌面界面按它把失败写成「上传/下载」，与后端产生失败的那一侧同名。
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(crate) use terminal::Direction;
 pub(crate) use terminal::{run_session, BoardEvent, BoardInput, WaitEntry};
 
@@ -43,13 +43,13 @@ use crate::network::{
     tls::{connect_tls_pinned_set, FingerprintSet},
 };
 // accept_relay_tls 只在桌面中继里用；android 下这个模块名没有引用点，单独按平台引入才不报 unused。
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::network::tls;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::network::tor;
 use rand::RngCore as _;
 use std::time::Duration;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::Arc,
@@ -59,9 +59,9 @@ use tokio::{
     time::timeout,
 };
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use durable::pipe::relay::{Limits as PipeLimits, Registry as PipeRegistry};
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tokio::sync::{broadcast, Semaphore};
 
 const CELL: usize = 32768;
@@ -85,8 +85,9 @@ pub(crate) fn live_full_text() -> String {
     format!("临时群最多 {LIVE_SLOTS} 台设备，更多请用持久群")
 }
 /// 中继同时接受的 live 发布连接数（NYB2 广播通道）。与房间人数无关，是连接级配额。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const LIVE_PUBLISH_SLOTS: usize = 8;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const PUBLICATION_GAP: Duration = Duration::from_millis(125);
 const LIMIT: Duration = Duration::from_secs(30);
 /// H13/M14 首帧超时：TLS 握手并回显 magic 之后，客户端必须在 30 秒内发来第一帧的首字节。
@@ -94,17 +95,34 @@ const LIMIT: Duration = Duration::from_secs(30);
 /// 旧实现里这一读没有上限，一条只说 4 字节 magic、之后静默的连接会无限期占住 128 个
 /// accept 许可之一；128 条这样的连接就能让中继不再接受任何新连接。取 30 秒等于 [`LIMIT`]：
 /// 一次握手到首帧的正常往返，留足慢网络余量又不让人白占许可。
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const FIRST_BYTE: Duration = Duration::from_secs(30);
 /// live 空闲超时：订阅广播之后连续 120 秒没有来自客户端的数据就关掉连接、归还许可。
 /// 正常发言远密于此；静默订阅者照旧收广播，客户端断线后按既有语义重连即可。
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const LIVE_IDLE: Duration = Duration::from_secs(120);
 const MAGIC: &[u8; 4] = b"NYB2";
 const DATA: u8 = 1;
 const ACK: u8 = 2;
 
-#[cfg(not(target_os = "android"))]
+/// 移动端没有 Tor 启动器：`.onion` 中继在 Android 与 iOS 上都只能说直连。
+///
+/// 两句文案逐字沿用 Android 既有的说法（Android 侧不改），iOS 只换称呼。
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub(crate) const TOR_DIRECT_ONLY: &str = if cfg!(target_os = "android") {
+    "安卓版目前支持直连中继"
+} else {
+    "iOS 版目前支持直连中继"
+};
+/// 同 [`TOR_DIRECT_ONLY`]，带上「改用直连房间的邀请码」这一步。
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub(crate) const TOR_DIRECT_ONLY_HINT: &str = if cfg!(target_os = "android") {
+    "安卓版目前支持直连中继，请使用直连房间的邀请码"
+} else {
+    "iOS 版目前支持直连中继，请使用直连房间的邀请码"
+};
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 struct Publication {
     origin: u64,
     data: Vec<u8>,
@@ -125,12 +143,12 @@ fn noise(len: usize) -> Vec<u8> {
     bytes
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub async fn serve(port: u16) -> std::result::Result<(), String> {
     serve_at(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub async fn serve_at(bind: SocketAddr) -> std::result::Result<(), String> {
     let listener = tokio::net::TcpListener::bind(bind)
         .await
@@ -143,7 +161,7 @@ pub async fn serve_at(bind: SocketAddr) -> std::result::Result<(), String> {
 /// 调用方可以先 `bind :0` 拿到端口、自己确认这个回环端口连得上，再把同一个监听器交进来：
 /// 于是没有「先探测、再释放、再重绑」的窗口——本机存在被过滤的回环端口，探测挑出来的
 /// 端口一旦重绑，客户端照样连不上。
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub async fn serve_listener(listener: tokio::net::TcpListener) -> std::result::Result<(), String> {
     let root = crate::brand::data_root().join("board-relay");
     let identity = crate::network::tls::TlsCertIdentity::load_or_generate(
@@ -164,7 +182,7 @@ pub async fn serve_listener(listener: tokio::net::TcpListener) -> std::result::R
 }
 
 /// 当前 unix 秒；取不到就给 0，配对表的过期判断只需单调前进。
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn unix_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -173,7 +191,7 @@ fn unix_secs() -> u64 {
 }
 
 /// 每条中继连接共享的那几样：只 clone `Arc`，随连接活到会话结束。
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[derive(Clone)]
 struct RelayShared {
     identity: Arc<crate::network::tls::TlsCertIdentity>,
@@ -184,7 +202,7 @@ struct RelayShared {
     pipe_capacity: Arc<Semaphore>,
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn serve_on(
     listener: tokio::net::TcpListener,
     identity: Arc<crate::network::tls::TlsCertIdentity>,
@@ -241,7 +259,7 @@ async fn serve_on(
 ///
 /// 判据只有一条——**失败不能终止监听循环**：Windows 上一个客户端被强行结束、
 /// 在 accept 之前发了 RST，accept 就会返回错误；若此时退出，任何人都能一条连接打死中继。
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn accept_outcome(
     result: std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)>,
 ) -> Option<(tokio::net::TcpStream, std::net::SocketAddr)> {
@@ -254,7 +272,7 @@ fn accept_outcome(
     }
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn relay_session(socket: tokio::net::TcpStream, shared: &RelayShared, id: u64) -> Result<()> {
     socket.set_nodelay(true)?;
     let mut stream = timeout(
@@ -389,17 +407,17 @@ impl<'a> RelayEndpoint<'a> {
     async fn dial(&self, pins: FingerprintSet, magic: &[u8; 4]) -> Result<Box<dyn AsyncStream>> {
         timeout(LIMIT, async {
             let socket: Box<dyn AsyncStream> = if self.via_tor {
-                #[cfg(target_os = "android")]
-                return Err("安卓版目前支持直连中继，请使用直连房间的邀请码".into());
-                #[cfg(not(target_os = "android"))]
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                return Err(TOR_DIRECT_ONLY_HINT.into());
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 {
                     Box::new(tor::tor_connect(self.host, self.port).await?)
                 }
             } else {
                 let connection = tokio::net::TcpStream::connect((self.host, self.port)).await;
-                #[cfg(target_os = "android")]
+                #[cfg(any(target_os = "android", target_os = "ios"))]
                 let socket = connection.map_err(|_| "连不上房间服务，请检查网络和服务地址")?;
-                #[cfg(not(target_os = "android"))]
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 let socket = connection?;
                 socket.set_nodelay(true)?;
                 Box::new(socket)
@@ -446,14 +464,14 @@ async fn read_frame(stream: &mut (impl AsyncRead + Unpin)) -> Result<Frame> {
 
 /// “等客户端下一个字节”的两个上限。抽成可注入的值，单测才能用毫秒级替换跑起
 /// 真实计时；线上取 [`FIRST_BYTE`] 与 [`LIVE_IDLE`]。
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[derive(Clone, Copy)]
 struct FrameWaits {
     first: Duration,
     idle: Duration,
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const FRAME_WAITS: FrameWaits = FrameWaits {
     first: FIRST_BYTE,
     idle: LIVE_IDLE,
@@ -463,7 +481,7 @@ const FRAME_WAITS: FrameWaits = FrameWaits {
 ///
 /// 超时返回错误，调用方随即关掉连接；accept 许可随连接活，连接一关就归还（H13/M14）。
 /// 只包住「下一个字节」，帧体照旧走 [`LIMIT`]，已发数据的连接语义不变。
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn read_frame_head<R: AsyncRead + Unpin>(
     reader: &mut R,
     head: &mut [u8],
@@ -670,7 +688,7 @@ mod tests {
 
     /// NYB4 的分流靠 magic 四字节：三个常量互不相同，否则会把大文件连接当成 NYB2/NYB3。
     /// Registry 没有起始状态，配额表必须从空开始，否则重启后的第一条传输就会被拒。
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     #[test]
     fn pipe_magic_is_distinct_and_registry_starts_empty() {
         assert_ne!(durable::pipe::MAGIC, MAGIC);
@@ -687,7 +705,7 @@ mod tests {
 
     /// H13/M14：说对 magic 之后不发数据的连接，首帧超时一到就必须断开（返回错误）；
     /// 已经发来首字节的连接不受首帧超时影响，并转入空闲上限。
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     #[tokio::test]
     async fn silent_live_connection_is_closed_after_the_first_byte_timeout() {
         // 注入毫秒级替换值：线上首帧 30 秒，单测不真等 30 秒。
@@ -716,7 +734,7 @@ mod tests {
 
     /// H13/M14：订阅广播后连续没有客户端数据、超过空闲上限就断开；
     /// 即使前一帧刚过上限的一半也照旧能发下一帧，已发数据的连接不被误杀。
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     #[tokio::test]
     async fn idle_live_connection_is_closed_after_the_idle_timeout() {
         let waits = FrameWaits {

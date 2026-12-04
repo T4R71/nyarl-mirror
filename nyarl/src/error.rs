@@ -41,7 +41,8 @@ impl From<dryoc::Error> for PqcError {
     }
 }
 
-#[cfg(not(target_os = "android"))]
+// fjall 只是桌面端的本地库依赖；移动端（Android / iOS）没有它。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl From<fjall::Error> for PqcError {
     fn from(e: fjall::Error) -> Self {
         Self::Storage(e.to_string())

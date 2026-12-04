@@ -13,7 +13,7 @@ mod local;
 mod outgoing;
 pub(super) mod pipe;
 mod pull_client;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(super) mod server;
 #[cfg(test)]
 mod stats;
@@ -101,6 +101,7 @@ const LEGACY_TTL: u32 = 600;
 pub(super) const OLD_INVITE: &str = "这是旧版邀请码（没有时效），请让房主用新版重新生成";
 /// 票据时效与实际值：`ttl_secs == 0` 是旧客户端发的无时效票据（`Ticket{tag}` 不带这一项），
 /// 按 [`LEGACY_TTL`] 记并标成旧票；其余钳到 `[MIN_TTL, MAX_TTL]`。第二项是「是否旧票」。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn ticket_ttl(ttl_secs: u32) -> (u32, bool) {
     if ttl_secs == 0 {
         (LEGACY_TTL, true)

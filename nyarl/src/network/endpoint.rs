@@ -123,6 +123,7 @@ const fn is_ipv6_link_local(ip: Ipv6Addr) -> bool {
     ip.octets()[0] == 0xfe && ip.octets()[1] & 0xc0 == 0x80
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(super) fn validate_destination(host: &str, port: u16) -> Result<(), String> {
     if host.is_empty() {
         return Err("destination host is empty".to_owned());

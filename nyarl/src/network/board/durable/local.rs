@@ -1,3 +1,8 @@
+//! 房间状态的落盘、独占锁与加封。
+//!
+//! 房间存储密钥有两条来源：Android 由 Java 侧经 `configure` 注入（Keystore 保护），
+//! 其余目标（桌面与 iOS）读数据根下的 `device.key`（0600，同样经 `sealed_box` 加封）。
+//! iOS 骨架没有 Keychain 接线，所以跟桌面走同一条 `device.key` 路径（见 `ios/README.md` §4.2）。
 use super::client::Split;
 use super::*;
 #[cfg(not(windows))]

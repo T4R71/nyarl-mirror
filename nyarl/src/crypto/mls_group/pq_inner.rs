@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const HANDOFF_HISTORY_GENERATIONS: usize = 1;
 
 /// 带绑定的交接负载线格式版本（v2：加 `group_id` 与 `epoch` 两段）
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub const PQ_HANDOFF_BOUND_VERSION: u8 = 2;
 
 /// 旧版交接负载线格式版本（v1：无房间/代次绑定，历史最多 `ROOM_RATCHET_HISTORY` 代）
@@ -90,6 +91,7 @@ fn group_id_digest(group_id: &[u8]) -> [u8; 32] {
     out
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn handoff_field<const N: usize>(data: &[u8], offset: usize) -> Result<[u8; N], PqcError> {
     data.get(offset..offset + N)
         .ok_or_else(|| PqcError::Format("交接负载截断".into()))?
@@ -113,6 +115,7 @@ impl PqRoomKeyHandoff {
     /// `binding` 为 `None` 时按旧版 v1 回写（去掉 `group_id`/`epoch` 段，历史最多
     /// `ROOM_RATCHET_HISTORY` 代），只用于旧格式的诊断与测试。
     #[must_use]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn encode(&self) -> Vec<u8> {
         let history_limit = if self.binding.is_some() {
             HANDOFF_HISTORY_GENERATIONS
@@ -160,6 +163,7 @@ impl PqRoomKeyHandoff {
     /// # Errors
     ///
     /// 版本不符、长度不符、历史条数超限或历史代次不早于当前代次时返回错误。
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn decode(data: &[u8]) -> Result<Self, PqcError> {
         let version = *data
             .first()

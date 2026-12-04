@@ -214,6 +214,7 @@ impl MlsGroupState {
     /// 成员主动离开群组
     /// 执行 MLS `leave_group` → commit，然后自动轮转 `PqRoomKey`
     /// 返回 (新密钥, 序列化后的 MLS commit 消息)
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn leave_group(&mut self) -> Result<(Option<[u8; 32]>, Vec<u8>), PqcError> {
         let group = get_group(&mut self.group)?;
         let mls_msg = group

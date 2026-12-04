@@ -2,8 +2,10 @@
 //! `src/android.rs`（open / run / close / send / configure / rooms / forgetLocal）。
 //!
 //! 本文件只在 `target_os = "ios"` 下编译（声明见 `lib.rs`），Windows 与 Android 构建不参与。
-//! **未在 iOS 上编译或链接过**：构建机没有 macOS 与 Xcode，`aarch64-apple-ios` 从未被
-//! `cargo build`，也没有把 staticlib 链进过真实 .app。ABI 兼容性、`getrandom` 对
+//! Rust 侧已能编译：`cargo check --target aarch64-apple-ios --lib` 在 Windows 构建机上 0 error
+//! 0 warning（没有 Xcode 时用 NDK 的 clang 加一个最小的 `TargetConditionals.h` 头文件桩编
+//! ring 的 C，步骤见 `ios/README.md`「在 Windows 上跑 iOS 检查」）。
+//! **仍未在 iOS 上链接或运行过**：staticlib 没链进过真实 .app。ABI 兼容性、`getrandom` 对
 //! Security.framework 的依赖、后台与 Keychain 行为都待有 macOS 的机器复核（见 `ios/README.md`）。
 //!
 //! 事件经 C 回调送出：`meta` 是 UTF-8 JSON 标签数组（标签表与 `android.rs::dispatch` 同构，

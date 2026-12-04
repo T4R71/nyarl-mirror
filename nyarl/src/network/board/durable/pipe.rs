@@ -196,6 +196,7 @@ impl Hello {
         Frame::new(HELLO, 0, payload).encode(NO_CHUNK)
     }
 
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub(super) fn decode(frame: &Frame) -> Result<Self> {
         kind_is(frame, HELLO)?;
         let payload = frame.payload.as_slice();
@@ -246,6 +247,7 @@ pub(super) fn proof_body(
 }
 
 /// HELLO_OK：`[transfer:u32]`，后续所有帧头都用这个 transfer。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(super) fn hello_ok(transfer: u32) -> Result<Vec<u8>> {
     plain(HELLO_OK, transfer, &transfer.to_be_bytes())
 }
@@ -262,6 +264,7 @@ pub(super) fn reject_parse(frame: &Frame) -> Result<u8> {
     Ok(*frame.payload.first().ok_or("REJECT 载荷不足")?)
 }
 /// PAIRED：`[peer_role:u8]`，告诉两侧对面是什么角色。
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(super) fn paired(transfer: u32, role: u8) -> Result<Vec<u8>> {
     plain(PAIRED, transfer, &[role])
 }
@@ -969,7 +972,7 @@ impl Control for CardWithdraw {
 }
 
 pub(super) mod puller;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(in crate::network::board) mod relay;
 pub(super) mod seed;
 pub(super) mod state;

@@ -1,8 +1,32 @@
 # iOS 骨架（未编译验证）
 
-本目录和 `src/ios.rs` **没有在 iOS 上编译或链接过**。构建机是 Windows，没有 macOS 与 Xcode；
-仓库里能跑的检查只有 Windows 目标上的 `cargo check` / `cargo test` / `cargo fmt`。
-所以这里的每一句「iOS 上会怎样」都还是纸面结论，需要在 macOS 上复核（清单见最后一节）。
+本目录和 `src/ios.rs` **没有在 iOS 上链接或运行过**。构建机是 Windows，没有 macOS 与 Xcode。
+Rust 侧的编译检查能在本机跑：`cargo check --target aarch64-apple-ios --lib` 目前 0 error 0 warning
+（做法见下一节）。所以这里的每一句「iOS 上会怎样」都还是纸面结论，需要在 macOS 上复核
+（清单见最后一节）。
+
+## 在 Windows 上跑 iOS 检查
+
+`aarch64-apple-ios` 的 C 依赖只有 ring（rustls / tokio-rustls 的 provider，rcgen 也用同一份）。
+没有 Xcode 时用 NDK 自带的 clang 编它，并补一个最小的 `TargetConditionals.h` 头文件桩——ring
+的源码里只有这一个 Apple SDK 头文件；`-DRING_CORE_NOSTDLIBINC` 让它不依赖 `<string.h>` /
+`<stdlib.h>`。`IPHONEOS_DEPLOYMENT_TARGET` 是为了不让 cc-rs 再去问 `xcrun` 要 SDK 版本：
+
+```bash
+mkdir -p target/tmp/ios-cc-stub/usr/include
+printf '%s\n' '#define TARGET_OS_MAC 1' '#define TARGET_OS_IPHONE 1' \
+  '#define TARGET_OS_IOS 1' '#define TARGET_OS_OSX 0' '#define TARGET_OS_SIMULATOR 0' \
+  > target/tmp/ios-cc-stub/usr/include/TargetConditionals.h
+export SDKROOT=$PWD/target/tmp/ios-cc-stub
+export IPHONEOS_DEPLOYMENT_TARGET=17.0
+export CC_aarch64_apple_ios=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe
+export AR_aarch64_apple_ios=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/windows-x86_64/bin/llvm-ar.exe
+export CFLAGS_aarch64_apple_ios='--target=aarch64-apple-ios -DRING_CORE_NOSTDLIBINC'
+cargo check --target aarch64-apple-ios --lib
+```
+
+这只覆盖编译检查：这样编出来的 ring 静态库是拿头文件桩编的，不能链接进 app。真正的 iOS 构建
+仍然要 macOS + Xcode。
 
 这个骨架解决的是「有没有这条链路」，不是「能不能上线」：C ABI、Swift 壳、
 构建与链接步骤、以及 iOS 与现有设计的四处冲突都在这里写清楚，产品决定留空的地方标了

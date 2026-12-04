@@ -7,9 +7,9 @@ use super::{
     read_frame, write_frame, Frame, RelayEndpoint, Result, LIMIT,
 };
 use crate::network::tls::FingerprintSet;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::network::tor;
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::io::BufRead;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -38,6 +38,8 @@ pub(crate) enum BoardInput {
 }
 
 /// 一条待批申请（界面用）：申请设备、指纹短码、申请与到期时刻（Unix 秒）。
+/// 移动端只转发事件、不读这些字段（桌面界面与 CLI 才读）；字段随事件一起构造，因此不裁剪。
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 #[derive(Clone, Debug)]
 pub(crate) struct WaitEntry {
     pub who: String,
@@ -67,6 +69,8 @@ impl Direction {
     }
 }
 
+/// 移动端只转发事件、不读其中部分字段（桌面界面与 CLI 才读）。
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 pub(crate) enum BoardEvent {
     RoomReady {
         room: String,
@@ -210,7 +214,7 @@ pub(crate) enum Notice {
 // durable 房间把对端消息正文、文件名原样送进终端，ESC(0x1b) 与 C0/C1 控制字符可改写光标、颜色、标题
 // 或伪装成正常输出；这里在展示层统一剔除，防终端转义序列注入。
 // 保留 \n 与 \t：多行消息与对齐的正常显示不能变（char::is_control 覆盖 C0、DEL 与 8-bit C1）。
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn strip_control(s: &str) -> String {
     s.chars()
         .map(|c| match c {
@@ -221,7 +225,7 @@ fn strip_control(s: &str) -> String {
         .collect()
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl BoardEvent {
     pub(super) fn cli_text(&self) -> Option<String> {
         // 过滤器套住整个 match：Message 之外的文件名、设备 id、邀请码、Info/Problem 同样可能是对端可控文本。
@@ -306,7 +310,7 @@ impl BoardEvent {
 }
 
 /// 待批列表的终端文案：与 GUI 用同一份 [`WaitEntry`]，行序就是 `/approve` 的序号。
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn pending_text(items: &[WaitEntry]) -> String {
     if items.is_empty() {
         return "没有待批的加入申请".to_owned();
@@ -673,7 +677,7 @@ async fn chat(
     }
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub async fn run_client(
     args: impl IntoIterator<Item = impl Into<String>>,
 ) -> std::result::Result<(), String> {
@@ -730,9 +734,9 @@ pub(crate) async fn run_session(
                 }
                 return super::durable::session(args, input, emit).await;
             }
-            #[cfg(target_os = "android")]
-            return Err("安卓版目前支持直连中继".into());
-            #[cfg(not(target_os = "android"))]
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            return Err(super::TOR_DIRECT_ONLY.into());
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
                 let bridge = bridge_path
                     .map(|p| read_file(p))
@@ -777,9 +781,9 @@ pub(crate) async fn run_session(
             }
             return chat(group, &endpoint, pins, &address, invite, input, emit).await;
         }
-        #[cfg(target_os = "android")]
-        return Err("安卓版目前支持直连中继，请使用直连房间的邀请码".into());
-        #[cfg(not(target_os = "android"))]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        return Err(super::TOR_DIRECT_ONLY_HINT.into());
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             let bridge = bridge_path
                 .map(|path| read_file(path))
@@ -799,7 +803,7 @@ pub(crate) async fn run_session(
     main.await.map_err(|e| e.to_string())
 }
 
-#[cfg(all(test, not(target_os = "android")))]
+#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
 mod tests {
     use super::*;
 
