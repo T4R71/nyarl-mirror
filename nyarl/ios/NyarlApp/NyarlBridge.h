@@ -13,6 +13,7 @@
 #define NYARL_ERR_NO_SESSION -2
 #define NYARL_ERR_BUSY -3
 #define NYARL_ERR_INTERNAL -4
+// 尚未接线的新能力留着这一码；nyarl_configure 不再返回它（带密钥的配置已接线）。
 #define NYARL_ERR_UNSUPPORTED -5
 #define NYARL_ERR_FAILED -6
 
@@ -46,8 +47,10 @@ int32_t nyarl_send(int64_t session, int32_t kind,
                    const uint8_t *text, size_t text_len,
                    const uint8_t *data, size_t data_len);
 
-// 设数据根（<dir>/rooms-v6、<dir>/rooms-v7）。key_len 非 0 时返回
-// NYARL_ERR_UNSUPPORTED：房间密钥的注入点还没接线，见 ios/README.md §4.2。
+// 设数据根（<dir>/rooms-v6、<dir>/rooms-v7），并把 32 字节房间存储密钥注入本进程：
+// key_len 只接受 0 或 32。注入之后 iOS 不再创建/读取 keys/device.key，没注入就直接报
+// 「房间存储尚未解锁」。同一进程里重复注入另一把钥返回 NYARL_ERR_FAILED。
+// 见 ios/README.md §4.2。
 int32_t nyarl_configure(const uint8_t *dir, size_t dir_len,
                         const uint8_t *key, size_t key_len);
 

@@ -27,9 +27,13 @@ final class NyarlBridge {
 
     private init() {}
 
-    /// 把数据根设到 app 容器里的 Application Support。密钥分支还没接线，见 README §4.2。
+    /// 把数据根设到 app 容器里的 Application Support，并把 32 字节房间存储密钥注入 Rust
+    /// （`nyarl_configure` 的 `key_len == 32` 分支）。密钥由 `KeychainStore.loadOrCreateKey()`
+    /// 给；注入之后 iOS 上不再创建也不读取 `keys/device.key`（见 ios/README.md §4.2）。
+    ///
+    /// 返回 false 表示数据根或密钥没设上：界面给一句提示即可，别继续假定后面能开房间。
     @discardableResult
-    func configure() -> Bool {
+    func configure(deviceKey: Data) -> Bool {
         let manager = FileManager.default
         guard let base = manager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
         else { return false }
@@ -40,8 +44,12 @@ final class NyarlBridge {
             return false
         }
         let path = Array(dir.path.utf8)
-        let code = path.withUnsafeBufferPointer { buffer in
-            nyarl_configure(buffer.baseAddress, buffer.count, nil, 0)
+        let key = [UInt8](deviceKey)
+        let code = path.withUnsafeBufferPointer { pathBuffer in
+            key.withUnsafeBufferPointer { keyBuffer in
+                nyarl_configure(pathBuffer.baseAddress, pathBuffer.count,
+                                keyBuffer.baseAddress, keyBuffer.count)
+            }
         }
         return code == NYARL_OK
     }

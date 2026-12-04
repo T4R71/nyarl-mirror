@@ -1,8 +1,9 @@
 //! 房间状态的落盘、独占锁与加封。
 //!
-//! 房间存储密钥有两条来源：Android 由 Java 侧经 `configure` 注入（Keystore 保护），
-//! 其余目标（桌面与 iOS）读数据根下的 `device.key`（0600，同样经 `sealed_box` 加封）。
-//! iOS 骨架没有 Keychain 接线，所以跟桌面走同一条 `device.key` 路径（见 `ios/README.md` §4.2）。
+//! 房间存储密钥有三条来源：Android 由 Java 侧经 `configure` 注入（Keystore 保护）；iOS 由
+//! Swift 侧从 Keychain 读出 32 字节、经 `nyarl_configure` 注入进程内；桌面读数据根下的
+//! `device.key`（0600，经 `sealed_box` 加封；Windows 上走 DPAPI）。
+//! iOS 上**没有**注入就报错：既不创建也不读取 `keys/device.key`（见 `ios/README.md` §4.2）。
 use super::client::Split;
 use super::*;
 #[cfg(not(windows))]
@@ -27,6 +28,66 @@ pub(crate) fn configure(path: PathBuf, key: [u8; 32]) -> Result<()> {
     ANDROID
         .set((path, Zeroizing::new(key)))
         .map_err(|_| "房间存储已初始化".into())
+}
+
+/// 房间存储密钥的来源：iOS 只认进程内注入，桌面读/建 `device.key`。
+///
+/// Android 不走这里（它的钥在 [`ANDROID`] 里，房间根也由它给），Windows 的落盘那一支是
+/// DPAPI（`protect` 的 `#[cfg(windows)]` 实现），都不经过本枚举。
+#[cfg(all(not(target_os = "android"), any(test, not(windows))))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum KeyPolicy {
+    /// 只认注入：没有注入就报错，绝不创建或读取 `keys/device.key`，也不静默生成新钥。
+    InjectedOnly,
+    /// 桌面：`<房间根>/keys/device.key`。
+    DeviceFile,
+}
+
+#[cfg(all(not(target_os = "android"), any(test, not(windows))))]
+impl KeyPolicy {
+    /// 本目标的策略：iOS 只认注入，其余（桌面）读落盘密钥。
+    pub(super) const fn platform() -> Self {
+        if cfg!(target_os = "ios") {
+            Self::InjectedOnly
+        } else {
+            Self::DeviceFile
+        }
+    }
+}
+
+/// iOS 上必须走「只认注入」这一支：这不是运行时判断，编译期就钉住（Windows 上测不到这条，
+/// 所以用 `--target aarch64-apple-ios` 的编译检查来担保）。
+#[cfg(all(target_os = "ios", not(test)))]
+const _: () = assert!(matches!(KeyPolicy::platform(), KeyPolicy::InjectedOnly));
+
+/// 按策略取钥：注入优先，而且**不碰盘**；没有注入时桌面读/建 `device.key`，
+/// 只认注入的目标返回可读错误——静默生成一把新钥会让同一目录下已有房间全部打不开。
+///
+/// `injected` 由调用方给（iOS 读进程内的槽），测试因此不必改全局状态就能走两条路。
+#[cfg(all(not(target_os = "android"), any(test, not(windows))))]
+fn resolve_key(
+    policy: KeyPolicy,
+    injected: Option<Zeroizing<[u8; 32]>>,
+    dir: &Path,
+) -> Result<Zeroizing<[u8; 32]>> {
+    if let Some(key) = injected {
+        return Ok(key);
+    }
+    match policy {
+        // 文案说清怎么修，且不带任何密钥字节：这里只有「没注入」这一件事。
+        KeyPolicy::InjectedOnly => Err(
+            "房间存储尚未解锁：缺少进程内注入的身份密钥（iOS 应从 Keychain 读出 32 字节后调 configure）"
+                .into(),
+        ),
+        KeyPolicy::DeviceFile => {
+            let file = device_key_path(dir)?;
+            // Unix 上把放宽的 0600 收回来；Windows 走 DPAPI，没有这一支。
+            #[cfg(unix)]
+            tighten_device_key(&file)?;
+            let bytes = Zeroizing::new(fs::read(file)?);
+            Ok(Zeroizing::new(bytes.as_slice().try_into()?))
+        }
+    }
 }
 /// 房间根目录；incoming/ 也挂在它下面（设计 §3.1）。
 pub(super) fn root() -> Result<PathBuf> {
@@ -249,6 +310,18 @@ pub(super) fn protect(input: &[u8], encrypt: bool) -> Result<Zeroizing<Vec<u8>>>
     };
     Ok(v)
 }
+/// 进程内已经注入的身份密钥（iOS 的 `nyarl_configure` 装的那把）。桌面没有这条通道。
+#[cfg(all(not(windows), not(target_os = "android")))]
+fn injected_key() -> Option<Zeroizing<[u8; 32]>> {
+    #[cfg(target_os = "ios")]
+    {
+        crate::ios::injected_key()
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        None
+    }
+}
 #[cfg(not(windows))]
 fn platform_key() -> Result<Zeroizing<[u8; 32]>> {
     #[cfg(target_os = "android")]
@@ -257,11 +330,7 @@ fn platform_key() -> Result<Zeroizing<[u8; 32]>> {
     }
     #[cfg(not(target_os = "android"))]
     {
-        let file = device_key_path(&root()?)?;
-        tighten_device_key(&file)?;
-        Ok(Zeroizing::new(
-            Zeroizing::new(fs::read(file)?).as_slice().try_into()?,
-        ))
+        resolve_key(KeyPolicy::platform(), injected_key(), &root()?)
     }
 }
 #[cfg(not(windows))]
@@ -692,5 +761,79 @@ mod tests {
         assert_eq!(mode_of(&file), 0o600);
         tighten_device_key(&file).unwrap();
         assert_eq!(mode_of(&file), 0o600);
+    }
+
+    /// 注入优先：给了进程内的钥就用它，而且不建 keys/ 目录、不落 device.key。
+    /// iOS 走的就是这条（`KeyPolicy::InjectedOnly`）。
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn injected_key_wins_and_leaves_no_device_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let injected = [0x5au8; 32];
+        let key =
+            resolve_key(KeyPolicy::InjectedOnly, Some(Zeroizing::new(injected)), dir).unwrap();
+        assert_eq!(*key, injected, "用的必须是注入的那把");
+        assert!(!dir.join("keys").exists(), "注入后不该建 keys/ 目录");
+        assert!(!dir.join("device.key").exists(), "注入后不该落 device.key");
+    }
+
+    /// 桌面策略（`DeviceFile`）下注入同样优先：这一步就是「建房不产生 device.key」。
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn injected_key_short_circuits_the_file_policy() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let injected = [0x3cu8; 32];
+        let key = resolve_key(KeyPolicy::platform(), Some(Zeroizing::new(injected)), dir).unwrap();
+        assert_eq!(*key, injected);
+        assert!(!dir.join("keys").exists(), "注入后不该建 keys/ 目录");
+        assert!(!dir.join("device.key").exists(), "注入后不该落 device.key");
+    }
+
+    /// 没有注入：只认注入的策略报可读错误，盘上不多出任何东西，也不静默造一把新钥。
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn injected_only_policy_fails_without_writing_a_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let error = resolve_key(KeyPolicy::InjectedOnly, None, dir).expect_err("没有注入必须报错");
+        let text = error.to_string();
+        assert!(
+            text.contains("身份密钥"),
+            "错误要让用户看懂该做什么：{text}"
+        );
+        assert!(!dir.join("keys").exists(), "报错路径也不能建 keys/ 目录");
+        assert!(
+            !dir.join("device.key").exists(),
+            "报错路径也不能落 device.key"
+        );
+    }
+
+    /// 桌面的策略仍是落盘那一支：别把 `platform()` 顺手改成只认注入。
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn desktop_policy_is_the_device_key_file() {
+        assert_eq!(KeyPolicy::platform(), KeyPolicy::DeviceFile);
+    }
+
+    /// 桌面现状不变：没有注入时第一份 device.key 由落盘生成，再取还是同一把。
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn device_file_policy_still_creates_and_reuses_the_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let key = resolve_key(KeyPolicy::DeviceFile, None, dir).unwrap();
+        let file = dir.join("keys").join("device.key");
+        assert_eq!(
+            fs::read(&file).unwrap().as_slice(),
+            key.as_slice(),
+            "桌面用落盘的钥"
+        );
+        assert_eq!(
+            *resolve_key(KeyPolicy::DeviceFile, None, dir).unwrap(),
+            *key,
+            "再取一次不能换钥"
+        );
     }
 }

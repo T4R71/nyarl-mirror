@@ -2,6 +2,11 @@
 //! `src/android.rs`（open / run / close / send / configure / rooms / forgetLocal）。
 //!
 //! 本文件只在 `target_os = "ios"` 下编译（声明见 `lib.rs`），Windows 与 Android 构建不参与。
+//!
+//! 房间存储密钥由 Swift 侧从 Keychain 读出 32 字节、经 `nyarl_configure` 注入本进程，
+//! 留在 [`DEVICE_KEY`] 里给 `network::board::durable::local` 取用；内存是 `Zeroizing`，
+//! Drop 时清零，密钥字节不进日志、错误文案与 panic 信息。
+//!
 //! Rust 侧已能编译：`cargo check --target aarch64-apple-ios --lib` 在 Windows 构建机上 0 error
 //! 0 warning（没有 Xcode 时用 NDK 的 clang 加一个最小的 `TargetConditionals.h` 头文件桩编
 //! ring 的 C，步骤见 `ios/README.md`「在 Windows 上跑 iOS 检查」）。
@@ -40,7 +45,8 @@ pub const NYARL_ERR_NO_SESSION: i32 = -2;
 pub const NYARL_ERR_BUSY: i32 = -3;
 /// 内部错误：边界上的 panic 被 `guard` 收起。
 pub const NYARL_ERR_INTERNAL: i32 = -4;
-/// 该能力在 iOS 骨架里尚未接线（房间密钥注入 / Keychain），见 `ios/README.md`。
+/// 该能力在 iOS 骨架里尚未接线。为 ABI 兼容留着：`nyarl_configure` 不再返回它
+/// （带密钥的配置已经接线），见 `ios/README.md` §4.2。
 pub const NYARL_ERR_UNSUPPORTED: i32 = -5;
 /// 调用本身合法，后端没有成功（例如本地记录删不掉）。
 pub const NYARL_ERR_FAILED: i32 = -6;
@@ -89,6 +95,11 @@ struct Active {
 
 static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
 static SERIAL: AtomicI64 = AtomicI64::new(1);
+
+/// 进程内注入的房间存储密钥：`nyarl_configure` 收下 32 字节后放在这里，
+/// `network::board::durable::local` 的 iOS 分支取它当 `sealed_box` 的钥，
+/// 于是 iOS 上不再创建也不读取 `keys/device.key`。
+static DEVICE_KEY: Mutex<Option<Zeroizing<[u8; 32]>>> = Mutex::new(None);
 
 /// 事件回调。`meta`/`data` 只在本次调用内有效：回调返回后 Rust 侧立刻释放缓冲区，
 /// Swift 必须当场拷贝（`Data(bytes:count:)` / `String(decoding:as:)`）。
@@ -297,18 +308,23 @@ pub extern "C" fn nyarl_send(
     })
 }
 
-/// 设数据根与房间密钥。对应 `Java_..._configure`，但 iOS 上密钥这条分支还没接线：
+/// 设数据根与房间存储密钥。对应 `Java_..._configure`，语义与 Android 一致：
 ///
 /// - `key_len == 0`：只设数据根（`brand::set_data_root`，进程内只生效一次），返回 [`NYARL_OK`]。
 ///   房间根随之变成 `<dir>/rooms-v6` 与 `<dir>/rooms-v7`。
-/// - `key_len == 32`：返回 [`NYARL_ERR_UNSUPPORTED`]，**不读也不收**这 32 字节：
-///   现在没有 Keychain → 房间存储密钥的注入点，收下等于让人以为它生效了（README §4.2）。
+/// - `key_len == 32`：先收下这 32 字节（拷进 `Zeroizing`，留在 [`DEVICE_KEY`]），再设数据根，
+///   返回 [`NYARL_OK`]。之后 `local.rs` 的 iOS 分支用它加封房间资料，**不再**创建或读取
+///   `keys/device.key`。同一进程里重复注**另一把**钥返回 [`NYARL_ERR_FAILED`]：换钥会让已有
+///   房间全部打不开。
 /// - 其它长度：返回 [`NYARL_ERR_INVALID`]。
+///
+/// 收下密钥不等于它一定用得成：没注入时打开房间会拿到「房间存储尚未解锁」这条可读错误，
+/// 不会静默另造一把钥。
 #[no_mangle]
 pub extern "C" fn nyarl_configure(
     dir: *const u8,
     dir_len: usize,
-    _key: *const u8,
+    key: *const u8,
     key_len: usize,
 ) -> i32 {
     guard(NYARL_ERR_INTERNAL, || {
@@ -318,12 +334,43 @@ pub extern "C" fn nyarl_configure(
         if dir.is_empty() || !matches!(key_len, 0 | 32) {
             return NYARL_ERR_INVALID;
         }
-        if key_len == 0 {
-            crate::brand::set_data_root(Path::new(&dir));
-            return NYARL_OK;
+        if key_len == 32 {
+            let Some(bytes) = (unsafe { arg_bytes(key, key_len, 32) }) else {
+                return NYARL_ERR_INVALID;
+            };
+            // 先拷进 Zeroizing 再交出去：调用方缓冲区里的字节不跟着我们活过这一步。
+            let mut owned = Zeroizing::new([0u8; 32]);
+            owned.copy_from_slice(bytes);
+            if install_device_key(owned).is_err() {
+                return NYARL_ERR_FAILED;
+            }
         }
-        NYARL_ERR_UNSUPPORTED
+        crate::brand::set_data_root(Path::new(&dir));
+        NYARL_OK
     })
+}
+
+/// 装一把身份密钥。同一把重复装是幂等的；装另一把就是配置冲突（与 Android 侧走
+/// `local::configure` 时的「房间存储已初始化」同一口径）。
+///
+/// 失败只回静态文案：这里不格式化任何密钥字节。
+fn install_device_key(key: Zeroizing<[u8; 32]>) -> std::result::Result<(), &'static str> {
+    let mut slot = DEVICE_KEY.lock();
+    match slot.as_ref() {
+        Some(existing) if **existing != *key => Err("房间存储已初始化"),
+        Some(_) => Ok(()),
+        None => {
+            *slot = Some(key);
+            Ok(())
+        }
+    }
+}
+
+/// 已经注入的密钥的一份拷贝（`Zeroizing` 的克隆同样在 Drop 时清零）。
+///
+/// 没有注入就是 `None`：`local.rs` 据此报「房间存储尚未解锁」，不另造一把钥。
+pub(crate) fn injected_key() -> Option<Zeroizing<[u8; 32]>> {
+    DEVICE_KEY.lock().as_ref().map(|key| Zeroizing::new(**key))
 }
 
 /// 这台机器上保存过的房间号（UTF-8 JSON 字符串数组）。对应 `..._rooms`。

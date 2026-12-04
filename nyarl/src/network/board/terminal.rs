@@ -734,8 +734,9 @@ pub(crate) async fn run_session(
                 }
                 return super::durable::session(args, input, emit).await;
             }
+            // parse 已经拒过 .onion；这里留一道兜底，保证永远到不了 tor::init_tor_client。
             #[cfg(any(target_os = "android", target_os = "ios"))]
-            return Err(super::TOR_DIRECT_ONLY.into());
+            return Err(super::ONION_NEEDS_TOR.into());
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
                 let bridge = bridge_path
@@ -781,8 +782,9 @@ pub(crate) async fn run_session(
             }
             return chat(group, &endpoint, pins, &address, invite, input, emit).await;
         }
+        // 同上一处：parse 已经拒过 .onion，这里是第二道兜底。
         #[cfg(any(target_os = "android", target_os = "ios"))]
-        return Err(super::TOR_DIRECT_ONLY_HINT.into());
+        return Err(super::ONION_NEEDS_TOR.into());
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             let bridge = bridge_path

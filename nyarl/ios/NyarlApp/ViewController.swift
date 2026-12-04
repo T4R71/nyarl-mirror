@@ -35,8 +35,23 @@ final class ViewController: UIViewController, UITextFieldDelegate {
         bridge.onEnd = { [weak self] message in
             self?.append(message.isEmpty ? "会话结束" : "会话结束：\(message)")
         }
-        if !bridge.configure() {
-            append("数据根没设上，见 ios/README.md §4.3")
+        startWithDeviceKey(bridge)
+    }
+
+    /// 启动流程的最后一步：从 Keychain 取 32 字节设备密钥，连同数据根一起交给 Rust。
+    ///
+    /// 读不到就只说一句提示，不崩：房间列表还能看，建房/入群会由 Rust 侧报
+    /// 「房间存储尚未解锁」（`src/network/board/durable/local.rs`）。
+    private func startWithDeviceKey(_ bridge: NyarlBridge) {
+        do {
+            let key = try KeychainStore.loadOrCreateKey()
+            if !bridge.configure(deviceKey: key) {
+                append("数据根或设备密钥没设上，见 ios/README.md §4.2 / §4.3")
+            }
+        } catch let failure as KeychainStore.Failure {
+            append("读不到设备密钥：\(failure.message)")
+        } catch {
+            append("读不到设备密钥：\(error)")
         }
     }
 

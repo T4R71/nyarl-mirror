@@ -105,22 +105,42 @@ const MAGIC: &[u8; 4] = b"NYB2";
 const DATA: u8 = 1;
 const ACK: u8 = 2;
 
-/// 移动端没有 Tor 启动器：`.onion` 中继在 Android 与 iOS 上都只能说直连。
+/// 移动端遇到 `.onion` 的唯一文案：Tor 要一个独立进程，iOS 与 Android 都不许 fork/exec
+/// 第三方二进制、App 里也没有可执行的 tor，所以只能改用直连中继地址。
 ///
-/// 两句文案逐字沿用 Android 既有的说法（Android 侧不改），iOS 只换称呼。
-#[cfg(any(target_os = "android", target_os = "ios"))]
-pub(crate) const TOR_DIRECT_ONLY: &str = if cfg!(target_os = "android") {
-    "安卓版目前支持直连中继"
-} else {
-    "iOS 版目前支持直连中继"
-};
-/// 同 [`TOR_DIRECT_ONLY`]，带上「改用直连房间的邀请码」这一步。
-#[cfg(any(target_os = "android", target_os = "ios"))]
-pub(crate) const TOR_DIRECT_ONLY_HINT: &str = if cfg!(target_os = "android") {
-    "安卓版目前支持直连中继，请使用直连房间的邀请码"
-} else {
-    "iOS 版目前支持直连中继，请使用直连房间的邀请码"
-};
+/// 地址校验（[`RelayEndpoint::parse`]）与 `dial` 的兜底共用这一句，两处都不带平台前缀。
+pub(crate) const ONION_NEEDS_TOR: &str =
+    "iOS/Android 不能启动 Tor 进程，暂不支持 .onion 中继地址，请改用直连中继地址";
+
+/// `.onion` 中继靠一个独立的 Tor 进程；这个枚举说的是**本目标**起不起得来。
+///
+/// 判定只有一处（[`Self::platform`]），地址校验按它走：`Mobile` 当场拒绝，到不了 spawn。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TorExit {
+    /// 桌面：有 Tor 启动器（`network::tor`）。
+    Process,
+    /// 移动端：起不了 Tor 进程。
+    Mobile,
+}
+
+impl TorExit {
+    /// 本目标的出口能力。
+    pub(crate) const fn platform() -> Self {
+        if cfg!(any(target_os = "android", target_os = "ios")) {
+            Self::Mobile
+        } else {
+            Self::Process
+        }
+    }
+
+    /// `.onion` 在这个出口上能不能走；不能走就给用户那句 [`ONION_NEEDS_TOR`]。
+    pub(crate) fn check_onion(self) -> std::result::Result<(), String> {
+        match self {
+            Self::Process => Ok(()),
+            Self::Mobile => Err(ONION_NEEDS_TOR.to_owned()),
+        }
+    }
+}
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 struct Publication {
@@ -357,6 +377,13 @@ pub struct RelayEndpoint<'a> {
 
 impl<'a> RelayEndpoint<'a> {
     pub fn parse(address: &'a str) -> std::result::Result<Self, String> {
+        Self::parse_on(address, TorExit::platform())
+    }
+
+    /// 按给定出口解析地址。`.onion` 在移动端当场拒绝（给的是 [`ONION_NEEDS_TOR`]），
+    /// 于是所有走 [`Self::parse`] 的校验点（建房、邀请码、房间记录、命令行）共用同一句判定，
+    /// 既不建连也不开 Tor。
+    pub(crate) fn parse_on(address: &'a str, tor: TorExit) -> std::result::Result<Self, String> {
         let (host, port) = parse_host_port(address)?;
         let host = host.strip_suffix('.').unwrap_or(host);
         if host.ends_with('.') || rustls::pki_types::ServerName::try_from(host).is_err() {
@@ -371,6 +398,10 @@ impl<'a> RelayEndpoint<'a> {
                     .all(|b| b.is_ascii_alphabetic() || (b'2'..=b'7').contains(&b)))
         {
             return Err("无效的 v3 onion 地址".into());
+        }
+        if via_tor {
+            // 移动端在这里就回头：地址不成立，后面不会有人去 spawn 一个 tor。
+            tor.check_onion()?;
         }
         Ok(Self {
             host,
@@ -407,8 +438,9 @@ impl<'a> RelayEndpoint<'a> {
     async fn dial(&self, pins: FingerprintSet, magic: &[u8; 4]) -> Result<Box<dyn AsyncStream>> {
         timeout(LIMIT, async {
             let socket: Box<dyn AsyncStream> = if self.via_tor {
+                // parse 已经在移动端拒掉 .onion；这里再挡一道，保证永远到不了 tor::tor_connect。
                 #[cfg(any(target_os = "android", target_os = "ios"))]
-                return Err(TOR_DIRECT_ONLY_HINT.into());
+                return Err(ONION_NEEDS_TOR.into());
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 {
                     Box::new(tor::tor_connect(self.host, self.port).await?)
@@ -525,6 +557,31 @@ mod tests {
             "host:0",
         ] {
             assert!(RelayEndpoint::parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    /// 移动端拒 `.onion`、桌面照旧交给 Tor；直连地址两端都能过。
+    #[test]
+    fn mobile_refuses_onion_while_desktop_still_routes_it_through_tor() {
+        let onion = format!("{}.onion:9000", "a".repeat(56));
+        let desktop = RelayEndpoint::parse_on(&onion, TorExit::Process).unwrap();
+        assert!(desktop.via_tor(), "桌面仍把 .onion 标成 Tor 出口");
+        let Err(refused) = RelayEndpoint::parse_on(&onion, TorExit::Mobile) else {
+            panic!("移动端必须拒 .onion");
+        };
+        assert_eq!(refused, ONION_NEEDS_TOR, "拒的时候给的是统一的那句话");
+        assert!(refused.contains("Tor 进程"), "{refused}");
+        assert!(refused.contains("直连中继地址"), "{refused}");
+        for exit in [TorExit::Process, TorExit::Mobile] {
+            for address in ["203.0.113.7:9443", "relay.example:9000"] {
+                let relay = RelayEndpoint::parse_on(address, exit).unwrap();
+                assert!(!relay.via_tor(), "{address} 在 {exit:?} 上仍是直连");
+            }
+            // 形状不对的 onion 先按格式拒，不会拿到「不能启动 Tor」这句更泛的文案。
+            let Err(error) = RelayEndpoint::parse_on("bad.onion", exit) else {
+                panic!("bad.onion 必须报错");
+            };
+            assert_eq!(error, "无效的 v3 onion 地址");
         }
     }
 

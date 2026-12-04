@@ -39,8 +39,9 @@ cargo check --target aarch64-apple-ios --lib
 | `src/ios.rs` | C ABI 入口（Rust 侧），只在 `target_os = "ios"` 下编译（声明在 `src/lib.rs:25-27`） |
 | `NyarlApp/NyarlBridge.h` | C 声明，同时当 Swift 的桥接头 |
 | `NyarlApp/NyarlBridge.swift` | 调用 C 函数的桥：字节搬运、事件解码、错误码文案 |
+| `NyarlApp/KeychainStore.swift` | 房间存储密钥（32 字节）的 Keychain 读写：`loadOrCreateKey()` |
 | `NyarlApp/AppDelegate.swift` | 手工搭窗口（没有 storyboard / scene manifest） |
-| `NyarlApp/ViewController.swift` | 最小界面：中继地址、TLS 指纹、创建按钮、事件日志 |
+| `NyarlApp/ViewController.swift` | 最小界面：中继地址、TLS 指纹、创建按钮、事件日志；启动时取密钥并 configure |
 | `Info.plist` | 要合并进 app 的键（**不是**完整 plist） |
 
 没有提交 `.xcodeproj`：工程文件是 Xcode 生成的二进制式 plist，在 Windows 上写不出来，
@@ -60,7 +61,7 @@ C 侧一个会话同一时刻只允许一个（`nyarl_open` 用 `NYARL_ERR_BUSY`
 | attach | `nyarl_send(kind=2, text=文件名, data=字节)` | `send(2)` | ≤ 8 MiB 直传 |
 | poll | `nyarl_run` 的 `sink` 回调 | `Sink.event` | 标签表见下节；Swift 侧在后台队列调用 `nyarl_run` |
 | close | `nyarl_close` | `close` | 取消正在跑的会话（握手没完成也算） |
-| configure | `nyarl_configure(dir, key)` | `configure(dir, key)` | 只接线了数据根，密钥分支见 §4.2 |
+| configure | `nyarl_configure(dir, key)` | `configure(dir, key)` | 数据根 + 32 字节密钥注入（`key_len = 32`），见 §4.2 |
 | rooms | `nyarl_rooms` | `rooms` | JSON 字符串数组 |
 | forgetLocal | `nyarl_forget_local` | `forgetLocal` | 只删本机凭据 |
 
@@ -90,8 +91,8 @@ C 侧一个会话同一时刻只允许一个（`nyarl_open` 用 `NYARL_ERR_BUSY`
 | -2 | `NYARL_ERR_NO_SESSION` | 会话已结束 | 没开会话或已经结束 |
 | -3 | `NYARL_ERR_BUSY` | 上一次连接正在结束 | 已有会话、或输入队列满 |
 | -4 | `NYARL_ERR_INTERNAL` | 内部错误 | 边界上的 panic 被 `guard` 收起 |
-| -5 | `NYARL_ERR_UNSUPPORTED` | iOS 骨架尚未接线这项能力 | `nyarl_configure` 带密钥 |
-| -6 | `NYARL_ERR_FAILED` | 操作未成功 | 后端拒绝（例如本机记录删不掉） |
+| -5 | `NYARL_ERR_UNSUPPORTED` | iOS 骨架尚未接线这项能力 | 现在没有调用点：留着给新能力（`nyarl_configure` 带密钥已经接线） |
+| -6 | `NYARL_ERR_FAILED` | 操作未成功 | 后端拒绝（例如本机记录删不掉）；同一进程里重复注入另一把钥 |
 
 `nyarl_run` 例外：失败返回 **文案本身**（动态分配），调用方用 `nyarl_string_free` 释放。
 `nyarl_rooms` 同理。其余函数的返回值都是上面的码。
@@ -180,33 +181,49 @@ cargo rustc --lib --release --target aarch64-apple-ios --crate-type staticlib
 
 ## 四条冲突：iOS 与现有设计
 
-### 4.1 Tor 子进程
+### 4.1 Tor 子进程（移动端统一拒绝，已接线）
 
 现状：`.onion` 中继靠启动外部 Tor 进程（`src/network/tor.rs:318-382`，`Command::new(&executables.tor)`
 再 `spawn`）。iOS 不允许 fork/exec 第三方二进制，App 里也没有可执行的 tor。
 
-建议：iOS 上直接拒绝 `.onion` 地址并给一句明确文案（`src/network/board/terminal.rs:705-706`
-已有「安卓版目前支持直连中继」这类分支，扩成移动端统一判定即可），不要走到启动进程那一步。
+**现在的判定只有一处**：`RelayEndpoint::parse` 是中继地址的唯一校验入口（建房、邀请码、
+房间记录、命令行都走它），它按 `TorExit::platform()` 判——iOS 与 Android 上是
+`TorExit::Mobile`，有效 `.onion` 当场返回 `ONION_NEEDS_TOR`：
+
+> iOS/Android 不能启动 Tor 进程，暂不支持 .onion 中继地址，请改用直连中继地址
+
+于是移动端连「校验通过之后那一步」都到不了，更到不了 `spawn`。桌面上是
+`TorExit::Process`，`.onion` 照旧交给 `network::tor`（行为不变）。`terminal.rs` 与
+`board.rs::dial` 里各留一道兜底，文案同一句。
+
+判定用参数化的 `RelayEndpoint::parse_on(address, TorExit)` 表达，所以「移动端拒、桌面不受影响」
+这一组用例在 Windows 上就能跑，不必等 iOS 构建。
+
 纯 Rust 的 Tor 实现（Arti）是长期方案，体积与许可证都要单独评估。
 
 **【需产品决定】**：iOS V1 是否只支持直连中继；要不要为 .onion 单独排期。
 
-### 4.2 明文 device.key
+### 4.2 device.key 与 Keychain（注入已接线，未编译验证）
 
-现状：iOS 走 `not(android)` 分支，房间存储用落盘的 `device.key`
-（`src/network/board/durable/local.rs:130`、`:140-143`，权限 0600）。0600 只挡同机其他用户；
-iOS 上这个文件在 app 容器里，会进 iTunes/iCloud 备份，越狱设备上等同明文。
+原来 iOS 走 `not(android)` 分支，房间存储用落盘的 `device.key`（0600）：0600 只挡同机其他
+用户；iOS 上这个文件在 app 容器里，会进 iTunes/iCloud 备份，越狱设备上等同明文。
 
-建议：device.key 放 **Keychain**，不落盘。做法：
+**现在的链路**（每一步都只做一件事）：
 
-- `kSecClass = kSecClassGenericPassword`，service 固定（例如 `org.nyarl.room.device-key`），
-  account 固定；
-- `kSecAttrAccessible = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`
-  （不进 iCloud 钥匙串、不随备份迁移到新设备）；
-- 32 字节直接写进 Keychain，启动时读出来交给 Rust；`local.rs` 里 iOS 分支改用这个来源，
-  不再创建/读取 `keys/device.key`；
-- `nyarl_configure` 的 `key_len == 32` 分支现在是 `NYARL_ERR_UNSUPPORTED`（`src/ios.rs:306-328`），
-  就是留给这个注入点的：现在收下密钥会让人以为它已经生效。
+1. `NyarlApp/KeychainStore.swift`：`kSecClassGenericPassword`，
+   service = `org.nyarl.room.device-key`，account = `device`，
+   `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`（不进 iCloud 钥匙串、不随备份迁到新设备）。
+   `loadOrCreateKey()` 读到 32 字节就返回；没有就用 `SecRandomCopyBytes` 生成一把写进去；
+   已有记录长度不是 32 就抛错，**不覆盖、不截断**（换钥会让已有房间全部打不开）。
+2. `ViewController.viewDidLoad` → `startWithDeviceKey(_:)` → `NyarlBridge.configure(deviceKey:)`
+   → `nyarl_configure(dir, key, key_len = 32)`。读不到密钥只提示一句，不崩。
+3. `src/ios.rs`：收下的字节先拷进 `Zeroizing<[u8; 32]>` 再放进进程内的 `DEVICE_KEY`
+   （`Mutex`，进程一把；重复注入同一把幂等，注另一把返回 `NYARL_ERR_FAILED`）。
+   Drop 时清零；密钥字节不进日志、错误文案与 panic 信息。
+4. `src/network/board/durable/local.rs`：iOS 的 `KeyPolicy::platform()` 是 `InjectedOnly`，
+   `resolve_key` 优先用注入的那把，**不再创建也不读取 `keys/device.key`**；没有注入就返回可读错误
+   「房间存储尚未解锁：缺少进程内注入的身份密钥（iOS 应从 Keychain 读出 32 字节后调 configure）」，
+   不会静默生成新钥。桌面（Windows 的 DPAPI 与其余目标的 `device.key`）与 Android 行为不变。
 
 **【需产品决定】**：Keychain 不可用时（设备没解锁过）是拒绝打开房间还是提示重试；
 换机迁移时房间是否要跟着走（ThisDeviceOnly 意味着不走）。
@@ -218,7 +235,7 @@ iOS 上这个文件在 app 容器里，会进 iTunes/iCloud 备份，越狱设�
 `$XDG_DATA_HOME/nyarl` 或 `$HOME/.local/share/nyarl`；取不到就退回 **当前工作目录**。
 iOS 的 cwd 是只读的 app bundle，写房间会在第一步就失败。
 
-建议：Swift 侧启动时先调 `nyarl_configure(dir)`（`NyarlBridge.configure()` 已经这么做），
+建议：Swift 侧启动时先调 `nyarl_configure(dir, key)`（`NyarlBridge.configure(deviceKey:)` 已经这么做），
 传 app 容器里的 `Application Support/nyarl`；`brand::set_data_root` 进程内只生效一次，
 所以必须在第一次读写房间之前调用。长期应把 iOS 显式加进 `platform_default_data_root`，
 不再依赖调用顺序。
@@ -249,12 +266,13 @@ iOS 切到后台会挂起进程，连接随即被系统掐断；网络切换（W
    cfg 读过。
 2. **链接**：staticlib 没被 `ld` 拉过；`Security.framework` 之外的系统库需求全部未验证；
    XCFramework 没生成过。
-3. **Swift 编译**：本机没有 swiftc。`NyarlApp/*.swift` 只做了逐行人工核对（见下节），
-   不是编译。
+3. **Swift 编译**：本机没有 swiftc。`NyarlApp/*.swift`（含新增的 `KeychainStore.swift`）
+   只做了逐行人工核对（见下节），不是编译。
 4. **C ABI 互操作**：函数指针、`UnsafePointer` 可选性、字符串所有权（`nyarl_string_free`）
    都是按 Clang importer 的规则推的，没有 Xcode 验证。
 5. **运行时**：没有模拟器也没有真机。握手、邀请、附件、断线重连、后台恢复、Keychain
-   全部没跑过。
+   全部没跑过。**Keychain 的读写尤其没跑过**：设备没解锁、未签名/缺 entitlement（`SecItemAdd`
+   可能回 `errSecMissingEntitlement` = -34018）这些情形都只在纸面上处理了。
 6. **产品行为**：§4 的四条冲突都还没有实现，只有建议。
 
 ## 在 Windows 上实际验证了什么
@@ -265,11 +283,26 @@ iOS 切到后台会挂起进程，连接随即被系统掐断；网络切换（W
   `cargo check --all-targets`：通过、0 warning。这只说明这份代码在 **Windows 的那套模块**
   （`network`/`brand`/`basename` 同一份源码）上语法与类型成立，**不说明 iOS 目标能编过**
   ——iOS 会走平台分支、iOS SDK 与链接参数，这些都没验。检查完门控已恢复。
-- `cargo test --lib`：453 通过、0 失败（需要把 `TMP`/`TEMP`/`TMPDIR` 指到工作区内：
+- `cargo check --target aarch64-apple-ios --lib`：**0 error 0 warning**（做法见本文第一节）。
+  这一步顺带担保了 `local.rs` 里那条编译期断言
+  `#[cfg(all(target_os = "ios", not(test)))] const _: () = assert!(matches!(KeyPolicy::platform(),
+  KeyPolicy::InjectedOnly))`——iOS 上「只认注入」这一支被钉死，改错就编不过。
+- `cargo check --target aarch64-linux-android --lib`：0 error 0 warning（Android 模块集，NDK clang）。
+- `cargo test --lib`：**486 通过、0 失败**（需要把 `TMP`/`TEMP`/`TMPDIR` 指到工作区内：
   这台机器的 `%TEMP%` 下建临时目录被拒，是环境问题，与代码无关）。
-- `cargo fmt --check`：整个 crate 0 差异；`rustfmt --edition 2021 --check src/ios.rs` 单独检查也是 0。
-  （开工时基线的 fmt 差异全在别人正在改的 `network/board/durable/server/*.rs`，本步没碰那些文件，
-  收尾时那些差异已被并发改动自己抚平。）
+- `cargo test --tests`：9 个测试目标全绿——lib 486、bins 3、`board_e2e` 1、`board_e2e_file` 1、
+  `board_e2e_pull` 1、`module_size` 1、`perf_budget` 4、`protocol_fuzz` 8，0 失败。
+- 这一轮新增的用例（都在 Windows 上跑）：
+  - `durable::local::tests::injected_key_wins_and_leaves_no_device_key`：注入后不建 `keys/`、
+    不落 `device.key`；
+  - `durable::local::tests::injected_key_short_circuits_the_file_policy`：桌面策略下注入同样优先；
+  - `durable::local::tests::injected_only_policy_fails_without_writing_a_key`：没注入就报可读错误，
+    盘上不多出任何东西；
+  - `durable::local::tests::desktop_policy_is_the_device_key_file`：桌面策略仍是落盘那一支；
+  - `durable::local::tests::device_file_policy_still_creates_and_reuses_the_key`：桌面现状不变；
+  - `board::tests::mobile_refuses_onion_while_desktop_still_routes_it_through_tor`：
+    移动端拒 `.onion`、桌面照旧走 Tor，直连地址两端都能过。
+- `cargo fmt --check`：整个 crate 0 差异（本步改的四个 `.rs` 都在内）。
 - `ios/Info.plist` 用 Python `plistlib` 解析通过（Xcode 的 plutil 本机没有）。
 
 ## Swift 语法自检怎么做的
@@ -283,7 +316,26 @@ iOS 切到后台会挂起进程，连接随即被系统掐断；网络切换（W
   `nyarl_run` 是同步阻塞调用，闭包在返回前不会退出；
 - 所有权：`nyarl_run`/`nyarl_rooms` 的返回值都经 `nyarl_string_free` 释放一次；
   `nyarl_error_text` 的返回值是静态存储，不释放；
-- 有两个 `forgetLocal` 重载（无参 / `room:`），Swift 按参数标签区分，合法。
+- 有两个 `forgetLocal` 重载（无参 / `room:`），Swift 按参数标签区分，合法；
+- `KeychainStore.swift`（新增，**未编译**）：
+  - `SecItemCopyMatching(_ query: CFDictionary, _ result: UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus`、
+    `SecItemAdd(_ attributes: CFDictionary, _ result: UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus`
+    的实参类型对齐（`[String: Any] as CFDictionary`、`&item`、`nil`）；
+  - `SecRandomCopyBytes(_ rnd: SecRandomRef?, _ count: Int, _ bytes: UnsafeMutableRawPointer) -> Int32`，
+    闭包显式返回 `OSStatus`（= `Int32`），`Data.withUnsafeMutableBytes` 的 buffer 指针先解包；
+  - `kSecClass` / `kSecAttrService` / `kSecAttrAccount` / `kSecValueData` / `kSecAttrAccessible` /
+    `kSecReturnData` / `kSecMatchLimit` 都是 `CFString`（`as String` 当字典键），
+    `kSecClassGenericPassword` / `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` /
+    `kSecMatchLimitOne` 是 `CFString` 值；
+  - `errSecSuccess` / `errSecItemNotFound` / `errSecDuplicateItem` / `errSecParam` /
+    `errSecDecode` 都是 `OSStatus`；`switch status` 用 `~=`（`Equatable`）匹配，合法；
+  - `loadOrCreateKey()` 声明成 `throws -> Data`：正常路径返回 32 字节，失败走
+    `KeychainStore.Failure`（`status(OSStatus)` / `wrongLength(Int)`），调用方打印
+    `message`，不 `fatalError`；
+  - `NyarlBridge.configure(deviceKey:)`：`[UInt8](Data)` 与两层 `withUnsafeBufferPointer`，
+    四个实参（指针 + 长度成对）与 `nyarl_configure` 的声明逐个对齐；
+  - `ViewController.startWithDeviceKey`：`catch let failure as KeychainStore.Failure` 加
+    catch-all 两段都在，`failure.message` 是嵌套枚举的计算属性。
 
 这些只能挡语法与类型层面的低级错误，挡不住语义（例如回调线程、后台生命周期）。
 
@@ -293,6 +345,7 @@ iOS 切到后台会挂起进程，连接随即被系统掐断；网络切换（W
 2. 过不了时先看是不是 §4.1/§4.3 之外的东西在拦：桌面依赖（`eframe` 等）被拉进 iOS 是
    lib.rs 缺 iOS 模块子集，不是 `ios.rs` 的问题。
 3. `xcodebuild -create-xcframework` + Xcode 链接，记下缺哪些 `-framework`。
-4. 模拟器起 app：`configure()` 返回 true、`rooms()` 返回空数组。
+4. 模拟器起 app：`configure(deviceKey:)` 返回 true（Keychain 里能看到一条
+   `org.nyarl.room.device-key`）、`rooms()` 返回空数组，且数据根下**没有** `keys/device.key`。
 5. 真机对中继建房、入群、发文字、发附件、切后台再回前台。
 6. 全部通过后，把本节和上一节改成实际结果，再谈 §4 的实现。
