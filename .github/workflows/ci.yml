@@ -199,3 +199,27 @@ jobs:
           name: nyarl-packaging-${{ matrix.platform }}
           path: nyarl/dist/**
           if-no-files-found: error
+
+  # iOS 编译检查。只做 cargo check（不链接、不签名），因为链接需要 Xcode 工程与
+  # 签名材料，那两样不在仓库里。这一条的目的只有一个：让「iOS 目标能不能编过」
+  # 从纸面结论变成每次提交都被验证的事实。
+  ios:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: nyarl
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@3cfd829add0beb9cf7406e52147d74ad3db19d01 # 1.96.0
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Check iOS target
+        run: cargo check --target aarch64-apple-ios --lib --locked
+
+      - name: Build iOS staticlib
+        run: cargo build --target aarch64-apple-ios --lib --locked
+
