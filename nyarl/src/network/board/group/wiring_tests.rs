@@ -203,3 +203,32 @@ fn removed_member_cannot_open_messages_under_the_rotated_room_key() {
         "旧代次的成员消息进不来"
     );
 }
+
+/// 旧版临时群的第 9 台设备要拿到容量文案，而不是「这份申请有问题」。
+#[test]
+fn the_ninth_device_gets_the_live_group_capacity_message() {
+    let mut owner = Group::new(None).unwrap();
+    for _ in 1..LIVE_SLOTS {
+        let mut member = Group::new(Some(owner.owner)).unwrap();
+        add(&mut owner, &mut member);
+    }
+    assert_eq!(
+        owner.devices.len(),
+        LIVE_SLOTS,
+        "群主自己算一台，再加 7 台就满"
+    );
+
+    let extra = Group::new(Some(owner.owner)).unwrap();
+    let request = extra.request().to_vec();
+    let refused = owner
+        .approve(&request, &fingerprint(&request), |_| {
+            panic!("满员时不该写出回执")
+        })
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        refused, "临时群最多 8 台设备，更多请用持久群",
+        "第 9 台设备要拿到容量文案"
+    );
+    assert_eq!(owner.devices.len(), LIVE_SLOTS, "被拒的申请不改成员表");
+}

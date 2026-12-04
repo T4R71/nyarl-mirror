@@ -95,6 +95,8 @@ fn main() {
     let root = nyarl::brand::resolve_data_root(explicit_root);
     nyarl::brand::set_data_root(&root);
     std::env::set_var(nyarl::brand::DATA_ROOT_ENV, &root);
+    // 旧布局搬一次再往下走：失败只打警告，照常启动。
+    nyarl::brand::migrate_on_startup(&root);
 
     if client_args(&args).is_ok_and(|a| a == ["group", "list"]) {
         for id in nyarl::network::board::saved_rooms() {

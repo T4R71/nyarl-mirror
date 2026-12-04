@@ -31,6 +31,8 @@ pub fn run() -> eframe::Result<()> {
     let root = brand::resolve_data_root(brand::data_root_from_args(args));
     brand::set_data_root(&root);
     std::env::set_var(brand::DATA_ROOT_ENV, &root);
+    // 旧布局搬一次再开窗口：失败只打警告，照常启动。
+    brand::migrate_on_startup(&root);
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

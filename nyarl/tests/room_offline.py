@@ -6,10 +6,12 @@ import os
 import queue
 import re
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
 import time
+import zlib
 from pathlib import Path
 
 class Peer:
@@ -81,10 +83,103 @@ def test(root, client, server, file_size):
         a = run([client,"group","create",address,pin],"A")
         room = a.expect(r"房间已打开 ([0-9a-f]{64})")[1]
         spool = dirs["relay"]/"board-relay"/"rooms-v6"/room
+        # 中继把房间拆成两份：state.json（元数据 + seen 环）与 journal-<gen>.log（Post/Ack/Drop 追加）。
+        # 队列与等待位只存在于日志里，重放口径照 src/network/board/durable/server/state.rs 的 load：
+        # state.json 给 gen 与名册，日志按序给队列，重放完摘掉空等待位、再按出生时刻剪到期。
+        KIND_POST,KIND_ACK,KIND_COMMIT,KIND_DROP=1,2,5,6
+        PAYLOAD_LEN={KIND_POST:57,KIND_ACK:33,KIND_COMMIT:8,KIND_DROP:32}
+        HEADER_LEN=21
+        # 与 server/catchup.rs 的 CONTROL_GRACE、server.rs 的 DEFAULT_RETENTION 一致。
+        CONTROL_GRACE=3600
+        def room_state():
+            return json.loads((spool/"state.json").read_text("utf8"))
+        def journal_path(meta):
+            return spool/f"journal-{meta['gen']}.log"
+        def retention():
+            # <root>/quota.json 的 retention_hours；缺省与中继一致（24 小时）。
+            try:
+                hours=json.loads((dirs["relay"]/"board-relay"/"quota.json").read_text("utf8"))["retention_hours"]
+                if isinstance(hours,int) and 1<=hours<=365*24:
+                    return hours*3600
+            except (OSError,ValueError,KeyError,TypeError):
+                pass
+            return 86400
+        def records(raw):
+            """扫一卷日志：[(记录起点, kind, payload)]。撞上第一条坏记录就停，同 journal::walk 的截断规则。"""
+            assert len(raw)>=HEADER_LEN and raw[:4]==b"NYJ1" and raw[4]==1, "日志头不是 NYJ1 版本 1"
+            out=[]
+            at=HEADER_LEN
+            while at+9<=len(raw):
+                length,=struct.unpack_from("<I",raw,at)
+                kind=raw[at+4]
+                body=at+5+length
+                if PAYLOAD_LEN.get(kind)!=length or body+4>len(raw):
+                    break
+                if zlib.crc32(raw[at:body])!=struct.unpack_from("<I",raw,body)[0]:
+                    break
+                out.append((at,kind,raw[at+5:body]))
+                at=body+4
+            return out
+        def replay(meta):
+            """state.json 的 gen 指向的那卷日志 → 队列。等待位按「members 减 departed」的字典序解释。"""
+            order=sorted(set(meta["members"])-set(meta["departed"]))
+            raw=(spool/f"journal-{meta['gen']}.log").read_bytes()
+            base_seq,=struct.unpack_from("<Q",raw,5)
+            epoch,=struct.unpack_from("<Q",raw,13)
+            # state.json 是提交点：它指向的日志必须属于同一代次。
+            assert (base_seq,epoch)==(meta["gen"],meta["epoch"]), "state.json 指向的日志头代次对不上"
+            items=[]
+            for _,kind,payload in records(raw):
+                if kind==KIND_POST:
+                    bits,=struct.unpack_from("<I",payload,53)
+                    created,=struct.unpack_from("<Q",payload,41)
+                    control=payload[40]!=0
+                    items.append({"key":payload[:32].hex(),
+                        "epoch":struct.unpack_from("<Q",payload,32)[0],
+                        "control":control,
+                        "created":created,
+                        # 日志里不存 until：装载时按 created + 当前保留期现算，control 包多一小时宽限。
+                        "until":created+(retention()+CONTROL_GRACE if control else retention()),
+                        "bytes":struct.unpack_from("<I",payload,49)[0],
+                        "waiting":{order[i] for i in range(len(order)) if bits>>i&1}})
+                elif kind==KIND_ACK:
+                    key,who=payload[:32].hex(),order[payload[32]]
+                    for item in items:
+                        if item["key"]==key:
+                            item["waiting"].discard(who)
+                elif kind==KIND_DROP:
+                    key=payload[:32].hex()
+                    items=[item for item in items if item["key"]!=key]
+                # KIND_COMMIT：卷头的接续标记，对队列没有含义（load 里同样直接跳过）。
+            return items
         def queue_items():
-            return json.loads((spool/"state").read_text("utf8"))["queue"]
+            for _ in range(50):
+                meta=room_state()
+                try:
+                    items=replay(meta)
+                except FileNotFoundError:
+                    time.sleep(.02)  # 换卷窗口：state.json 已指向新卷、旧卷刚被删，重读一次
+                    continue
+                now=time.time()
+                # 与 load 的收尾一致：等待位被确认干净的条目不再算在队列里，到期按出生时刻剪掉。
+                return [{**item,"waiting":sorted(item["waiting"])}
+                    for item in items if item["waiting"] and item["until"]>now]
+            raise AssertionError("state.json 指向的日志一直读不到")
         def chats():
+            # control 包是密钥侧的成员更新包：活到 created + 保留期 + CONTROL_GRACE，按 (成员, 代次)
+            # 整组淘汰，不算聊天内容——与旧口径一样从这里过滤掉。
             return [x for x in queue_items() if not x["control"]]
+        def age_post(key,created):
+            """把某条投递的 Post 记录改写成更早的 created：payload 同长度改写，CRC 重算。"""
+            path=journal_path(room_state())
+            raw=bytearray(path.read_bytes())
+            hits=[at for at,kind,payload in records(raw) if kind==KIND_POST and payload[:32].hex()==key]
+            assert hits, f"日志里找不到 {key} 的 Post 记录"
+            at=hits[-1]
+            body=at+5+PAYLOAD_LEN[KIND_POST]
+            struct.pack_into("<Q",raw,at+5+41,created)
+            struct.pack_into("<I",raw,body,zlib.crc32(raw[at:body]))
+            path.write_bytes(bytes(raw))
         def join(name):
             a.send("/invite")
             code=a.expect(r"邀请码 ([A-Za-z0-9_-]+)$")[1]
@@ -128,7 +223,7 @@ def test(root, client, server, file_size):
         pending=chats()
         assert len(pending)==2 and all(len(x["waiting"])==2 for x in pending)
         blobs=[spool/x["key"] for x in pending]
-        assert {f.name for f in spool.iterdir()}=={"state",*(x.name for x in blobs)}
+        assert {f.name for f in spool.iterdir()}=={"state.json",journal_path(room_state()).name,*(x.name for x in blobs)}
         for f in blobs:
             raw=f.read_bytes()
             assert b"offline-text-7851" not in raw and body[:32] not in raw and b"sample.bin" not in raw
@@ -164,11 +259,13 @@ def test(root, client, server, file_size):
         a.expect("已提交投递")
         a.close()
         service.stop()
-        state=json.loads((spool/"state").read_text("utf8"))
-        assert len(state["queue"])==1
-        last=spool/state["queue"][0]["key"]
-        state["queue"][0]["until"]=int(time.time())-1
-        (spool/"state").write_text(json.dumps(state),"utf8")
+        pending=queue_items()
+        assert len(pending)==1 and not pending[0]["control"]
+        last=spool/pending[0]["key"]
+        # 旧口径是直接改 state 里的 until；新布局不存 until，到期由 created + 保留期现算，所以把这条
+        # Post 的 created 改到过去（同长度改写 + 重算 CRC）。control 包另有一小时宽限，上一行因此要求
+        # 队列里剩下的这条是普通投递。
+        age_post(pending[0]["key"],int(time.time())-retention()-60)
         service,_=relay()
         eventually(lambda:not chats() and not last.exists())
         a=run([client,"group","open",room],"A")

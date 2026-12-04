@@ -22,6 +22,8 @@
 //! Linux `$XDG_DATA_HOME/nyarl` 或 `~/.local/share/nyarl`）。Windows 与 Android 没有
 //! 平台默认目录，仍退回当前工作目录（保持既有行为）。
 //! 未设置时 [`data_root`] 返回 `.`（相对当前工作目录），保持既有布局不变。
+//!
+//! 装好数据根之后由 [`migrate_on_startup`] 跑一次旧布局迁移（判定条件见该函数）。
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -52,33 +54,24 @@ const ONBOARDING_FINISH_EN: &str = "Start";
 // 当前名（见 [`migrate_name_chain`]）。
 
 /// 数据目录名前缀，目录为 `./<前缀>-<端口>`。
-#[cfg(test)]
 const DATA_DIR_PREFIX: &str = "data";
 /// 上一代数据目录名前缀（`archive-data-<端口>`）。
-#[cfg(test)]
 const LEGACY_DATA_DIR_PREFIX: &str = "archive-data";
 /// 最初的数据目录名前缀（`nyarl-data-<端口>`）。
-#[cfg(test)]
 const ORIGINAL_DATA_DIR_PREFIX: &str = "nyarl-data";
 
 /// 数据目录里的单文件加密容器名。
-#[cfg(test)]
 const CONTAINER_FILE_NAME: &str = "store.dat";
 /// 上一代容器名。
-#[cfg(test)]
 const LEGACY_CONTAINER_FILE_NAME: &str = "archive.dat";
 /// 最初的容器名。
-#[cfg(test)]
 const ORIGINAL_CONTAINER_FILE_NAME: &str = "vault.dat";
 
 /// daemon 状态文件名（IPC 端口 + 一次性 auth token + pid）。
-#[cfg(test)]
 const STATE_FILE_NAME: &str = "state.json";
 /// 上一代状态文件名。
-#[cfg(test)]
 const LEGACY_STATE_FILE_NAME: &str = "session.json";
 /// 最初的状态文件名。
-#[cfg(test)]
 const ORIGINAL_STATE_FILE_NAME: &str = "daemon.json";
 
 /// 调试日志文件名（放在工作目录）。
@@ -227,21 +220,18 @@ fn resolve_data_root_from(
 }
 
 /// 指定端口的数据目录名（不含父目录）。
-#[cfg(test)]
 #[must_use]
 fn data_dir_name_for_port(port: u16) -> String {
     format!("{DATA_DIR_PREFIX}-{port}")
 }
 
 /// 上一代使用的数据目录名（不含父目录）。
-#[cfg(test)]
 #[must_use]
 fn legacy_data_dir_name_for_port(port: u16) -> String {
     format!("{LEGACY_DATA_DIR_PREFIX}-{port}")
 }
 
 /// 最初那代使用的数据目录名（不含父目录）。
-#[cfg(test)]
 #[must_use]
 fn original_data_dir_name_for_port(port: u16) -> String {
     format!("{ORIGINAL_DATA_DIR_PREFIX}-{port}")
@@ -296,13 +286,15 @@ fn temp_path_at(root: &Path, kind: &str) -> PathBuf {
 
 /// 一次布局迁移的结果。
 ///
-/// 只记数量，不记旧名：这个值会被直接写进日志。
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// 只记数量与落地的新名，不记旧名：这个值会被直接写进日志。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MigrationReport {
     /// 实际搬过去的项数。
     pub migrated: usize,
     /// 当前名已在位、旧名原样留下的项数。
     pub skipped: usize,
+    /// 搬过去的项（落地后的名字，按搬迁顺序）。
+    pub moved: Vec<String>,
 }
 
 /// 把 `root` 下的数据目录、容器名与状态文件名从两代旧布局迁到当前布局。
@@ -320,7 +312,6 @@ pub struct MigrationReport {
 /// # Errors
 ///
 /// 目标路径存在但不是目录，或搬迁失败时返回错误描述（不含旧文件内容）。
-#[cfg(test)]
 fn migrate_legacy_layout(root: &Path, port: u16) -> Result<MigrationReport, String> {
     let mut report = MigrationReport::default();
     migrate_name_chain(root, &data_dir_names(port), &mut report)?;
@@ -341,19 +332,123 @@ fn migrate_legacy_layout(root: &Path, port: u16) -> Result<MigrationReport, Stri
 /// # Errors
 ///
 /// 搬迁失败时返回错误描述。
-pub fn migrate_legacy_log(root: &Path) -> Result<(), String> {
+pub fn migrate_legacy_log(root: &Path) -> Result<MigrationReport, String> {
     let mut report = MigrationReport::default();
-    migrate_name_chain(root, &LOG_FILE_NAMES, &mut report)
+    migrate_name_chain(root, &LOG_FILE_NAMES, &mut report)?;
+    Ok(report)
+}
+
+/// 启动迁移的结论：搬了什么、哪一步没搬动。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StartupMigration {
+    /// 搬过去的东西（落地后的名字，按搬迁顺序）。
+    pub moved: Vec<String>,
+    /// 失败原因。非空时旧数据原地留着，调用方照常启动。
+    pub failures: Vec<String>,
+}
+
+/// 启动时调一次（数据根已经装好之后）：把旧布局搬到当前名，并报告结果。
+///
+/// 判定条件，按顺序：
+/// 1. 先搬旧日志名：这条链与数据目录无关，一条链上没有旧名不影响另一条；
+/// 2. 数据根里没有 `archive-data-<端口>` / `nyarl-data-<端口>` 目录 → 不动；
+/// 3. 数据根里已经有当前名的 `data-<端口>` 数据目录（新根已有数据）→ 整次不动，
+///    旧目录原样留着；
+/// 4. 否则逐个端口搬数据目录、容器名与状态文件名。
+///
+/// 失败只打一条警告（标准错误 + 调试日志）并继续用当前根，从不返回错误：旧数据搬
+/// 不动不该让人打不开程序。成功时输出搬了哪些。
+pub fn migrate_on_startup(root: &Path) -> StartupMigration {
+    let mut outcome = StartupMigration::default();
+    match migrate_legacy_log(root) {
+        Ok(report) => outcome.moved.extend(report.moved),
+        Err(error) => outcome.failures.push(error),
+    }
+    let legacy = match legacy_layout_ports(root) {
+        Ok(ports) => ports,
+        Err(error) => {
+            outcome.failures.push(error);
+            Vec::new()
+        }
+    };
+    if !legacy.is_empty() && !has_current_data(root) {
+        for port in legacy {
+            match migrate_legacy_layout(root, port) {
+                Ok(report) => outcome.moved.extend(report.moved),
+                Err(error) => {
+                    // 一条链失败就停下：后面几条的现场通常一样，逐条报只是刷屏。
+                    outcome.failures.push(error);
+                    break;
+                }
+            }
+        }
+    }
+    report_startup_migration(&outcome);
+    outcome
+}
+
+/// 把结论写进标准错误与调试日志（调试日志可能还没装，`debug_log` 自己会跳过）。
+fn report_startup_migration(outcome: &StartupMigration) {
+    for failure in &outcome.failures {
+        let line = format!("旧布局迁移失败（继续使用当前数据根）：{failure}");
+        crate::debug::debug_log(&format!("[migrate] {line}"));
+        eprintln!("{line}");
+    }
+    if !outcome.moved.is_empty() {
+        let line = format!("已迁移旧布局：{}", outcome.moved.join("、"));
+        crate::debug::debug_log(&format!("[migrate] {line}"));
+        eprintln!("{line}");
+    }
+}
+
+/// 数据根下所有旧布局数据目录的端口，从小到大。
+fn legacy_layout_ports(root: &Path) -> Result<Vec<u16>, String> {
+    let mut ports = std::collections::BTreeSet::new();
+    for entry in list_dir(root)? {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let port = [LEGACY_DATA_DIR_PREFIX, ORIGINAL_DATA_DIR_PREFIX]
+            .iter()
+            .find_map(|prefix| name.strip_prefix(*prefix)?.strip_prefix('-'))
+            .and_then(|digits| digits.parse::<u16>().ok());
+        if let Some(port) = port {
+            ports.insert(port);
+        }
+    }
+    Ok(ports.into_iter().collect())
+}
+
+/// 数据根里是否已经有当前布局的数据目录（`data-<端口>`）。
+fn has_current_data(root: &Path) -> bool {
+    list_dir(root).is_ok_and(|entries| {
+        entries.iter().any(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            entry.path().is_dir()
+                && name
+                    .strip_prefix(DATA_DIR_PREFIX)
+                    .and_then(|rest| rest.strip_prefix('-'))
+                    .is_some_and(|digits| digits.parse::<u16>().is_ok())
+        })
+    })
+}
+
+/// 列出数据根；根还不存在就等于空目录（首次启动：没有旧布局，也没有新数据）。
+fn list_dir(root: &Path) -> Result<Vec<std::fs::DirEntry>, String> {
+    match std::fs::read_dir(root) {
+        Ok(entries) => Ok(entries.flatten().collect()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(format!("cannot list {}: {error}", root.display())),
+    }
 }
 
 /// 一条名字链：`[当前名, 上一代旧名, 最初旧名]`。
-#[cfg(test)]
 const CONTAINER_FILE_NAMES: [&str; 3] = [
     CONTAINER_FILE_NAME,
     LEGACY_CONTAINER_FILE_NAME,
     ORIGINAL_CONTAINER_FILE_NAME,
 ];
-#[cfg(test)]
 const STATE_FILE_NAMES: [&str; 3] = [
     STATE_FILE_NAME,
     LEGACY_STATE_FILE_NAME,
@@ -362,7 +457,6 @@ const STATE_FILE_NAMES: [&str; 3] = [
 const LOG_FILE_NAMES: [&str; 3] = [LOG_FILE_NAME, LEGACY_LOG_FILE_NAME, ORIGINAL_LOG_FILE_NAME];
 
 /// 指定端口的数据目录三代完整目录名：当前、上一代、最初。
-#[cfg(test)]
 fn data_dir_names(port: u16) -> [String; 3] {
     [
         data_dir_name_for_port(port),
@@ -405,7 +499,10 @@ fn migrate_name_chain<S: AsRef<str>>(
             continue;
         }
         match move_verified(&old, &target) {
-            Ok(()) => report.migrated += 1,
+            Ok(()) => {
+                report.migrated += 1;
+                report.moved.push(current.as_ref().to_owned());
+            }
             // 并发启动时另一个进程可能刚搬走，搬走就当跳过。
             Err(_vanished) if !old.exists() => report.skipped += 1,
             Err(error) => return Err(format!("cannot migrate {}: {error}", old.display())),
@@ -463,424 +560,4 @@ fn same_bytes(left: &Path, right: &Path) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn write(path: &Path, body: &[u8]) {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).unwrap();
-        }
-        std::fs::write(path, body).unwrap();
-    }
-
-    /// 最初一代布局：`nyarl-data-<端口>` 里放 `vault.dat` 与 `daemon.json`。
-    fn first_generation_layout(root: &Path, port: u16) {
-        let dir = root.join(original_data_dir_name_for_port(port));
-        write(&dir.join(ORIGINAL_CONTAINER_FILE_NAME), b"container-body");
-        write(&dir.join(ORIGINAL_STATE_FILE_NAME), b"state-body");
-    }
-
-    /// 上一代布局：`archive-data-<端口>` 里放 `archive.dat` 与 `session.json`。
-    fn second_generation_layout(root: &Path, port: u16) {
-        let dir = root.join(legacy_data_dir_name_for_port(port));
-        write(&dir.join(LEGACY_CONTAINER_FILE_NAME), b"container-body");
-        write(&dir.join(LEGACY_STATE_FILE_NAME), b"state-body");
-    }
-
-    fn read(path: &Path) -> Vec<u8> {
-        std::fs::read(path).unwrap()
-    }
-
-    #[test]
-    fn external_names_are_functional() {
-        assert_eq!(WINDOW_TITLE, "", "窗口标题不显示任何名字");
-        assert_eq!(DATA_DIR_PREFIX, "data");
-        assert_eq!(CONTAINER_FILE_NAME, "store.dat");
-        assert_eq!(STATE_FILE_NAME, "state.json");
-        assert_eq!(LOG_FILE_NAME, "app.log");
-        assert_eq!(TEMP_PREFIX, "tmp-");
-        assert_eq!(ONBOARDING_TITLE_ZH, "欢迎");
-        assert_eq!(ONBOARDING_TITLE_EN, "Welcome");
-        assert_eq!(ONBOARDING_FINISH_ZH, "开始");
-        assert_eq!(ONBOARDING_FINISH_EN, "Start");
-        assert_eq!(data_dir_name_for_port(9000), "data-9000");
-        // 两代旧名各就各位：迁移链靠它们找回旧数据。
-        assert_eq!(legacy_data_dir_name_for_port(9000), "archive-data-9000");
-        assert_eq!(original_data_dir_name_for_port(9000), "nyarl-data-9000");
-        assert_eq!(LEGACY_CONTAINER_FILE_NAME, "archive.dat");
-        assert_eq!(ORIGINAL_CONTAINER_FILE_NAME, "vault.dat");
-        assert_eq!(LEGACY_STATE_FILE_NAME, "session.json");
-        assert_eq!(ORIGINAL_STATE_FILE_NAME, "daemon.json");
-        assert_eq!(LEGACY_LOG_FILE_NAME, "archive.log");
-        assert_eq!(ORIGINAL_LOG_FILE_NAME, "nyarl.log");
-    }
-
-    #[test]
-    fn migration_from_first_generation_layout() {
-        let temp = tempfile::tempdir().unwrap();
-        first_generation_layout(temp.path(), 9000);
-
-        let report = migrate_legacy_layout(temp.path(), 9000).unwrap();
-        assert_eq!(report.migrated, 3, "目录 + 容器 + 状态文件各一次");
-        assert_eq!(report.skipped, 0);
-
-        let data_dir = temp.path().join(data_dir_name_for_port(9000));
-        assert!(
-            !temp
-                .path()
-                .join(original_data_dir_name_for_port(9000))
-                .exists(),
-            "最初一代的目录搬走后不该留下"
-        );
-        assert_eq!(read(&data_dir.join(CONTAINER_FILE_NAME)), b"container-body");
-        assert_eq!(read(&data_dir.join(STATE_FILE_NAME)), b"state-body");
-
-        // 第二次启动：当前名都在，什么都不搬。
-        let again = migrate_legacy_layout(temp.path(), 9000).unwrap();
-        assert_eq!(
-            (again.migrated, again.skipped),
-            (0, 0),
-            "重复启动只迁移一次"
-        );
-        assert_eq!(read(&data_dir.join(CONTAINER_FILE_NAME)), b"container-body");
-    }
-
-    #[test]
-    fn migration_from_second_generation_layout() {
-        let temp = tempfile::tempdir().unwrap();
-        second_generation_layout(temp.path(), 9000);
-
-        let report = migrate_legacy_layout(temp.path(), 9000).unwrap();
-        assert_eq!(report.migrated, 3, "目录 + 容器 + 状态文件各一次");
-        assert_eq!(report.skipped, 0);
-
-        let data_dir = temp.path().join(data_dir_name_for_port(9000));
-        assert!(!temp
-            .path()
-            .join(legacy_data_dir_name_for_port(9000))
-            .exists());
-        assert_eq!(read(&data_dir.join(CONTAINER_FILE_NAME)), b"container-body");
-        assert_eq!(read(&data_dir.join(STATE_FILE_NAME)), b"state-body");
-    }
-
-    #[test]
-    fn migration_from_both_generations_prefers_the_newer() {
-        let temp = tempfile::tempdir().unwrap();
-        first_generation_layout(temp.path(), 9000);
-        second_generation_layout(temp.path(), 9000);
-
-        let report = migrate_legacy_layout(temp.path(), 9000).unwrap();
-        assert_eq!(report.migrated, 3, "上一代目录连同里面两个文件各一次");
-        assert_eq!(report.skipped, 1, "最初一代的目录原样留着");
-
-        let data_dir = temp.path().join(data_dir_name_for_port(9000));
-        assert_eq!(read(&data_dir.join(CONTAINER_FILE_NAME)), b"container-body");
-        let oldest = temp.path().join(original_data_dir_name_for_port(9000));
-        assert_eq!(
-            read(&oldest.join(ORIGINAL_CONTAINER_FILE_NAME)),
-            b"container-body",
-            "两代都在时以较新的旧名为准，最初一代不覆盖"
-        );
-    }
-
-    #[test]
-    fn migration_skips_when_current_names_already_exist() {
-        let temp = tempfile::tempdir().unwrap();
-        let data_dir = temp.path().join(data_dir_name_for_port(9000));
-        write(&data_dir.join(CONTAINER_FILE_NAME), b"already-migrated");
-        write(&data_dir.join(STATE_FILE_NAME), b"already-state");
-        write(&data_dir.join(LEGACY_CONTAINER_FILE_NAME), b"left-over");
-        write(&data_dir.join(LEGACY_STATE_FILE_NAME), b"left-over-state");
-
-        let report = migrate_legacy_layout(temp.path(), 9000).unwrap();
-        assert_eq!(report.migrated, 0);
-        assert_eq!(report.skipped, 2, "当前名已存在就跳过，不覆盖");
-        assert_eq!(
-            read(&data_dir.join(CONTAINER_FILE_NAME)),
-            b"already-migrated"
-        );
-        assert_eq!(
-            read(&data_dir.join(LEGACY_CONTAINER_FILE_NAME)),
-            b"left-over",
-            "旧名原样留着"
-        );
-    }
-
-    #[test]
-    fn failed_migration_keeps_legacy_data() {
-        let temp = tempfile::tempdir().unwrap();
-        first_generation_layout(temp.path(), 9000);
-        // 目标被占成普通文件：旧的整目录不能就地改名。
-        write(&temp.path().join(data_dir_name_for_port(9000)), b"occupied");
-
-        let error = migrate_legacy_layout(temp.path(), 9000).unwrap_err();
-        assert!(error.contains("not a directory"), "报错说明目标不是目录");
-
-        let legacy_dir = temp.path().join(original_data_dir_name_for_port(9000));
-        assert_eq!(
-            read(&legacy_dir.join(ORIGINAL_CONTAINER_FILE_NAME)),
-            b"container-body",
-            "失败时旧数据原地保留"
-        );
-        assert_eq!(
-            read(&legacy_dir.join(ORIGINAL_STATE_FILE_NAME)),
-            b"state-body"
-        );
-    }
-
-    #[test]
-    fn log_migration_from_first_generation_name() {
-        let temp = tempfile::tempdir().unwrap();
-        write(&temp.path().join(ORIGINAL_LOG_FILE_NAME), b"log-body");
-
-        migrate_legacy_log(temp.path()).unwrap();
-        assert_eq!(read(&temp.path().join(LOG_FILE_NAME)), b"log-body");
-        assert!(!temp.path().join(ORIGINAL_LOG_FILE_NAME).exists());
-    }
-
-    #[test]
-    fn log_migration_from_second_generation_name() {
-        let temp = tempfile::tempdir().unwrap();
-        write(&temp.path().join(LEGACY_LOG_FILE_NAME), b"log-body");
-
-        migrate_legacy_log(temp.path()).unwrap();
-        assert_eq!(read(&temp.path().join(LOG_FILE_NAME)), b"log-body");
-        assert!(!temp.path().join(LEGACY_LOG_FILE_NAME).exists());
-    }
-
-    #[test]
-    fn log_migration_keeps_current_log_when_old_one_also_exists() {
-        let temp = tempfile::tempdir().unwrap();
-        write(&temp.path().join(LOG_FILE_NAME), b"current-log");
-        write(&temp.path().join(LEGACY_LOG_FILE_NAME), b"old-log");
-
-        migrate_legacy_log(temp.path()).unwrap();
-        assert_eq!(
-            read(&temp.path().join(LOG_FILE_NAME)),
-            b"current-log",
-            "新旧都在时以新为准"
-        );
-        assert_eq!(
-            read(&temp.path().join(LEGACY_LOG_FILE_NAME)),
-            b"old-log",
-            "旧文件不删、不覆盖"
-        );
-    }
-
-    #[test]
-    fn copy_fallback_moves_file_bytes() {
-        let temp = tempfile::tempdir().unwrap();
-        let source = temp.path().join("source-file");
-        let target = temp.path().join("target-file");
-        write(&source, b"copy-body");
-
-        move_file_by_copy(&source, &target).unwrap();
-        assert!(!source.exists(), "校验一致后才删旧");
-        assert_eq!(read(&target), b"copy-body");
-
-        let leftovers: Vec<String> = std::fs::read_dir(temp.path())
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with(TEMP_PREFIX))
-            .collect();
-        assert!(leftovers.is_empty(), "中转文件要清掉: {leftovers:?}");
-    }
-
-    #[test]
-    fn external_names_carry_no_legacy_name() {
-        // 「archive」「nyarl」只该出现在迁移用的旧名常量里。
-        for name in [
-            DATA_DIR_PREFIX,
-            CONTAINER_FILE_NAME,
-            STATE_FILE_NAME,
-            LOG_FILE_NAME,
-            TEMP_PREFIX,
-            DISPLAY_NAME,
-            WINDOW_TITLE,
-            SOFTWARE_ANCHOR_FILE_NAME,
-            ONBOARDING_TITLE_ZH,
-            ONBOARDING_TITLE_EN,
-            ONBOARDING_FINISH_ZH,
-            ONBOARDING_FINISH_EN,
-        ] {
-            let lower = name.to_ascii_lowercase();
-            for banned in ["archive", "nyarl"] {
-                assert!(!lower.contains(banned), "{name} 不该带旧名 {banned}");
-            }
-        }
-        // 用固定探针根，不跟进程级数据根走：这条断言要管的是目录名本身，而全局
-        // 数据根可能被其他测试改成临时目录（临时目录也可能是别处带这个名字的路径）。
-        let data_dir = data_dir_for_port_at(Path::new("/probe-root"), 9000);
-        assert!(
-            !data_dir
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                .contains("nyarl"),
-            "数据目录路径不含旧名: {}",
-            data_dir.display()
-        );
-        assert!(DISPLAY_NAME.is_empty(), "对外名称必须是空串，句子按整句写");
-        assert!(!temp_path_at(Path::new("/probe-root"), "probe")
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .contains("nyarl"));
-    }
-
-    #[test]
-    fn data_root_arg_accepts_both_spellings() {
-        let split = vec!["--data-root".to_owned(), "/tmp/root-a".to_owned()];
-        assert_eq!(
-            data_root_from_args(split),
-            Some(PathBuf::from("/tmp/root-a"))
-        );
-
-        let joined = vec!["--data-root=/tmp/root-b".to_owned()];
-        assert_eq!(
-            data_root_from_args(joined),
-            Some(PathBuf::from("/tmp/root-b"))
-        );
-
-        assert_eq!(data_root_from_args(vec!["--port".to_owned()]), None);
-        assert_eq!(data_root_from_args(vec!["--data-root".to_owned()]), None);
-        assert_eq!(data_root_from_args(Vec::new()), None);
-    }
-
-    #[test]
-    fn explicit_data_root_wins_over_everything() {
-        let explicit = PathBuf::from("/tmp/explicit-root");
-        assert_eq!(resolve_data_root(Some(explicit.clone())), explicit);
-    }
-
-    /// 优先级：显式参数 → 环境变量 → 平台默认 → 当前工作目录。
-    #[test]
-    fn data_root_priority_is_arg_then_env_then_platform() {
-        let arg = PathBuf::from("/tmp/arg-root");
-        let env = OsString::from("/tmp/env-root");
-        let platform = PathBuf::from("/tmp/platform-root");
-        assert_eq!(
-            resolve_data_root_from(Some(arg.clone()), Some(env.clone()), Some(platform.clone())),
-            arg,
-            "--data-root 压过环境变量与平台默认"
-        );
-        assert_eq!(
-            resolve_data_root_from(None, Some(env), Some(platform.clone())),
-            PathBuf::from("/tmp/env-root"),
-            "环境变量压过平台默认"
-        );
-        assert_eq!(
-            resolve_data_root_from(None, Some(OsString::new()), Some(platform.clone())),
-            platform,
-            "空环境变量当没设"
-        );
-        assert_eq!(
-            resolve_data_root_from(None, None, None),
-            std::env::current_dir().unwrap(),
-            "哪一级都没有时才用当前工作目录"
-        );
-    }
-
-    /// Linux：`$XDG_DATA_HOME/nyarl`，未设置或不是绝对路径时退回
-    /// `~/.local/share/nyarl`。
-    #[test]
-    fn linux_data_root_follows_xdg_data_home() {
-        let home = OsString::from("/home/probe");
-        // 绝对路径的判定跟着平台走（Windows 上没盘符的 `/srv/data` 不算绝对），
-        // 所以探针取本平台自己的绝对路径。
-        let xdg = if cfg!(windows) {
-            PathBuf::from("C:/srv/data")
-        } else {
-            PathBuf::from("/srv/data")
-        };
-        assert_eq!(
-            xdg_data_root(Some(xdg.clone().into_os_string()), Some(home.clone())),
-            Some(xdg.join("nyarl"))
-        );
-        let fallback = PathBuf::from("/home/probe")
-            .join(".local")
-            .join("share")
-            .join("nyarl");
-        assert_eq!(
-            xdg_data_root(None, Some(home.clone())),
-            Some(fallback.clone())
-        );
-        assert_eq!(
-            xdg_data_root(Some(OsString::from("relative/dir")), Some(home.clone())),
-            Some(fallback.clone()),
-            "相对路径的 XDG_DATA_HOME 按规范忽略"
-        );
-        assert_eq!(
-            xdg_data_root(Some(OsString::new()), Some(home)),
-            Some(fallback),
-            "空的 XDG_DATA_HOME 当没设"
-        );
-        assert_eq!(xdg_data_root(None, None), None, "没有 HOME 就不猜路径");
-    }
-
-    /// macOS：`~/Library/Application Support/nyarl`。
-    #[test]
-    fn macos_data_root_lives_under_application_support() {
-        let expected = PathBuf::from("/Users/probe")
-            .join("Library")
-            .join("Application Support")
-            .join("nyarl");
-        assert_eq!(
-            macos_data_root(Some(OsString::from("/Users/probe"))),
-            Some(expected)
-        );
-        assert_eq!(macos_data_root(Some(OsString::new())), None);
-        assert_eq!(macos_data_root(None), None, "没有 HOME 就不猜路径");
-    }
-
-    /// Windows 与 Android 保持现状：没有平台默认目录，默认仍是当前工作目录。
-    #[cfg(any(windows, target_os = "android"))]
-    #[test]
-    fn windows_and_android_keep_the_working_directory_default() {
-        assert_eq!(platform_default_data_root(), None);
-        assert_eq!(
-            resolve_data_root_from(None, None, platform_default_data_root()),
-            std::env::current_dir().unwrap()
-        );
-    }
-
-    #[test]
-    fn every_path_hangs_under_the_given_root() {
-        let root = PathBuf::from("/tmp/root-probe");
-        for path in [
-            data_dir_for_port_at(&root, 9000),
-            log_path_at(&root),
-            temp_path_at(&root, "probe"),
-            root.join(data_dir_name_for_port(9000))
-                .join(SOFTWARE_ANCHOR_FILE_NAME),
-        ] {
-            assert!(
-                path.starts_with(&root),
-                "{} 应位于数据根 {} 下",
-                path.display(),
-                root.display()
-            );
-        }
-        assert_eq!(
-            log_path_at(&root),
-            root.join(LOG_FILE_NAME),
-            "日志文件名仍只在本文件定义"
-        );
-    }
-
-    #[test]
-    fn installed_data_root_drives_the_path_helpers() {
-        // 全局数据根只在本进程装一次：测试用独立前缀，并确认它真的生效。
-        let root = std::env::temp_dir().join(format!("data-root-probe-{}", std::process::id()));
-        set_data_root(&root);
-        assert_eq!(data_root(), root);
-        assert_eq!(
-            data_dir_for_port(9000),
-            root.join(data_dir_name_for_port(9000))
-        );
-        assert!(
-            temp_path("probe").starts_with(&root),
-            "临时产物也该落在数据根下"
-        );
-        assert!(data_root_from_args(Vec::<String>::new()).is_none());
-    }
-}
+mod tests;

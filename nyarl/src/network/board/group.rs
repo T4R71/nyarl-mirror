@@ -200,11 +200,12 @@ impl Group {
         expected: &[u8; 32],
         save: impl FnOnce(&[u8]) -> Result<()>,
     ) -> Result<Vec<u8>> {
-        if !self.state.is_creator()
-            || self.devices.len() >= LIVE_SLOTS
-            || &fingerprint(request) != expected
-        {
-            return Err("无法批准该设备，请核对完整申请指纹与群容量".into());
+        // 满员要单独说清：那是「这群装不下」，不是「这份申请有问题」。
+        if self.devices.len() >= LIVE_SLOTS {
+            return Err(super::live_full_text().into());
+        }
+        if !self.state.is_creator() || &fingerprint(request) != expected {
+            return Err("无法批准该设备，请核对完整申请指纹".into());
         }
         let parsed = fields(request)?;
         let &[proposal, sig] = parsed.as_slice() else {

@@ -77,6 +77,10 @@ pub(crate) const MAX_MEMBERS: usize = 32;
 /// 塞进同一个 32 KiB 的 cell，30 份封装（约 48 KiB）装不下；它已不由 GUI 创建，
 /// 只剩显式的旧命令入口（见 `BOARD.md`「旧版临时群」）。
 pub(crate) const LIVE_SLOTS: usize = 8;
+/// 旧版临时群满员时的统一文案：邀请与批准两条路径共用一句，免得各说各的。
+pub(crate) fn live_full_text() -> String {
+    format!("临时群最多 {LIVE_SLOTS} 台设备，更多请用持久群")
+}
 /// 中继同时接受的 live 发布连接数（NYB2 广播通道）。与房间人数无关，是连接级配额。
 const LIVE_PUBLISH_SLOTS: usize = 8;
 #[cfg(not(target_os = "android"))]

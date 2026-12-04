@@ -1,7 +1,7 @@
 //! A bearer invite authorizes one device. Only the owner retains unredeemed tickets.
 use super::{
     group::{fingerprint, Group},
-    RelayEndpoint, Result, CELL, LIVE_SLOTS,
+    live_full_text, RelayEndpoint, Result, CELL, LIVE_SLOTS,
 };
 use crate::{crypto::sealed_box, network::tls::FingerprintSet};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -155,8 +155,11 @@ impl Admission {
         }
     }
     pub fn issue(&mut self, group: &Group, address: &str, pin: &str) -> Result<String> {
-        if !group.is_owner() || group.members().len() >= LIVE_SLOTS {
-            return Err("群已满或没有邀请权限".into());
+        if !group.is_owner() {
+            return Err("没有邀请权限".into());
+        }
+        if group.members().len() >= LIVE_SLOTS {
+            return Err(live_full_text().into());
         }
         self.expire(group);
         if self.tickets.len() >= LIVE_SLOTS * 2 {
@@ -334,9 +337,15 @@ mod tests {
             assert!(join.receive(&mut peer, &welcome).unwrap());
             peers.push(peer);
         }
-        assert!(host
+        let refused = host
             .issue(&owner, "localhost:9000", &"41".repeat(32))
-            .is_err());
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            refused,
+            live_full_text(),
+            "满员时发邀请给的是容量文案，不是泛化的失败"
+        );
         let mut removed = peers.pop().unwrap();
         let message = removed.send("满员").unwrap();
         for p in peers.iter_mut().chain(std::iter::once(&mut owner)) {
