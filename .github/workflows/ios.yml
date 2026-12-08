@@ -86,3 +86,40 @@ jobs:
               exit 1
             fi
           done
+
+      # 编过不等于跑得起来。在模拟器上真的启动一次，看进程活到窗口出现之后：
+      # 这一条能抓到「SwiftUI 根视图崩了」「Keychain 首次注入就抛错」「静态库初始化
+      # 时 panic」这类只有运行时才暴露的问题，纯编译断言看不到。
+      - name: Launch in simulator
+        run: |
+          set -o pipefail
+          UDID=$(xcrun simctl list devices available -j \
+            | /usr/bin/python3 -c 'import json,sys;d=json.load(sys.stdin)["devices"];print(next(x["udid"] for v in d.values() for x in v if "iPhone" in x["name"]))')
+          echo "模拟器 UDID=$UDID"
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          # 未签名的模拟器包可以直接装。
+          xcrun simctl install "$UDID" ios/build/Build/Products/Debug-iphonesimulator/NyarlRoom.app
+          # launch 会打印 "org.nyarl.room: <pid>"，拿这个 pid 判断进程是否还活着。
+          output=$(xcrun simctl launch "$UDID" org.nyarl.room)
+          echo "$output"
+          PID=$(printf '%s' "$output" | sed -n 's/.*: \([0-9][0-9]*\)$/\1/p')
+          test -n "$PID" || { echo "simctl launch 没打印进程号：$output"; exit 1; }
+          # 给它启动时间，然后确认进程还在：立刻退出说明启动阶段就崩了。
+          sleep 8
+          if ! ps -p "$PID" >/dev/null 2>&1; then
+            echo "应用（pid $PID）启动后 8 秒内已退出，抓系统日志："
+            xcrun simctl spawn "$UDID" log show --last 1m --predicate 'process == "NyarlRoom"' | tail -80
+            exit 1
+          fi
+          echo "应用在模拟器里启动并存活 8 秒（pid $PID）"
+          xcrun simctl io "$UDID" screenshot ios/build/simulator.png
+          ls -l ios/build/simulator.png
+
+      # 截图留档：CI 里看不出界面长什么样，把图传成 artifact，人可以直接下来看。
+      - name: Upload simulator screenshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-simulator-screenshot
+          path: nyarl/ios/build/simulator.png
+          if-no-files-found: warn
