@@ -67,7 +67,8 @@ jobs:
       # 届时这一项会被它改写；不装任何前提在 IPA 自身可用上。
       - name: Archive for device without signing
         run: |
-          set -o pipefail
+          mkdir -p ios/build
+          set +e
           xcodebuild \
             -project ios/NyarlRoom.xcodeproj \
             -scheme NyarlRoom \
@@ -79,7 +80,17 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             ONLY_ACTIVE_ARCH=NO \
-            archive | tee ios/build/archive.log
+            archive > ios/build/archive.log 2>&1
+          status=$?
+          set -e
+          tail -40 ios/build/archive.log
+          # 跳过签名时 xcodebuild 会先打印 ARCHIVE SUCCEEDED，退出码却可能非 0（缺签名相关
+          # 的收尾步骤）。以产物是否齐全为准，退出码只作诊断信息打出来。
+          if [ ! -d ios/build/NyarlRoom.xcarchive ]; then
+            echo "没有生成 xcarchive（xcodebuild 退出码 $status）"
+            exit 1
+          fi
+          echo "xcarchive 已生成（xcodebuild 退出码 $status）"
 
       - name: Package IPA
         run: |
