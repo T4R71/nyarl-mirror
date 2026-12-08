@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  钥匙串访问组。没有这条 entitlement 时 SecItem* 一律返回 errSecMissingEntitlement
+  （OSStatus -34018）：模拟器上如果整个签名被跳过（CODE_SIGNING_ALLOWED=NO），
+  设备密钥读不出来，界面停在首页。CI 因此在模拟器上用 ad-hoc 签名并带上这份文件。
+
+  $(AppIdentifierPrefix) 由签名过程展开成 <TeamID>.；没有 Team（ad-hoc、模拟器）时是空的，
+  展开结果就是 bundle id 本身。真机自动签名时这里与描述文件里的 App ID 一致。
+-->
+<plist version="1.0">
+<dict>
+    <key>keychain-access-groups</key>
+    <array>
+        <string>$(AppIdentifierPrefix)org.nyarl.room</string>
+    </array>
+</dict>
+</plist>

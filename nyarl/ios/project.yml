@@ -72,9 +72,14 @@ targets:
         # NyarlBridge.h 是 C 声明的唯一出处；Swift 通过桥接头看到这些函数与错误码。
         SWIFT_OBJC_BRIDGING_HEADER: NyarlApp/NyarlBridge.h
         TARGETED_DEVICE_FAMILY: "1"
+        # 钥匙串访问组。缺这条时 SecItem* 返回 errSecMissingEntitlement(-34018)，
+        # 设备密钥读不出来，界面停在首页（模拟器上关掉签名时就会这样）。
+        CODE_SIGN_ENTITLEMENTS: NyarlApp/NyarlRoom.entitlements
       configs:
         # Debug 用 ad-hoc 签名：模拟器与本人设备不需要开发者账号。
-        # CI 另外传 CODE_SIGNING_ALLOWED=NO，整段跳过签名。
+        # 模拟器必须真的签一次，才会把上面的钥匙串 entitlement 写进包；整套跳过签名
+        # （CODE_SIGNING_ALLOWED=NO）时 Keychain 会拒绝服务，这不是模拟器限制。
+        # 真机与上架不受这里影响：release-ios.sh 走自动签名，Team 由参数传入。
         Debug:
           CODE_SIGN_IDENTITY: "-"
           CODE_SIGN_STYLE: Manual

@@ -44,13 +44,23 @@ final class RoomModel: ObservableObject {
         }
         do {
             let key = try KeychainStore.loadOrCreateKey()
-            if !bridge.configure(deviceKey: key) {
+            if bridge.configure(deviceKey: key) {
+                SelfCheck.record("configured")
+            } else {
                 notice = "数据根或设备密钥没设上，见 ios/README.md §4.2 / §4.3"
+                SelfCheck.record("configure-failed")
             }
         } catch let failure as KeychainStore.Failure {
             notice = "读不到设备密钥：\(failure.message)"
+            // 只写状态码，不写密钥字节，也不写底层错误里可能带的路径。
+            if case let .status(code) = failure {
+                SelfCheck.record("keychain-\(code)")
+            } else {
+                SelfCheck.record("keychain-error")
+            }
         } catch {
             notice = "读不到设备密钥：\(error)"
+            SelfCheck.record("keychain-error")
         }
         refreshRooms()
     }
