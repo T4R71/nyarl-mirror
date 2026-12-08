@@ -79,7 +79,7 @@ jobs:
             exit 1
           fi
           test "$bundle_id" = 'org.nyarl.room' || { echo "bundle id 是 $bundle_id，不是 org.nyarl.room"; exit 1; }
-          for symbol in _nyarl_open _nyarl_configure; do
+          for symbol in _nyarl_open _nyarl_configure _nyarl_send _nyarl_run; do
             if ! nm -g "$binary" | grep -q "$symbol"; then
               echo "可执行文件里找不到符号 $symbol"
               nm -g "$binary" | head -20

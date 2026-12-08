@@ -50,6 +50,7 @@ cargo check --target aarch64-apple-ios --lib
 | `Info.plist` | 要合并进 app 的键（**不是**完整 plist；XcodeGen 生成时会补齐并重写） |
 | `project.yml` | XcodeGen 规格：工程、目标 `NyarlRoom`、bundle id、部署目标、链接项 |
 | `build-xcframework.sh` | 编两份 staticlib 并合成 `Nyarl.xcframework` |
+| `release-ios.sh` | `xcodebuild archive` + `-exportArchive` 导出 IPA（真机 / 上架用，见「真机与上架」） |
 
 没有提交 `.xcodeproj`：工程由 `ios/project.yml`（XcodeGen）生成，生成物由
 `nyarl/.gitignore` 挡住。完整命令与产物路径见本文末尾的「构建链路」。
@@ -365,6 +366,7 @@ iOS 切到后台会挂起进程，连接随即被系统掐断；网络切换（W
 | --- | --- |
 | `ios/project.yml` | XcodeGen 规格：app 目标 `NyarlRoom`、bundle id `org.nyarl.room`、部署目标 15.0、链接 xcframework 与 Security/Network/Foundation |
 | `ios/build-xcframework.sh` | 为 device 与 Apple Silicon 模拟器各编一次 staticlib，合成为 `Nyarl.xcframework`；缺 target 时打印 `rustup target add` 并失败 |
+| `ios/release-ios.sh` | 真机打包：`xcodebuild archive`（automatic signing，Team ID 由参数传入）→ 临时 ExportOptions.plist → `-exportArchive` 出 IPA → 打印路径/大小/SHA256。CI 不用它 |
 | `.github/workflows/ios.yml` 的 `ios` 作业 | 独立工作流（push / PR / 手动）：装 xcodegen、补两个 Rust target、跑脚本、生成工程、`xcodebuild` 编模拟器 app、断言产物；断言失败时打印 Info.plist 与符号诊断 |
 
 从 crate 根（`nyarl/`）依次执行：
@@ -418,6 +420,103 @@ xcodebuild \
 3. `build-xcframework.sh` 在编 C 依赖前导出 `IPHONEOS_DEPLOYMENT_TARGET=15.0`（调用方
    已有值时不覆盖）。不设时 cc-rs 会按 runner 上最新 SDK 编 ring 的目标文件，与 15.0 链接
    会刷 `was built for newer 'iOS-simulator' version` 警告。
+
+## 真机与上架
+
+真机安装与上架都需要一个签过名的 app。Rust 侧不用改：`build-xcframework.sh` 已经产出了
+device 切片（`aarch64-apple-ios`），缺的是签名与打包这两步。
+
+### 需要的账号与值
+
+- **Apple Developer Program**（付费年费账号）。免费 Apple ID 走不了导出与上架，只能侧载（见下）。
+- **Team ID**：10 位字母数字。Xcode → Settings → Accounts 选中账号后能看到，或
+  developer.apple.com → Membership 页。组织账号还需要 Agent/Admin 角色才能建证书与描述文件。
+- 本脚本只收这一个值：`--team-id`。证书名、Apple ID、口令一概不进脚本、不进 plist——
+  自动签名用的凭据由 Xcode 在钥匙串里管。
+
+### 打包一条命令
+
+在 crate 根（`nyarl/`）下：
+
+```bash
+ios/build-xcframework.sh                                   # device + 模拟器切片 → target/ios/Nyarl.xcframework
+ios/release-ios.sh --team-id ABCDE12345 --output dist/ios  # 默认 --method development
+ios/release-ios.sh --team-id ABCDE12345 --method app-store --output dist/ios
+```
+
+`--method` 四个取值（对应 `xcodebuild -exportArchive` 的导出方式）：
+
+| method | 用途 | 前提 |
+| --- | --- | --- |
+| `development`（默认） | 装到本账号描述文件里登记的设备 | 设备 UDID 已在账号里登记 |
+| `ad-hoc` | 分发给登记过 UDID 的测试机 | 同上，且设备清单要重建描述文件 |
+| `app-store` | 上传 App Store Connect | 已在 App Store Connect 建好 app 记录（bundle id `org.nyarl.room`） |
+| `enterprise` | 企业内部分发 | Apple Developer Enterprise Program 账号，普通账号导不出 |
+
+脚本做的事，与失败时先看什么：
+
+1. 查 `xcodebuild` 能跑、`target/ios/Nyarl.xcframework` 与它的 `ios-arm64/libnyarl.a` 都在；
+   缺 xcframework 时直接提示先跑 `build-xcframework.sh`。
+2. 有 `xcodegen` 就按 `ios/project.yml` 重新生成工程（会重写 `ios/Info.plist`）；没有就用
+   已有工程走 `xcodebuild -project`，两样都没有就提示先生成工程。
+3. `xcodebuild archive`（Release / `generic/platform=iOS` / `CODE_SIGN_STYLE=Automatic` /
+   `DEVELOPMENT_TEAM=<--team-id>` / `-allowProvisioningUpdates`）。
+4. 写一份临时 `ExportOptions.plist`（`method`、`teamID`、`signingStyle=automatic`、
+   `stripSwiftSymbols`），跑 `xcodebuild -exportArchive`，退出时删掉临时文件。
+5. 打印 IPA 路径、大小、SHA256。
+
+产物都落在 `--output` 目录下：`NyarlRoom.xcarchive`、`ipa/NyarlRoom.ipa`、`archive.log`、
+`export.log`。退出码：`2` = 参数不对（用法打到 stderr），`1` = 前置检查或 xcodebuild 失败
+（失败时把对应日志的最后 40 行打到 stderr），`0` = 导出了 IPA。
+
+常见失败：
+
+- archive 报 `No signing certificate` / `No profiles`：Xcode → Settings → Accounts 里没登录
+  该 Team 的账号，或该账号没有这个 bundle id 的权限。
+- 导出报 `No profiles for 'org.nyarl.room' were found`：method 与账号类型/描述文件不匹配
+  （`ad-hoc` 要求设备已登记，`enterprise` 要求企业账号）。
+- `xcodebuild: error: Unable to find a destination`：接了设备却选错 destination；脚本固定用
+  `generic/platform=iOS`，出这条说明 Xcode/SDK 装得不完整。
+
+### 先用免费 Apple ID 侧载（不花钱的替代路径）
+
+不想马上买账号时，可以先用免费 Apple ID 把 app 装到自己设备上验证真机行为：
+
+1. Xcode → Settings → Accounts 加一个普通 Apple ID（会得到 Personal Team）。
+2. Xcode 打开 `ios/NyarlRoom.xcodeproj`（没有就先 `xcodegen generate --spec ios/project.yml`），
+   Target → Signing & Capabilities 勾 Automatically manage signing，Team 选 Personal Team，
+   bundle id 改成你自己的（`org.nyarl.room` 可能被占）。
+3. 选中真机，Run。第一次要在设备上「设置 → 通用 → VPN与设备管理」里信任这个开发者。
+
+限制（这些是 Apple 的规则，不是本仓库的）：
+
+- 签名 **7 天**过期，过期后 app 打不开，要重新 Run 一次续签。
+- 同时最多 **3 个** 自签 app（每台设备、每个账号）。
+- 不能导出 IPA、不能分发、不能上架；描述文件不覆盖他人设备。
+
+所以免费路径只能回答「真机上能不能跑、能不能联网建房」，回答不了「能不能发出去」。
+
+### 认证信息放哪
+
+脚本与 plist 里没有任何凭据，需要认证的地方只有两处，都由外部工具管：
+
+- **签名**：Xcode → Settings → Accounts 登录账号，自动签名从钥匙串取证书与描述文件。
+- **公证 / 命令行上传**（要把东西传到 Apple 时）：先用
+  `xcrun notarytool store-credentials <profile名>` 把 App Store Connect API key 或专用密码存进
+  钥匙串，再把 profile 名传给对应工具。凭据在钥匙串里，不进仓库、不进命令行历史。
+
+### 本仓库无法验证的部分
+
+这台机器是 Windows，下面这些一条都没跑过，不能当成已验证：
+
+1. `release-ios.sh` 只在 **桩 `xcodebuild`/`xcodegen`** 上试跑过（成功路径 + 缺参数、
+   缺 xcframework、archive 失败、导出失败、无 xcodegen 等分支），真实 Xcode 一次没跑。
+2. 真机签名、描述文件生成、`-exportArchive` 的真实行为，以及 IPA 能不能装、能不能联网建房，
+   全部没验。
+3. 上架链路（App Store Connect 记录、审核、隐私清单）没碰过。**app 没有 AppIcon**
+   （`NyarlApp/` 里没有 `.xcassets`）：上传 App Store Connect 时会因缺图标被拒，得先补图标。
+4. 免费账号侧载（7 天重签、3 个 app 上限）是按 Apple 的规则写的，没有实测。
+5. `method=enterprise` 需要企业账号，本仓库没有，路径未验。
 
 ## 链路验证到哪（2026-12-05）
 
