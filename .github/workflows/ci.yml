@@ -53,6 +53,17 @@ jobs:
           cargo audit --file Cargo.lock
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      # iOS 的编译与运行验证只有 macOS runner 能做（10 倍计费、还会排队或超额）。
+      # 这条把「不需要 macOS 就能查出来的那部分」提前拦住：工程里声明的路径、
+      # 事件标签两侧是否对应、钥匙串 entitlement 与 bundle id 是否一致、send kind 是否都有分支。
+      # 用 rustc 直接编，不进 crate、不加依赖。
+      - name: iOS static checks
+        run: |
+          rustc --edition 2021 -o ios_static_check.exe tools/ios_static_check.rs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./ios_static_check.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   # 与 quality 并列的跨平台编译验证。缓存策略与 quality 一致：不启用缓存。
   linux:
     runs-on: ubuntu-latest

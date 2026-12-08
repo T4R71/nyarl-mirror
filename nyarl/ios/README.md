@@ -2,11 +2,27 @@
 
 构建链路已经在 GitHub 的 macOS runner 上真跑通：Rust 静态库 → `Nyarl.xcframework` →
 XcodeGen 生成工程 → `xcodebuild` 编模拟器 app → 产物断言（app 是 arm64、bundle id、
-`nyarl_open`/`nyarl_configure` 两个 C 符号确实被链进可执行文件）。工作流是独立文件
-`.github/workflows/ios.yml`，每次 push 与 PR 各跑一次，约 2.5 分钟。
+C 符号确实被链进可执行文件）→ **装进模拟器真启动一次**并留截图。工作流是独立文件
+`.github/workflows/ios.yml`。
 
-仍未验证的是三件事：真机安装与联网、模拟器里真正启动跑一遍、以及 Swift 运行期行为
-（回调线程、切后台挂起、重连）。本机是 Windows，这几样只能在有 Mac 或真机时补。
+模拟器那一步抓出过一个真缺陷，值得记住：先前 CI 用 `CODE_SIGNING_ALLOWED=NO` 编包，
+产物没有任何 entitlement，钥匙串调用一律返回 errSecMissingEntitlement（-34018），
+设备密钥读不出来，应用能启动、能画首页，但进不了房间。现在三处配套：
+
+- `NyarlApp/NyarlRoom.entitlements` 声明 `keychain-access-groups`，
+  `project.yml` 用 `CODE_SIGN_ENTITLEMENTS` 挂上；
+- CI 保留 Debug 的 ad-hoc 签名，不再整段跳过；
+- 启动后读容器里的 `Documents/selftest.txt` 断言状态是 `configured`——
+  只看「进程还活着」会把上面那种情况判成通过。
+
+仍未验证的是三件事：真机安装与联网、Swift 运行期行为（回调线程、切后台挂起、重连）、
+以及不同 iOS 版本上的表现。本机是 Windows，这几样只能在有 Mac 或真机时补。
+
+不需要 macOS 就能跑的那部分检查在 `tools/ios_static_check.rs`（CI 的 quality 作业每次都跑）：
+工程里声明的相对路径存在、每个 Swift 文件都在 sources 目录下、Rust 送出的事件标签与
+Swift 分支一一对应、entitlement 与 bundle id 一致、`nyarl_send` 的 kind 与
+`NyarlBridge.swift` 用的一致。用法：在 `nyarl/` 下
+`rustc --edition 2021 -o target/tmp/ios_static_check.exe tools/ios_static_check.rs && ./target/tmp/ios_static_check.exe`。
 
 下面「在 Windows 上跑 iOS 检查」那节仍然有效：它只用编译检查，不需要 macOS。
 
