@@ -1,9 +1,14 @@
-# iOS 骨架（未编译验证）
+# iOS
 
-本目录和 `src/ios.rs` **没有在 iOS 上链接或运行过**。构建机是 Windows，没有 macOS 与 Xcode。
-Rust 侧的编译检查能在本机跑：`cargo check --target aarch64-apple-ios --lib` 目前 0 error 0 warning
-（做法见下一节）。所以这里的每一句「iOS 上会怎样」都还是纸面结论，需要在 macOS 上复核
-（清单见最后一节）。
+构建链路已经在 GitHub 的 macOS runner 上真跑通：Rust 静态库 → `Nyarl.xcframework` →
+XcodeGen 生成工程 → `xcodebuild` 编模拟器 app → 产物断言（app 是 arm64、bundle id、
+`nyarl_open`/`nyarl_configure` 两个 C 符号确实被链进可执行文件）。工作流是独立文件
+`.github/workflows/ios.yml`，每次 push 与 PR 各跑一次，约 2.5 分钟。
+
+仍未验证的是三件事：真机安装与联网、模拟器里真正启动跑一遍、以及 Swift 运行期行为
+（回调线程、切后台挂起、重连）。本机是 Windows，这几样只能在有 Mac 或真机时补。
+
+下面「在 Windows 上跑 iOS 检查」那节仍然有效：它只用编译检查，不需要 macOS。
 
 ## 在 Windows 上跑 iOS 检查
 
