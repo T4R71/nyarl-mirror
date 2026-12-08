@@ -1,0 +1,132 @@
+name: iOS IPA
+
+# 产出**未签名**的 IPA，供 Sideloadly / AltStore 用免费 Apple ID 签名后侧载。
+#
+# 为什么不在 CI 里签名：真机签名要 Apple 开发者账号的证书与描述文件，那是账号持有者
+# 本人的东西，不进仓库也不进 CI。这里只负责把可安装的包做出来，签名交给在你机器上
+# 用你自己 Apple ID 的工具完成（免费 ID：7 天有效，到期重签一次即可）。
+#
+# 产物：NyarlRoom.ipa（arm64 device 切片）+ 它的 SHA256，作为 artifact 下载。
+on:
+  push:
+    tags:
+      - 'ios-v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ipa:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: nyarl
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@3cfd829add0beb9cf7406e52147d74ad3db19d01 # 1.96.0
+
+      # 只要 device 切片：模拟器切片进不了 IPA。
+      - name: Install Rust iOS target
+        run: rustup target add aarch64-apple-ios
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Build device staticlib
+        run: cargo rustc --lib --target aarch64-apple-ios --locked --release --crate-type staticlib
+
+      # IPA 只需要 device 切片，所以不走 build-xcframework.sh（它还要模拟器那份）。
+      - name: Assemble XCFramework with the device slice
+        run: |
+          set -euo pipefail
+          lib=target/aarch64-apple-ios/release/libnyarl.a
+          test -f "$lib"
+          mkdir -p target/ios/device-headers
+          printf '%s\n' \
+            '// Nyarl C ABI 的对外声明。IPA 构建只需要存在一个头文件；' \
+            '// 真正的声明在 ios/NyarlApp/NyarlBridge.h（Swift 的桥接头）。' \
+            > target/ios/device-headers/Nyarl.h
+          xcodebuild -create-xcframework \
+            -library "$lib" \
+            -headers target/ios/device-headers \
+            -output target/ios/Nyarl.xcframework
+          lipo -info target/ios/Nyarl.xcframework/ios-arm64/libnyarl.a
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec ios/project.yml
+
+      # 真机归档：不用模拟器 destination，跳过签名（CODE_SIGNING_ALLOWED=NO），
+      # 让 Release 配置出 arm64 device 二进制。
+      #
+      # 关掉签名时 Xcode 不会展开 $(AppIdentifierPrefix)，所以 entitlement 里的钥匙串
+      # 访问组要保持字面量。侧载时 Sideloadly 会按你 Apple ID 重新签并注入访问组，
+      # 届时这一项会被它改写；不装任何前提在 IPA 自身可用上。
+      - name: Archive for device without signing
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project ios/NyarlRoom.xcodeproj \
+            -scheme NyarlRoom \
+            -sdk iphoneos \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath ios/build/NyarlRoom.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ONLY_ACTIVE_ARCH=NO \
+            archive | tee ios/build/archive.log
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          app=ios/build/NyarlRoom.xcarchive/Products/Applications/NyarlRoom.app
+          test -d "$app"
+          lipo -info "$app/NyarlRoom"
+          # IPA 就是 Payload/<App>.app 的 zip。
+          mkdir -p ios/build/Payload
+          cp -R "$app" ios/build/Payload/
+          ( cd ios/build && /usr/bin/zip -qry NyarlRoom.ipa Payload )
+          ls -l ios/build/NyarlRoom.ipa
+          shasum -a 256 ios/build/NyarlRoom.ipa | tee ios/build/NyarlRoom.ipa.sha256
+
+      # 断言包的结构：少了这几样，侧载工具会直接报「不是有效 IPA」。
+      - name: Assert IPA structure
+        run: |
+          set -euo pipefail
+          ipa=ios/build/NyarlRoom.ipa
+          unzip -l "$ipa" | head -20
+          for entry in Payload/NyarlRoom.app/Info.plist Payload/NyarlRoom.app/NyarlRoom; do
+            if ! unzip -l "$ipa" | grep -q "$entry"; then
+              echo "IPA 里缺少 $entry"
+              exit 1
+            fi
+          done
+          rm -rf ios/build/unpacked
+          mkdir -p ios/build/unpacked
+          unzip -q "$ipa" -d ios/build/unpacked
+          plutil -p ios/build/unpacked/Payload/NyarlRoom.app/Info.plist | head -30
+          # 侧载工具按这个键认包，缺了会装不上。
+          bundle_id=$(plutil -extract CFBundleIdentifier raw -o - ios/build/unpacked/Payload/NyarlRoom.app/Info.plist)
+          test "$bundle_id" = 'org.nyarl.room' || { echo "bundle id 是 $bundle_id"; exit 1; }
+          # 真机包必须是 arm64 device 切片，不能是模拟器切片。
+          lipo -info ios/build/unpacked/Payload/NyarlRoom.app/NyarlRoom | tee ios/build/lipo.txt
+          grep -q 'arm64' ios/build/lipo.txt
+          if grep -qi 'simulator' ios/build/lipo.txt; then
+            echo "IPA 里是模拟器切片，装不到真机"
+            exit 1
+          fi
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: nyarl-ios-ipa
+          path: |
+            nyarl/ios/build/NyarlRoom.ipa
+            nyarl/ios/build/NyarlRoom.ipa.sha256
+          if-no-files-found: error
+          retention-days: 30
