@@ -42,7 +42,16 @@ char *nyarl_run(int64_t session,
                 const uint8_t *pin, size_t pin_len,
                 void *ctx, nyarl_event_fn sink);
 
-// 投递一条输入（kind 0-8，见 ios/README.md 的表格）。返回 NYARL_OK 表示已受理。
+// 投递一条输入（kind 0-13，见 ios/README.md 的表格）。返回 NYARL_OK 表示已受理。
+//
+// 9 = /pending（房主看待批列表）
+// 10 = /approve 序号（text 是 1 起的十进制序号，≤ 待批上限）
+// 11 = /reject 序号（校验同 10）
+// 12 = /leave（退出群组）
+// 13 = 大文件发送（text 是本机绝对路径，须存在且是普通文件）
+//
+// 9-13 与 6-8 同一条路：翻成后端的 CLI 串或 BoardInput::SendFile。序号与路径不合规时
+// 返回 NYARL_ERR_INVALID；kind 不认识同样是 NYARL_ERR_INVALID，不会 panic。
 int32_t nyarl_send(int64_t session, int32_t kind,
                    const uint8_t *text, size_t text_len,
                    const uint8_t *data, size_t data_len);

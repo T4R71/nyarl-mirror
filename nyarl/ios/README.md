@@ -45,8 +45,18 @@ cargo check --target aarch64-apple-ios --lib
 | `NyarlApp/NyarlBridge.h` | C 声明，同时当 Swift 的桥接头 |
 | `NyarlApp/NyarlBridge.swift` | 调用 C 函数的桥：字节搬运、事件解码、错误码文案 |
 | `NyarlApp/KeychainStore.swift` | 房间存储密钥（32 字节）的 Keychain 读写：`loadOrCreateKey()` |
-| `NyarlApp/AppDelegate.swift` | 手工搭窗口（没有 storyboard / scene manifest） |
-| `NyarlApp/ViewController.swift` | 最小界面：中继地址、TLS 指纹、创建按钮、事件日志；启动时取密钥并 configure |
+| `NyarlApp/AppDelegate.swift` | 手工搭窗口（没有 storyboard / scene manifest），根视图用 `UIHostingController` 包 `RootView` |
+| `NyarlApp/RootView.swift` | 按 `RoomState.Phase` 路由：首页 / 连接中 / 等待批准 / 聊天 / 被拒 / 解散 / 被移出 |
+| `NyarlApp/HomeView.swift` | 首页：房间列表、创建房间（地址 + 校验码）、加入房间（粘贴邀请码 + 防伪造提示） |
+| `NyarlApp/ChatView.swift` | 聊天页：标题栏（房间号 · 成员数）、消息三类、文件区、输入框、退群 |
+| `NyarlApp/ApprovalView.swift` | 房主待批区：短码、申请时间、等待时长、批准 / 拒绝；空列表不占高度 |
+| `NyarlApp/FileCardsView.swift` | 文件卡片：名字、进度、下载 / 撤销 |
+| `NyarlApp/InviteSheet.swift` | 邀请码面板：显示、复制、报「已展示」（kind 4） |
+| `NyarlApp/Components.swift` | 共用控件：`NyarlButton` / `NyarlField` / `NyarlCard` |
+| `NyarlApp/Palette.swift` | 与 Android `RoomActivity` 同一套颜色 |
+| `NyarlApp/RoomState.swift` | 一屏界面的全部状态（纯数据，无方法副作用） |
+| `NyarlApp/BoardEventReducer.swift` | **纯函数**：事件 JSON → `EventBody` → 新 `RoomState`；三种状态文案常量也在这里 |
+| `NyarlApp/RoomModel.swift` | `ObservableObject`：调 `NyarlBridge`（含 `pending` / `approve(index:)` / `reject(index:)` / `leave`），把回调切回主线程再归约 |
 | `Info.plist` | 要合并进 app 的键（**不是**完整 plist；XcodeGen 生成时会补齐并重写） |
 | `project.yml` | XcodeGen 规格：工程、目标 `NyarlRoom`、bundle id、部署目标、链接项 |
 | `build-xcframework.sh` | 编两份 staticlib 并合成 `Nyarl.xcframework` |
@@ -65,15 +75,21 @@ C 侧一个会话同一时刻只允许一个（`nyarl_open` 用 `NYARL_ERR_BUSY`
 | --- | --- | --- | --- |
 | create | `nyarl_run(mode="create", value=地址, pin=指纹)` | `run("create")` | 建房 |
 | join | `nyarl_run(mode="join", value=邀请码)` | `run("join")` | 一次性邀请码入群 |
-| send | `nyarl_send(kind=0..5)` | `send(kind)` | 文字、邀请、附件、移除、已展示、忘记 |
+| send | `nyarl_send(kind=0..13)` | `send(kind)`（Android 到 5） | 文字、邀请、附件、移除、已展示、忘记；9–13 见下方 pending / approve / reject / leave / sendLargeFile |
 | attach | `nyarl_send(kind=2, text=文件名, data=字节)` | `send(2)` | ≤ 8 MiB 直传 |
+| pending | `nyarl_send(kind=9)` | 无（Android 没接） | 房主取一份待批列表（`/pending`） |
+| approve | `nyarl_send(kind=10, text=序号)` | 无 | `/approve 序号`，1 起十进制 |
+| reject | `nyarl_send(kind=11, text=序号)` | 无 | `/reject 序号`，校验同 approve |
+| leave | `nyarl_send(kind=12)` | 无 | `/leave`：向中继确认离开并删本机凭据 |
+| sendLargeFile | `nyarl_send(kind=13, text=路径)` | 无 | 分块大文件（≤128 MiB），路径须存在且是普通文件 |
 | poll | `nyarl_run` 的 `sink` 回调 | `Sink.event` | 标签表见下节；Swift 侧在后台队列调用 `nyarl_run` |
 | close | `nyarl_close` | `close` | 取消正在跑的会话（握手没完成也算） |
 | configure | `nyarl_configure(dir, key)` | `configure(dir, key)` | 数据根 + 32 字节密钥注入（`key_len = 32`），见 §4.2 |
 | rooms | `nyarl_rooms` | `rooms` | JSON 字符串数组 |
 | forgetLocal | `nyarl_forget_local` | `forgetLocal` | 只删本机凭据 |
 
-`nyarl_send` 的 kind 与 Android 同一套编号（`src/ios.rs:235` 的表格）：
+`nyarl_send` 的 kind：0–8 与 Android 是同一套编号；9–13 是本次 iOS 先接的（Android 侧还没有对应分支）。
+表格的唯一出处是 `src/ios.rs` 的 `nyarl_send` 文档注释（`src/ios.rs:232` 起）：
 
 | kind | 含义 | text | data |
 | --- | --- | --- | --- |
@@ -86,10 +102,39 @@ C 侧一个会话同一时刻只允许一个（`nyarl_open` 用 `NYARL_ERR_BUSY`
 | 6 | 种子直传 | 本机绝对路径 | 不用 |
 | 7 | `/pull` | 完整或 ≥12 位前缀的 cid | 不用 |
 | 8 | `/drop` | 同 7 | 不用 |
+| 9 | 取房主待批列表（`/pending`） | 不用 | 不用 |
+| 10 | 批准一份申请（`/approve`） | 1 起的十进制序号，≤ 32 | 不用 |
+| 11 | 拒绝一份申请（`/reject`） | 同 10 | 不用 |
+| 12 | 退出群组（`/leave`） | 不用 | 不用 |
+| 13 | 大文件发送（`BoardInput::SendFile`） | 本机绝对路径 | 不用 |
+
+9–13 与 6–8 走同一条路：翻成后端的 CLI 串（`BoardInput::Terminal`）或
+`BoardInput::SendFile`，与桌面 GUI、终端在 `durable/client.rs` 同一处解析（`/pending` 654 行、
+`/approve` `/reject` 660 行、`/leave` 597 行、`/send` 602 行）。本机只判能判死的那几样：
+
+- **序号**（10/11）：只收 ASCII 数字、1 起、不超过待批队列上限（= 成员上限 32，见
+  `durable/server/pending.rs` 的 `MAX_PENDING`）。空串、纯空白、`0`、`-1`、`+3`、`3.0`、
+  `0x3`、`abc`、`3a` 以及超过上限的值都返回 `NYARL_ERR_INVALID`；`007` 照收并重拼成
+  `/approve 7`。
+- **路径**（13）：去掉首尾空白后非空、存在、且是普通文件。目录与断链都返回
+  `NYARL_ERR_INVALID`。
+
+两条校验都是纯函数（`src/ios.rs` 末尾的 `pending_index` / `sendfile_path`），单测覆盖空串、
+非数字、0、越界、路径不存在。这些用例只在 `target_os = "ios"` 下编译，**在 Windows 上不参与
+`cargo test`**（`src/lib.rs:27` 的 `#[cfg(target_os = "ios")] mod ios;`）；本机能做的是让这份
+代码在 `cargo check --target aarch64-apple-ios --lib` 下编过、0 warning。
+想真跑这 7 个断言，把两个函数与 `mod tests` 的原文抽进一个带 `tempfile` 的临时 crate 里跑就行
+（本次就是这么验的：`target/tmp/ios-pure`，7 passed）。
+
+`Pending` 在 iOS 侧已接线：`src/ios.rs` 的 `dispatch` 把 `BoardEvent::Pending` 发成
+`["pending", [{"who", "short", "claimed_at", "expires_at", "old"}]]`，行序就是 kind 10/11 的序号
+（`BoardEventReducer.swift` 按同一形状解码）。**Android 侧仍然是 `Pending(_) => return Ok(())`
+收下不发**（`android.rs:116`，那边没有审批页面），所以 iOS 的标签表从此与 `android.rs::dispatch`
+不再逐条同构——这一处分叉是给 `pending` 一项，别的标签照旧。
 
 ### 错误码与文案
 
-错误码和文案只在 `src/ios.rs:32-56` 定义一处；Swift 侧用 `nyarl_error_text(code)` 取文案，
+错误码和文案只在 `src/ios.rs:39-62` 定义一处（`NYARL_*` 错误码与 `TEXT_*` 文案）；Swift 侧用 `nyarl_error_text(code)` 取文案，
 不要在 Swift 里复制字符串。`NyarlBridge.h` 里的 `#define` 只是镜像。
 
 | 码 | 常量 | 文案 | 何时 |
@@ -107,8 +152,8 @@ C 侧一个会话同一时刻只允许一个（`nyarl_open` 用 `NYARL_ERR_BUSY`
 
 ### 事件标签
 
-`meta` 是 UTF-8 JSON 数组，第一个元素是标签（与 `src/android.rs:101-160` 的 `dispatch` 同构，
-两处要同时改）：
+`meta` 是 UTF-8 JSON 数组，第一个元素是标签。这张表原先与 `src/android.rs:101-160` 的 `dispatch`
+逐条同构；现在唯一的分叉是 `pending`（iOS 发、Android 收下不发），其余仍要两处同时改：
 
 | 标签 | 其余字段 |
 | --- | --- |
@@ -116,6 +161,7 @@ C 侧一个会话同一时刻只允许一个（`nyarl_open` 用 `NYARL_ERR_BUSY`
 | `display` | 邀请码（给房主自己看的那一份） |
 | `connected` | 设备、成员列表 |
 | `members` | 成员列表 |
+| `pending` | 数组，每项 `{who, short, claimed_at, expires_at, old}`；行序即 `/approve`、`/reject` 的序号 |
 | `sync` | 已同步的消息 id 列表 |
 | `invite` | 邀请码 |
 | `message` | 作者或 null、正文 |
@@ -130,7 +176,6 @@ C 侧一个会话同一时刻只允许一个（`nyarl_open` 用 `NYARL_ERR_BUSY`
 | `problem` | 一行拒绝/失败原因，界面据此把「下载中…」复位成可重试 |
 | `removed` | 无 |
 
-`Pending`（房主待批申请）和 Android 一样**收下不发**：iOS 骨架没有房主审批页面。
 
 ## 需要的 Xcode / 工具链
 
@@ -165,7 +210,8 @@ xcodebuild -create-xcframework \
 
 Xcode 里：
 
-1. 新建 iOS App（Interface: Storyboard 或 None 都行；把生成的 `ViewController.swift` 换掉）。
+1. 新建 iOS App（Interface: Storyboard 或 None 都行；把生成的 `ViewController.swift` 换掉，
+   `AppDelegate` 换成 `NyarlApp/AppDelegate.swift`）。
 2. 把 `NyarlApp/*.swift`、`NyarlApp/NyarlBridge.h` 和 `Nyarl.xcframework` 拖进工程。
 3. Build Settings → `SWIFT_OBJC_BRIDGING_HEADER = NyarlApp/NyarlBridge.h`
    （路径相对 `SRCROOT`，按实际放法调整）。
@@ -223,8 +269,9 @@ cargo rustc --lib --release --target aarch64-apple-ios --crate-type staticlib
    `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`（不进 iCloud 钥匙串、不随备份迁到新设备）。
    `loadOrCreateKey()` 读到 32 字节就返回；没有就用 `SecRandomCopyBytes` 生成一把写进去；
    已有记录长度不是 32 就抛错，**不覆盖、不截断**（换钥会让已有房间全部打不开）。
-2. `ViewController.viewDidLoad` → `startWithDeviceKey(_:)` → `NyarlBridge.configure(deviceKey:)`
-   → `nyarl_configure(dir, key, key_len = 32)`。读不到密钥只提示一句，不崩。
+2. `RoomModel.prepare()`（由 `RootView.onAppear` 触发）→ `KeychainStore.loadOrCreateKey()`
+   → `NyarlBridge.configure(deviceKey:)` → `nyarl_configure(dir, key, key_len = 32)`。
+   读不到密钥只提示一句，不崩。
 3. `src/ios.rs`：收下的字节先拷进 `Zeroizing<[u8; 32]>` 再放进进程内的 `DEVICE_KEY`
    （`Mutex`，进程一把；重复注入同一把幂等，注另一把返回 `NYARL_ERR_FAILED`）。
    Drop 时清零；密钥字节不进日志、错误文案与 panic 信息。
@@ -342,10 +389,67 @@ iOS 切到后台会挂起进程，连接随即被系统掐断；网络切换（W
     `message`，不 `fatalError`；
   - `NyarlBridge.configure(deviceKey:)`：`[UInt8](Data)` 与两层 `withUnsafeBufferPointer`，
     四个实参（指针 + 长度成对）与 `nyarl_configure` 的声明逐个对齐；
-  - `ViewController.startWithDeviceKey`：`catch let failure as KeychainStore.Failure` 加
-    catch-all 两段都在，`failure.message` 是嵌套枚举的计算属性。
+  - `RoomModel.prepare`（原来在 `ViewController.startWithDeviceKey`）：
+    `catch let Failure as KeychainStore.Failure` 加 catch-all 两段都在，
+    `failure.message` 是嵌套枚举的计算属性。
+
+SwiftUI 重写（新界面）这一轮的 11 个文件用的是**词法级机检 + 人工逐个核 API**：
+
+- 机检脚本（Node，不依赖任何 iOS 工具链）：逐字符跑状态机，跳开 `//` 与可嵌套的
+  `/* */` 注释，识别 `"…"` 与 `"""…"""` 两种字符串（字符串内的 `\\( … )` 插值先剥掉），
+  检查 `() {} []` 是否成对、字符串是否在同一行闭合；
+- 单独断言每个文件 ≤ 400 行（工单上限）：当前最长 `BoardEventReducer.swift` 329 行；
+- 交叉引用：收集所有视图里的 `model.X` / `model.state.X`，逐个到 `RoomModel.swift` /
+  `RoomState.swift` 找定义，缺一个就报；
+- 回调面：把 `NyarlBridge` 每个方法的返回类型抽出来，核对 `RoomModel` 里每个
+  `bridge.xxx(...)` 的用法——返回 `Bool` 的（`configure` / `forgetLocal(room:)` /
+  `pending` / `approve` / `reject` / `leave`）必须被读或者显式 `_ =` 丢掉，返回 `Void` 的
+  不能当值用；
+- 全仓搜 `ViewController`，确认只剩 `AppDelegate` 里的 `window.rootViewController = host`
+  （作为属性名的那个）与本节的历史说明；`ViewController.swift` 已删除。
+
+结果：14 个 Swift 文件 0 个括号/字符串错误，所有引用都有定义，`bridge.` 的调用与返回类型全部对得上。
+
+**机检挡不住、必须上 macOS 才能验的**：
+
+- 类型对齐（`@ViewBuilder` 分支的 `some View`、`ObservedObject` 属性包装、
+  `ProgressView(value:)` 要 `Double?`）；
+- 视图 body 的复杂度是否超类型推断上限（真超了就把子视图再拆成独立 `private var`；
+  这里已按屏幕拆过一轮）；
+- iOS 15 可用性：用到的都是 iOS 14 及更早的 API（`Menu`、`onChange(of:perform:)`、
+  `ProgressView(value:)`、`@StateObject` / `@ObservedObject`、`.ignoresSafeArea()`、
+  `.alert(isPresented:)` / `.alert(item:)`、`.contextMenu`、`@Environment(\.dismiss)`）；
+  没有用 iOS 16 的 `NavigationStack` / `Chart` / `.scrollContentBackground` /
+  `presentationDetents` / `.toolbarBackground`，也没用已废弃的 `presentationMode`。
 
 这些只能挡语法与类型层面的低级错误，挡不住语义（例如回调线程、后台生命周期）。
+
+## CI 会编到哪一步
+
+`.github/workflows/ios.yml` 在每次 push / PR 跑一条 `macos-latest` 作业，顺序是：
+
+1. `cargo check --target aarch64-apple-ios --lib --locked` —— Rust 侧先过一遍；
+2. `bash ios/build-xcframework.sh` —— 出 device 与模拟器两份 staticlib，合成 `Nyarl.xcframework`；
+3. `xcodegen generate --spec ios/project.yml` —— **这一步才会碰到 `project.yml`**：sources 里
+   任何一条路径写错（目录不存在、文件被漏掉）在这里就红；
+4. `xcodebuild -scheme NyarlRoom -sdk iphonesimulator ... build` —— **本轮 14 个 Swift 文件的
+   第一次真编译**：语法、类型、`@ViewBuilder` 推断、`iOS 15` 可用性都在这一步出结果；
+5. 断言产物：app bundle、arm64 切片、bundle id `org.nyarl.room`、以及四个 C 符号
+   （`_nyarl_open` / `_nyarl_configure` / `_nyarl_send` / `_nyarl_run`）真的链进了可执行文件。
+
+所以**本机唯一验不了、CI 会替我们验的，就是第 4 步**。预期与已知风险：
+
+- 预期：第 1–3 步必过（本轮没改 Rust 的 iOS 模块结构，project.yml 的 sources 仍是整目录
+  `NyarlApp`，新文件是自动收进去的）；
+- 风险最集中的是类型推断：`ChatView` 的 body 里嵌了 `ScrollViewReader` + 条件分支 + 三类消息行，
+  超类型检查上限时会报 "unable to type-check this expression in reasonable time"，
+  处置办法是把 `body` 里那段 `VStack` 再拆成一个独立的 `private var transcript: some View`；
+- 其次 `NyarlCard` 的泛型初始化器与 `@ViewBuilder` 闭包（已显式写 `init(fill:@ViewBuilder content:)`，
+  不依赖存储属性上的 result builder 行为）；
+- `ApprovalView` 的 `body` 用 `if/else` 直接返回两个分支，靠的是 `View.body` 自带的
+  `@ViewBuilder`；`if` 分支返回 `EmptyView` 与 `else` 分支返回 `some View` 在 iOS 15 上是合法的。
+
+第 5 步的符号断言与 app 侧的 Swift 代码无关，但它能证明 `NyarlBridge.swift` 的 C 声明没被改坏。
 
 ## 上 macOS 后要按顺序验的事
 

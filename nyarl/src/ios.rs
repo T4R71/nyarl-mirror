@@ -229,7 +229,7 @@ pub extern "C" fn nyarl_run(
     to_c_string(result.err().unwrap_or_default())
 }
 
-/// 投递一条输入。`kind` 与 `android.rs::send` 是同一套编号：
+/// 投递一条输入。0–8 与 `android.rs::send` 是同一套编号；9–13 是 iOS 先补的（Android 尚未接）：
 ///
 /// | kind | 含义 | `text` | `data` |
 /// | --- | --- | --- | --- |
@@ -242,6 +242,17 @@ pub extern "C" fn nyarl_run(
 /// | 6 | 种子直传 | 本机绝对路径 | 不用 |
 /// | 7 | `/pull` | 完整或 12 位以上前缀的 cid | 不用 |
 /// | 8 | `/drop` | 同 7 | 不用 |
+/// | 9 | `/pending`（房主看待批列表） | 不用 | 不用 |
+/// | 10 | `/approve 序号` | 1 起的十进制序号，≤ 待批上限 | 不用 |
+/// | 11 | `/reject 序号` | 同 10 | 不用 |
+/// | 12 | `/leave`（退出群组） | 不用 | 不用 |
+/// | 13 | 大文件发送（`BoardInput::SendFile`） | 本机绝对路径 | 不用 |
+///
+/// 9–13 与 6–8 同一条路：后端入口只有 CLI 串（`BoardInput::Terminal`）与
+/// `BoardInput::SendFile`，与桌面 GUI 同一处解析。命令串语法归后端，这里只判死能判死的
+/// 那几样——序号是不是十进制、是不是 1 起、有没有超出队列上限，路径在不在、是不是普通文件。
+/// 待批队列的上限是成员上限（`board::MAX_MEMBERS`，见 `durable/server/pending.rs` 的
+/// `MAX_PENDING`），所以序号超过它就是越界，本地直接判非法，不必等后端回一句「没有匹配」。
 ///
 /// 返回 [`NYARL_OK`] 表示已受理，其余见错误码。对应 `Java_..._send`。
 #[no_mangle]
@@ -299,6 +310,22 @@ pub extern "C" fn nyarl_send(
             }
             7 if is_cid_arg(&text) => BoardInput::Terminal(format!("/pull {text}")),
             8 if is_cid_arg(&text) => BoardInput::Terminal(format!("/drop {text}")),
+            9 => BoardInput::Terminal("/pending".into()),
+            // 序号按解析出来的十进制重新拼，`007` 与 `7` 发出去是同一条命令。
+            10 => match pending_index(&text, board::MAX_MEMBERS) {
+                Some(index) => BoardInput::Terminal(format!("/approve {index}")),
+                None => return NYARL_ERR_INVALID,
+            },
+            11 => match pending_index(&text, board::MAX_MEMBERS) {
+                Some(index) => BoardInput::Terminal(format!("/reject {index}")),
+                None => return NYARL_ERR_INVALID,
+            },
+            12 => BoardInput::Terminal("/leave".into()),
+            // 路径只查「存在且是普通文件」：符号链接指向普通文件也算（先例见 `--board` 的 `/offer`）。
+            13 => match sendfile_path(&text) {
+                Some(path) => BoardInput::SendFile { path },
+                None => return NYARL_ERR_INVALID,
+            },
             _ => return NYARL_ERR_INVALID,
         };
         match sender.try_send(action) {
@@ -422,8 +449,21 @@ fn dispatch(ctx: *mut c_void, sink: Option<EventSink>, event: BoardEvent) -> boo
             device, members, ..
         } => json!(["connected", device, members]),
         Members(ids) => json!(["members", ids]),
-        // 待批列表只有桌面房主界面有入口；iOS 骨架没有这个页面，收下不发。
-        Pending(_) => return true,
+        // 待批列表：行序就是「批准/拒绝」的序号，界面按这个顺序发 kind 10/11。
+        // 没申请过的票不会出现在这里（服务端只发有 claim 且未过期的条目）。
+        Pending(items) => json!([
+            "pending",
+            items
+                .iter()
+                .map(|item| json!({
+                    "who": item.who,
+                    "short": item.short,
+                    "claimed_at": item.claimed_at,
+                    "expires_at": item.expires_at,
+                    "old": item.old,
+                }))
+                .collect::<Vec<_>>()
+        ]),
         Sync(ids) => json!(["sync", ids]),
         Invite(code) => json!(["invite", code]),
         Message { author, text } => json!(["message", author, text]),
@@ -485,6 +525,35 @@ fn notify(ctx: *mut c_void, sink: Option<EventSink>, meta: Value, data: Option<&
 /// 文本参数上限：放得下 app 容器里的绝对路径、邀请码与 4096 字节正文。
 const MAX_ARG: usize = 8 * 1024;
 
+/// 待批申请的序号：十进制、1 起、不超过队列上限。
+///
+/// 只认 ASCII 数字（`+3`、`-3`、`3.0`、`0x3` 一律非法）：后端的 `/approve` 在解析失败时会
+/// 回落到指纹前缀匹配，iOS 的 kind 10/11 只对外承诺序号，所以这里不接受别的形状。
+/// 前导零照收（`007` 与 `7` 同一条命令）；解析出来的值再拼回命令串，不接受原文透传。
+fn pending_index(arg: &str, limit: usize) -> Option<usize> {
+    let arg = arg.trim();
+    if arg.is_empty() || !arg.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match arg.parse::<usize>() {
+        Ok(index) if (1..=limit).contains(&index) => Some(index),
+        _ => None,
+    }
+}
+
+/// 大文件发送的路径：去掉首尾空白后非空、存在、且是普通文件。
+///
+/// 符号链接先被 `metadata` 解析，指向普通文件就算数（与 `--board` 的 `/offer` 同口径）；
+/// 目录、设备文件、断链一律非法。返回的是要发给后端的路径，不再做别的改写。
+fn sendfile_path(text: &str) -> Option<String> {
+    let path = text.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let meta = Path::new(path).metadata().ok()?;
+    meta.is_file().then(|| path.to_owned())
+}
+
 /// 拉取通道的 cid 参数：完整 64 位或至少 12 位前缀，只收小写十六进制（与后端 resolve 一致）。
 fn is_cid_arg(cid: &str) -> bool {
     (12..=64).contains(&cid.len())
@@ -515,4 +584,81 @@ fn text_arg(ptr: *const u8, len: usize) -> Option<String> {
 fn to_c_string(text: String) -> *mut c_char {
     // C 字符串不能含 NUL：文案来自本进程，理论上没有；真撞上就交 NULL 让调用方按失败处理。
     CString::new(text).map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 队列上限：与 `durable/server/pending.rs` 的 `MAX_PENDING` 同值，两边都取成员上限。
+    const LIMIT: usize = board::MAX_MEMBERS;
+
+    #[test]
+    fn a_pending_index_is_one_based_decimal_within_the_queue_limit() {
+        assert_eq!(pending_index("1", LIMIT), Some(1));
+        assert_eq!(pending_index("7", LIMIT), Some(7));
+        assert_eq!(pending_index("007", LIMIT), Some(7), "前导零照收");
+        assert_eq!(pending_index(" 3 ", LIMIT), Some(3), "首尾空白去掉");
+        assert_eq!(
+            pending_index(&LIMIT.to_string(), LIMIT),
+            Some(LIMIT),
+            "队尾那一份能批"
+        );
+    }
+
+    #[test]
+    fn an_empty_pending_index_is_invalid() {
+        assert_eq!(pending_index("", LIMIT), None);
+        assert_eq!(pending_index("   ", LIMIT), None, "只有空白等于空串");
+    }
+
+    #[test]
+    fn a_non_decimal_pending_index_is_invalid() {
+        for arg in ["abc", "3a", "a3", "+3", "-1", "3.0", "0x3", "一", "3 4"] {
+            assert_eq!(pending_index(arg, LIMIT), None, "{arg:?} 不是十进制序号");
+        }
+    }
+
+    #[test]
+    fn index_zero_is_invalid() {
+        assert_eq!(pending_index("0", LIMIT), None, "序号 1 起");
+        assert_eq!(pending_index("000", LIMIT), None);
+    }
+
+    #[test]
+    fn an_index_past_the_queue_limit_is_invalid() {
+        assert_eq!(pending_index(&(LIMIT + 1).to_string(), LIMIT), None);
+        assert_eq!(pending_index("999", LIMIT), None);
+        // 超出 usize 的数字解析失败，同样按非法处理，不能从别的分支漏过去。
+        assert_eq!(pending_index("99999999999999999999999", LIMIT), None);
+    }
+
+    #[test]
+    fn a_sendfile_path_must_exist_and_be_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("big.bin");
+        std::fs::write(&file, b"x").unwrap();
+        let text = file.to_str().unwrap();
+        assert_eq!(sendfile_path(text).as_deref(), Some(text), "普通文件照收");
+        assert_eq!(
+            sendfile_path(&format!("  {text}  ")).as_deref(),
+            Some(text),
+            "首尾空白去掉后再查"
+        );
+        assert_eq!(
+            sendfile_path(dir.path().to_str().unwrap()),
+            None,
+            "目录不是可发的大文件"
+        );
+    }
+
+    #[test]
+    fn a_missing_sendfile_path_is_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("never-written.bin");
+        assert!(!missing.exists(), "用例前提：这个路径确实不在");
+        assert_eq!(sendfile_path(missing.to_str().unwrap()), None);
+        assert_eq!(sendfile_path(""), None, "空串先被挡掉，不必查盘");
+        assert_eq!(sendfile_path("   "), None);
+    }
 }

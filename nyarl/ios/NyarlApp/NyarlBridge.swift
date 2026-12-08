@@ -178,6 +178,50 @@ final class NyarlBridge {
         }
     }
 
+    /// 取一份房主待批列表（kind 9 → 后端 `/pending`）。结果以 `["pending", …]` 事件回来。
+    /// 不是房主时后端回一行 `problem`，会话照旧。
+    @discardableResult
+    func pending() -> Bool {
+        return send(kind: 9, text: "")
+    }
+
+    /// 批准第 `index` 份待批申请（kind 10 → `/approve index`）。`index` 是 **1 起**的序号，
+    /// 与 `pending()` 回来那份列表的行序一致。
+    ///
+    /// 序号在本机先挡一道（`index < 1`）：那种输入不该占用一次 C 调用，也不该让
+    /// `send` 把它报成「会话结束」。C 侧还会再按「十进制、1 起、≤ 32」查一遍。
+    @discardableResult
+    func approve(index: Int) -> Bool {
+        return decide(kind: 10, index: index)
+    }
+
+    /// 拒绝第 `index` 份待批申请（kind 11 → `/reject index`）。校验同 `approve(index:)`。
+    @discardableResult
+    func reject(index: Int) -> Bool {
+        return decide(kind: 11, index: index)
+    }
+
+    /// 退出群组（kind 12 → `/leave`）：后端向中继确认离开并删掉本机凭据，会话随后结束。
+    /// 与 `forgetLocal()`（kind 5，只删本机凭据）不是一回事。
+    @discardableResult
+    func leave() -> Bool {
+        return send(kind: 12, text: "")
+    }
+
+    /// 发大文件（kind 13 → `BoardInput::SendFile`）：`path` 是本机绝对路径，后端按块 Post
+    /// （≤128 MiB，更大的用 `offer(path:)` 走种子直传）。路径不存在或不是普通文件时
+    /// C 侧返回 `NYARL_ERR_INVALID`，不会派发。
+    @discardableResult
+    func sendLargeFile(path: String) -> Bool {
+        return send(kind: 13, text: path)
+    }
+
+    /// kind 10/11 共用：序号 1 起；不合法就当场返回 false，不进 C 边界。
+    private func decide(kind: Int32, index: Int) -> Bool {
+        guard index >= 1 else { return false }
+        return send(kind: kind, text: String(index))
+    }
+
     @discardableResult
     private func send(kind: Int32, text: String, data: Data? = nil) -> Bool {
         guard session > 0 else {

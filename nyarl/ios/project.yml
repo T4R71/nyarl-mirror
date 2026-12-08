@@ -35,8 +35,10 @@ targets:
     platform: iOS
     deploymentTarget: "15.0"
     sources:
-      # 目录里是 AppDelegate / ViewController / NyarlBridge.swift / KeychainStore.swift
-      # 和唯一的 C 声明 NyarlBridge.h。
+      # 整个目录都算源文件（XcodeGen 会递归收 .swift），新增 Swift 文件不需要再改这里。
+      # 目录里现在是：AppDelegate / RootView / HomeView / ChatView / ApprovalView /
+      # FileCardsView / InviteSheet / Components / Palette / RoomState / BoardEventReducer /
+      # RoomModel / NyarlBridge / KeychainStore，以及唯一的 C 声明 NyarlBridge.h。
       - path: NyarlApp
     dependencies:
       # 静态库，Do Not Embed。路径相对本 spec 所在的 ios/，产物由 build-xcframework.sh 生成，
